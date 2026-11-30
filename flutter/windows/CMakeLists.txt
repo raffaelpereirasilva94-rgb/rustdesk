@@ -5,6 +5,13 @@ project(rustdesk LANGUAGES CXX)
 # The name of the executable created for the application. Change this to change
 # the on-disk name of your application.
 set(BINARY_NAME "rustdesk")
+# MRDesk preview builds keep the verified native Rust service and ABI.
+# The ordinary upstream/distribution target remains unchanged until the
+# native service, portable packer and installer are migrated together.
+if("$ENV{MRDESK_PREVIEW_BRANDING}" STREQUAL "1")
+  set(BINARY_NAME "MRDesk")
+  add_compile_definitions(MRDESK_PREVIEW_BRANDING)
+endif()
 
 # Explicitly opt into modern CMake behaviors to avoid warnings with recent
 # versions of CMake.

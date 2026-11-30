@@ -2573,6 +2573,8 @@ class _About extends StatefulWidget {
 class _AboutState extends State<_About> {
   @override
   Widget build(BuildContext context) {
+    const branded = bool.fromEnvironment('MR_CLIENT_PREVIEW') ||
+        bool.fromEnvironment('MR_TECHNICIAN_PREVIEW');
     return futureBuilder(future: () async {
       final license = await bind.mainGetLicense();
       final version = await bind.mainGetVersion();
@@ -2596,15 +2598,26 @@ class _AboutState extends State<_About> {
       final scrollController = ScrollController();
       return SingleChildScrollView(
         controller: scrollController,
-        child: _Card(title: translate('About RustDesk'), children: [
+        child: _Card(title: branded ? 'Sobre o MRDesk' : translate('About RustDesk'), children: [
           Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               const SizedBox(
                 height: 8.0,
               ),
+              if (branded) ...[
+                const Text('MRDesk', style: TextStyle(
+                  fontSize: 26, fontWeight: FontWeight.w600,
+                  color: Color(0xFF5B7FE5),
+                )),
+                const SizedBox(height: 4),
+                const Text('MR Automação Comercial'),
+                const Text('Acesso remoto • Prévia V0.2'),
+                const SizedBox(height: 12),
+                const Text('Baseado no RustDesk Open Source.'),
+              ],
               SelectionArea(
-                  child: Text('${translate('Version')}: $version')
+                  child: Text(branded ? 'Versão da base RustDesk: $version' : '${translate('Version')}: $version')
                       .marginSymmetric(vertical: 4.0)),
               SelectionArea(
                   child: Text('${translate('Build Date')}: $buildDate')
@@ -2621,7 +2634,7 @@ class _AboutState extends State<_About> {
                     launchUrlString('https://rustdesk.com/privacy.html');
                   },
                   child: Text(
-                    translate('Privacy Statement'),
+                    branded ? 'Política de privacidade do RustDesk original' : translate('Privacy Statement'),
                     style: linkStyle,
                   ).marginSymmetric(vertical: 4.0)),
               InkWell(
@@ -2629,11 +2642,19 @@ class _AboutState extends State<_About> {
                     launchUrlString('https://rustdesk.com');
                   },
                   child: Text(
-                    translate('Website'),
+                    branded ? 'Site do projeto original RustDesk' : translate('Website'),
                     style: linkStyle,
                   ).marginSymmetric(vertical: 4.0)),
+              if (branded)
+                InkWell(
+                  onTap: () => launchUrlString(
+                    'https://github.com/raffaelpereirasilva94-rgb/rustdesk'),
+                  child: const Text('Código-fonte do MRDesk', style: linkStyle)
+                      .marginSymmetric(vertical: 4.0),
+                ),
               Container(
-                decoration: const BoxDecoration(color: Color(0xFF2c8cff)),
+                decoration: BoxDecoration(color: branded
+                    ? const Color(0xFF5B7FE5) : const Color(0xFF2c8cff)),
                 padding:
                     const EdgeInsets.symmetric(vertical: 24, horizontal: 8),
                 child: SelectionArea(

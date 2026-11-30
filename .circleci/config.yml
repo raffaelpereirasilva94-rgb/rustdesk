@@ -722,6 +722,8 @@ jobs:
             try {
               & $flutter pub get
               Assert-NativeExit 'Flutter release dependencies'
+              $brandedPreview = ('<< parameters.mr_client_preview >>' -eq 'true') -or ('<< parameters.mr_technician_preview >>' -eq 'true')
+              $env:MRDESK_PREVIEW_BRANDING = if ($brandedPreview) { '1' } else { '0' }
               if ('<< parameters.mr_client_preview >>' -eq 'true') {
                 & $flutter build windows --release --no-pub --dart-define=MR_CLIENT_PREVIEW=true
               } elseif ('<< parameters.mr_technician_preview >>' -eq 'true') {
@@ -736,7 +738,17 @@ jobs:
             $release = Join-Path $repo 'flutter\build\windows\x64\runner\Release'
             if (-not (Test-Path -LiteralPath $release -PathType Container)) { throw 'Flutter release folder missing.' }
             Copy-Item -LiteralPath (Join-Path $repo 'target\release\deps\dylib_virtual_display.dll') -Destination $release -Force
-            $required = @('rustdesk.exe','librustdesk.dll','flutter_windows.dll','dylib_virtual_display.dll','data\app.so','data\icudtl.dat')
+            $appExe = if ($brandedPreview) { 'MRDesk.exe' } else { 'rustdesk.exe' }
+            if ($brandedPreview) {
+              $exe = Get-Item -LiteralPath (Join-Path $release $appExe) -ErrorAction Stop
+              $meta = $exe.VersionInfo
+              if ($meta.ProductName -cne 'MRDesk' -or $meta.OriginalFilename -cne 'MRDesk.exe' -or $meta.InternalName -cne 'MRDesk') {
+                throw 'MRDesk executable metadata mismatch.'
+              }
+              if (Test-Path -LiteralPath (Join-Path $release 'rustdesk.exe')) { throw 'Unexpected legacy executable in branded preview.' }
+              Write-Host 'MRDESK_EXE_BRANDING_OK'
+            }
+            $required = @($appExe,'librustdesk.dll','flutter_windows.dll','dylib_virtual_display.dll','data\app.so','data\icudtl.dat')
             foreach ($file in $required) {
               $item = Get-Item -LiteralPath (Join-Path $release $file) -ErrorAction Stop
               if ($item.PSIsContainer -or $item.Length -le 0) { throw "Invalid release output: $file" }
@@ -1861,7 +1873,9 @@ jobs:
             $reviewedVisualBlobs.Add('flutter/assets/Inter-Variable.ttf', '047c92f6e2212473dc436020afed689527076d44')
             $reviewedVisualBlobs.Add('flutter/assets/Inter-Italic-Variable.ttf', 'c177578428248f08eedcc60e292acc6f414c2167')
             $reviewedVisualBlobs.Add('flutter/assets/Inter-OFL.txt', '21f6aff961064c2e429f570995e446bcdd555422')
-            $reviewedVisualBlobs.Add('flutter/windows/runner/resources/app_icon.ico', '0aa445108216cf651dfb9c0dbd9e38821c63694c')
+            $reviewedVisualBlobs.Add('flutter/windows/runner/resources/app_icon.ico', '36867b3cb738c2b13346d66f93141a4e1a026b66')
+            $reviewedVisualBlobs.Add('flutter/windows/CMakeLists.txt', 'b450d4ec556fe4aac1ac2e7e8a80311c55d7d396')
+            $reviewedVisualBlobs.Add('flutter/windows/runner/Runner.rc', '9b94d0ea0f4e3ea2021b0d75cafecfd9f7fc471a')
             $blocked = @($changes | Where-Object {
               $_ -cne '.circleci/config.yml' -and
               $_ -cne 'flutter/lib/main.dart' -and
@@ -1999,7 +2013,8 @@ jobs:
             New-Item -ItemType Directory -Force $out | Out-Null
             $revision = git rev-parse HEAD
             if ($LASTEXITCODE -ne 0) { throw 'Cannot identify preview revision.' }
-            foreach ($file in @('rustdesk.exe','librustdesk.dll','dylib_virtual_display.dll','flutter_windows.dll','data\app.so','data\icudtl.dat')) {
+            $appExe = if ('<< pipeline.parameters.validation_suite >>' -in @('client-preview','technician-preview')) { 'MRDesk.exe' } else { 'rustdesk.exe' }
+            foreach ($file in @($appExe,'librustdesk.dll','dylib_virtual_display.dll','flutter_windows.dll','data\app.so','data\icudtl.dat')) {
               $item = Get-Item -LiteralPath (Join-Path $app $file) -ErrorAction Stop
               if ($item.PSIsContainer -or $item.Length -le 0) { throw "Missing preview file: $file" }
             }
