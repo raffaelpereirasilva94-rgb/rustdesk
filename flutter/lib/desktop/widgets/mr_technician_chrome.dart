@@ -295,6 +295,38 @@ class MrDeskTechnicianPalette {
   Color get selected => dark ? const Color(0xFF111A28) : const Color(0xFFE5EBFA);
 }
 
+// Center the entire visible identity group and the navigation on the same
+// physical axis. On narrow windows place the view controls on a separate
+// right-aligned line rather than shifting the tabs or hiding controls.
+class MrDeskCenteredNavigation extends StatelessWidget {
+  const MrDeskCenteredNavigation({super.key, required this.tabs,
+    required this.viewSelector});
+  final Widget tabs;
+  final Widget viewSelector;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, constraints) {
+      const sideWidth = 113.0; // three 32px buttons + gaps + 8px separation
+      final centeredTabs = Center(child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal, child: tabs,
+      ));
+      if (constraints.maxWidth < 710) {
+        return Column(children: [
+          centeredTabs,
+          Align(alignment: Alignment.centerRight, child: viewSelector),
+        ]);
+      }
+      return Row(children: [
+        const SizedBox(width: sideWidth),
+        Expanded(child: centeredTabs),
+        SizedBox(width: sideWidth,
+          child: Align(alignment: Alignment.centerRight, child: viewSelector)),
+      ]);
+    },
+  );
+}
+
 class MrDeskLocalId extends StatelessWidget {
   const MrDeskLocalId({super.key, required this.id, required this.onInfo, this.onCopy});
   final String id;
@@ -311,20 +343,22 @@ class MrDeskLocalId extends StatelessWidget {
       padding: const EdgeInsets.symmetric(horizontal: 24),
       child: FittedBox(
         fit: BoxFit.scaleDown,
-        child: Row(mainAxisSize: MainAxisSize.min, children: [
-          SizedBox(width: 160, child: Text('Seu Dispositivo',
-            textAlign: TextAlign.right,
-            style: TextStyle(color: palette.foreground, fontSize: 16))),
+        child: Row(key: const ValueKey('mrdesk-local-id-content'),
+          mainAxisSize: MainAxisSize.min, children: [
+          Text('Seu Dispositivo',
+            style: TextStyle(color: palette.foreground, fontSize: 16)),
           const SizedBox(width: 20),
           Text(id, style: const TextStyle(color: Color(0xFF5B7FE5),
               fontSize: 46, fontWeight: FontWeight.w600)),
           const SizedBox(width: 20),
-          SizedBox(width: 160, child: Row(children: [
-            MrDeskIconButton(tooltip: 'Informações do ID', onPressed: onInfo,
-                icon: Icon(Icons.info_outline, color: palette.foreground, size: 22)),
-            MrDeskIconButton(tooltip: 'Copiar ID', onPressed: onCopy,
-                icon: const Icon(Icons.copy_outlined, size: 22)),
-          ])),
+          MrDeskIconButton(tooltip: 'Informações do ID', onPressed: onInfo,
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints.tightFor(width: 40, height: 40),
+            icon: Icon(Icons.info_outline, color: palette.foreground, size: 22)),
+          MrDeskIconButton(tooltip: 'Copiar ID', onPressed: onCopy,
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints.tightFor(width: 40, height: 40),
+            icon: Icon(Icons.copy_outlined, color: palette.foreground, size: 22)),
         ]),
       ),
     );

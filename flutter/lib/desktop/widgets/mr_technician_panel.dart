@@ -316,20 +316,15 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
                     child: Text(widget.systemError, style: const TextStyle(color: Colors.redAccent))),
                 Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 24),
-                  child: LayoutBuilder(builder: (context, limits) => Row(children: [
-                    if (limits.maxWidth >= 760) const SizedBox(width: 113),
-                    Expanded(child: Center(child: SingleChildScrollView(
-                        scrollDirection: Axis.horizontal,
-                        child: Row(mainAxisSize: MainAxisSize.min, children: [
-                          if (_visible(0)) _tab(0, selected, Icons.desktop_windows_outlined, 'Sessões recentes'),
-                          if (_visible(1)) _tab(1, selected, Icons.star_border_rounded, 'Favoritos'),
-                          if (_visible(2)) _tab(2, selected, Icons.radar_rounded, 'Encontrados'),
-                        ]),
-                      ))),
-                    const SizedBox(width: 8),
-                    MrDeskDeviceViewSelector(value: _deviceView,
+                  child: MrDeskCenteredNavigation(
+                    tabs: Row(mainAxisSize: MainAxisSize.min, children: [
+                      if (_visible(0)) _tab(0, selected, Icons.desktop_windows_outlined, 'Sessões recentes'),
+                      if (_visible(1)) _tab(1, selected, Icons.star_border_rounded, 'Favoritos'),
+                      if (_visible(2)) _tab(2, selected, Icons.radar_rounded, 'Encontrados'),
+                    ]),
+                    viewSelector: MrDeskDeviceViewSelector(value: _deviceView,
                         onChanged: _selectDeviceView),
-                  ])),
+                  ),
                 ),
                 Divider(height: 1, color: _border, indent: 24, endIndent: 24),
                 Expanded(child: SingleChildScrollView(

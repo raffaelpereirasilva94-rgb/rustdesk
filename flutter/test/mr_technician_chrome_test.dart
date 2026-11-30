@@ -277,9 +277,45 @@ void main() {
     final style = tester.widget<Text>(id).style!;
     expect(style.color, const Color(0xFF5B7FE5));
     expect(style.fontSize, 46);
-    expect(tester.getCenter(id).dx, closeTo(tester.getCenter(find.byType(MrDeskLocalId)).dx, 1));
+    final group = find.byKey(const ValueKey('mrdesk-local-id-content'));
+    expect(tester.getCenter(group).dx,
+        closeTo(tester.getCenter(find.byType(MrDeskLocalId)).dx, 1));
     await tester.tap(find.byTooltip('Copiar ID'));
     expect(copied, isTrue);
+  });
+  testWidgets('identity group and navigation share the same axis at different widths',
+      (tester) async {
+    const identity = ValueKey('mrdesk-local-id-content');
+    const tabs = ValueKey('test-centered-tabs');
+    const selector = ValueKey('test-view-selector');
+    const frame = ValueKey('test-alignment-frame');
+    for (final width in [560.0, 700.0, 800.0, 1100.0]) {
+      await tester.binding.setSurfaceSize(Size(width + 20, 600));
+      for (final id in ['128 118 149', '1 839 016 782', 'Gerando...']) {
+        await tester.pumpWidget(MaterialApp(home: Scaffold(body: Center(
+          child: SizedBox(key: frame, width: width, child: Column(children: [
+            MrDeskLocalId(id: id, onInfo: () {}, onCopy: () {}),
+            Padding(padding: const EdgeInsets.symmetric(horizontal: 24),
+              child: MrDeskCenteredNavigation(
+                tabs: Row(key: tabs, mainAxisSize: MainAxisSize.min, children: const [
+                  SizedBox(width: 180, height: 43),
+                  SizedBox(width: 120, height: 43),
+                  SizedBox(width: 130, height: 43),
+                ]),
+                viewSelector: MrDeskDeviceViewSelector(key: selector,
+                  value: MrDeskDeviceView.largeIcons, onChanged: (_) {}),
+              )),
+          ])),
+        ))));
+        final center = tester.getCenter(find.byKey(frame)).dx;
+        expect(tester.getCenter(find.byKey(identity)).dx, closeTo(center, 1));
+        expect(tester.getCenter(find.byKey(tabs)).dx, closeTo(center, 1));
+        expect(tester.getRect(find.byKey(selector)).right,
+            closeTo(tester.getRect(find.byKey(frame)).right - 24, 1));
+        expect(tester.takeException(), isNull);
+      }
+    }
+    await tester.binding.setSurfaceSize(null);
   });
   testWidgets('only ready status displays a check', (tester) async {
     for (final status in MrDeskServerState.values) {
