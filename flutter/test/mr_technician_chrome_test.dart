@@ -317,6 +317,32 @@ void main() {
     }
     await tester.binding.setSurfaceSize(null);
   });
+  testWidgets('view selector fits its reserved width in Material 2 and 3',
+      (tester) async {
+    const key = ValueKey('bounded-view-selector');
+    for (final material3 in [false, true]) {
+      for (final brightness in Brightness.values) {
+        var selected = MrDeskDeviceView.largeIcons;
+        await tester.pumpWidget(MaterialApp(
+          theme: ThemeData(useMaterial3: material3, brightness: brightness),
+          home: Scaffold(body: Align(alignment: Alignment.topRight,
+            child: SizedBox(width: 113, child: Align(
+              alignment: Alignment.centerRight,
+              child: MrDeskDeviceViewSelector(key: key, value: selected,
+                onChanged: (next) => selected = next),
+            )),
+          )),
+        ));
+        expect(tester.getSize(find.byKey(key)).width, 105);
+        for (final label in ['Ícones grandes', 'Ícones pequenos', 'Lista']) {
+          expect(tester.getSize(find.byTooltip(label)).width, 32);
+        }
+        await tester.tap(find.byTooltip('Lista'));
+        expect(selected, MrDeskDeviceView.list);
+        expect(tester.takeException(), isNull);
+      }
+    }
+  });
   testWidgets('only ready status displays a check', (tester) async {
     for (final status in MrDeskServerState.values) {
       await tester.pumpWidget(MaterialApp(home: Scaffold(body:

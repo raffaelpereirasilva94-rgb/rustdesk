@@ -197,13 +197,25 @@ class MrDeskDeviceViewSelector extends StatelessWidget {
                 border: Border.all(color: value == mode
                     ? const Color(0xFF5B7FE5) : Colors.transparent),
               ),
-              child: MrDeskIconButton(
-                tooltip: labels[mode.index],
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints.tightFor(width: 32, height: 32),
-                onPressed: () => onChanged(mode),
-                icon: Icon(icons[mode.index], size: 19,
-                  color: value == mode ? const Color(0xFF5B7FE5) : palette.muted),
+              // Material 3 IconButton uses ButtonStyle instead of its legacy
+              // constraints. Bound the outer render box in both Material modes.
+              child: SizedBox(
+                width: 32, height: 32,
+                child: MrDeskIconButton(
+                  tooltip: labels[mode.index],
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints.tightFor(width: 32, height: 32),
+                  style: IconButton.styleFrom(
+                    minimumSize: const Size(32, 32),
+                    maximumSize: const Size(32, 32),
+                    padding: EdgeInsets.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    visualDensity: VisualDensity.standard,
+                  ),
+                  onPressed: () => onChanged(mode),
+                  icon: Icon(icons[mode.index], size: 19,
+                    color: value == mode ? const Color(0xFF5B7FE5) : palette.muted),
+                ),
               ),
             ),
           ),
@@ -351,14 +363,26 @@ class MrDeskLocalId extends StatelessWidget {
           Text(id, style: const TextStyle(color: Color(0xFF5B7FE5),
               fontSize: 46, fontWeight: FontWeight.w600)),
           const SizedBox(width: 20),
-          MrDeskIconButton(tooltip: 'Informações do ID', onPressed: onInfo,
-            padding: EdgeInsets.zero,
-            constraints: const BoxConstraints.tightFor(width: 40, height: 40),
-            icon: Icon(Icons.info_outline, color: palette.foreground, size: 22)),
-          MrDeskIconButton(tooltip: 'Copiar ID', onPressed: onCopy,
-            padding: EdgeInsets.zero,
-            constraints: const BoxConstraints.tightFor(width: 40, height: 40),
-            icon: Icon(Icons.copy_outlined, color: palette.foreground, size: 22)),
+          SizedBox(width: 40, height: 40, child:
+            MrDeskIconButton(tooltip: 'Informações do ID', onPressed: onInfo,
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints.tightFor(width: 40, height: 40),
+              style: IconButton.styleFrom(
+                minimumSize: const Size(40, 40),
+                padding: EdgeInsets.zero,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              icon: Icon(Icons.info_outline, color: palette.foreground, size: 22))),
+          SizedBox(width: 40, height: 40, child:
+            MrDeskIconButton(tooltip: 'Copiar ID', onPressed: onCopy,
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints.tightFor(width: 40, height: 40),
+              style: IconButton.styleFrom(
+                minimumSize: const Size(40, 40),
+                padding: EdgeInsets.zero,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              icon: Icon(Icons.copy_outlined, color: palette.foreground, size: 22))),
         ]),
       ),
     );
