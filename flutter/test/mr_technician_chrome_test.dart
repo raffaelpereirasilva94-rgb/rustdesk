@@ -283,10 +283,10 @@ void main() {
     await tester.tap(find.byTooltip('Copiar ID'));
     expect(copied, isTrue);
   });
-  testWidgets('identity group and navigation share the same axis at different widths',
+  testWidgets('identity stays centered while navigation is left aligned at different widths',
       (tester) async {
     const identity = ValueKey('mrdesk-local-id-content');
-    const tabs = ValueKey('test-centered-tabs');
+    const tabs = ValueKey('test-leading-tabs');
     const selector = ValueKey('test-view-selector');
     const frame = ValueKey('test-alignment-frame');
     for (final width in [560.0, 700.0, 800.0, 1100.0]) {
@@ -296,7 +296,7 @@ void main() {
           child: SizedBox(key: frame, width: width, child: Column(children: [
             MrDeskLocalId(id: id, onInfo: () {}, onCopy: () {}),
             Padding(padding: const EdgeInsets.symmetric(horizontal: 24),
-              child: MrDeskCenteredNavigation(
+              child: MrDeskDeviceNavigation(
                 tabs: Row(key: tabs, mainAxisSize: MainAxisSize.min, children: const [
                   SizedBox(width: 180, height: 43),
                   SizedBox(width: 120, height: 43),
@@ -309,7 +309,17 @@ void main() {
         ))));
         final center = tester.getCenter(find.byKey(frame)).dx;
         expect(tester.getCenter(find.byKey(identity)).dx, closeTo(center, 1));
-        expect(tester.getCenter(find.byKey(tabs)).dx, closeTo(center, 1));
+        expect(tester.getRect(find.byKey(tabs)).left,
+            closeTo(tester.getRect(find.byKey(frame)).left + 24, 1));
+        if (width - 48 >= 550) {
+          expect(tester.getCenter(find.byKey(tabs)).dy,
+              closeTo(tester.getCenter(find.byKey(selector)).dy, 1));
+          expect(tester.getRect(find.byKey(tabs)).right,
+              lessThan(tester.getRect(find.byKey(selector)).left));
+        } else {
+          expect(tester.getRect(find.byKey(selector)).top,
+              greaterThanOrEqualTo(tester.getRect(find.byKey(tabs)).bottom));
+        }
         expect(tester.getRect(find.byKey(selector)).right,
             closeTo(tester.getRect(find.byKey(frame)).right - 24, 1));
         expect(tester.takeException(), isNull);

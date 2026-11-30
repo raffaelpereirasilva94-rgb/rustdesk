@@ -307,11 +307,11 @@ class MrDeskTechnicianPalette {
   Color get selected => dark ? const Color(0xFF111A28) : const Color(0xFFE5EBFA);
 }
 
-// Center the entire visible identity group and the navigation on the same
-// physical axis. On narrow windows place the view controls on a separate
-// right-aligned line rather than shifting the tabs or hiding controls.
-class MrDeskCenteredNavigation extends StatelessWidget {
-  const MrDeskCenteredNavigation({super.key, required this.tabs,
+// Keep navigation at the same leading edge as the device sections.
+// The device identity above remains independently centered.
+// Narrow windows retain access to every control without horizontal overflow.
+class MrDeskDeviceNavigation extends StatelessWidget {
+  const MrDeskDeviceNavigation({super.key, required this.tabs,
     required this.viewSelector});
   final Widget tabs;
   final Widget viewSelector;
@@ -319,21 +319,22 @@ class MrDeskCenteredNavigation extends StatelessWidget {
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, constraints) {
-      const sideWidth = 113.0; // three 32px buttons + gaps + 8px separation
-      final centeredTabs = Center(child: SingleChildScrollView(
-        scrollDirection: Axis.horizontal, child: tabs,
-      ));
-      if (constraints.maxWidth < 710) {
-        return Column(children: [
-          centeredTabs,
+      final leadingTabs = Align(
+        alignment: Alignment.centerLeft,
+        child: SingleChildScrollView(
+          scrollDirection: Axis.horizontal, child: tabs,
+        ),
+      );
+      if (constraints.maxWidth < 550) {
+        return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          leadingTabs,
           Align(alignment: Alignment.centerRight, child: viewSelector),
         ]);
       }
       return Row(children: [
-        const SizedBox(width: sideWidth),
-        Expanded(child: centeredTabs),
-        SizedBox(width: sideWidth,
-          child: Align(alignment: Alignment.centerRight, child: viewSelector)),
+        Expanded(child: leadingTabs),
+        const SizedBox(width: 8),
+        viewSelector,
       ]);
     },
   );

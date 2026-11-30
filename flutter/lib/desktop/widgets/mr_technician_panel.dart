@@ -316,7 +316,7 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
                     child: Text(widget.systemError, style: const TextStyle(color: Colors.redAccent))),
                 Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 24),
-                  child: MrDeskCenteredNavigation(
+                  child: MrDeskDeviceNavigation(
                     tabs: Row(mainAxisSize: MainAxisSize.min, children: [
                       if (_visible(0)) _tab(0, selected, Icons.desktop_windows_outlined, 'Sessões recentes'),
                       if (_visible(1)) _tab(1, selected, Icons.star_border_rounded, 'Favoritos'),
