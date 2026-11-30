@@ -1,8 +1,8 @@
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/widgets/mr_desk_icon_button.dart';
+import 'package:flutter_hbb/desktop/widgets/mr_desk_brand_icon.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/consts.dart';
@@ -25,37 +25,6 @@ const _card = Color(0xFF181E28);
 const _border = Color(0xFF485366);
 const _blue = Color(0xFF1688FF);
 const _white = Color(0xFFF8FAFC);
-
-// Resized PNG from the original MR Automação Comercial logo supplied by
-// the maintainer. Embedded to keep the visual preview asset-only.
-final _logo = base64Decode(
-  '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'
-);
 
 void _quitClient() {
   // Match the existing incoming-only Quit action and portable-service cleanup.
@@ -251,12 +220,11 @@ class _Brand extends StatelessWidget {
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Image.memory(_logo, width: 76, height: 76, fit: BoxFit.contain,
-                semanticLabel: 'MR Automação Comercial'),
+            const MrDeskBrandIcon(size: 76),
             const SizedBox(width: 12),
             Container(width: 1.4, height: 47, color: _blue),
             const SizedBox(width: 12),
-            const Text('MR Remote',
+            const Text('MRDesk',
                 style: TextStyle(color: _white, fontSize: 24,
                     fontWeight: FontWeight.w700, letterSpacing: -.4)),
           ],

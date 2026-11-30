@@ -161,6 +161,97 @@ double mrDeskCardWidth(double available) {
   return math.min(320.0, (available - (columns - 1) * 12) / columns);
 }
 
+enum MrDeskDeviceView { largeIcons, smallIcons, list }
+
+const mrDeskDeviceViewOption = 'mrdesk-device-view-v1';
+
+MrDeskDeviceView mrDeskDeviceViewFromOption(String value) {
+  for (final mode in MrDeskDeviceView.values) {
+    if (mode.name == value) return mode;
+  }
+  return MrDeskDeviceView.largeIcons;
+}
+
+class MrDeskDeviceViewSelector extends StatelessWidget {
+  const MrDeskDeviceViewSelector({super.key, required this.value,
+    required this.onChanged});
+  final MrDeskDeviceView value;
+  final ValueChanged<MrDeskDeviceView> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = MrDeskTechnicianPalette(
+        Theme.of(context).brightness == Brightness.dark);
+    const labels = ['Ícones grandes', 'Ícones pequenos', 'Lista'];
+    const icons = [Icons.grid_view_rounded, Icons.apps_rounded, Icons.view_list_outlined];
+    return Row(mainAxisSize: MainAxisSize.min, children: [
+      for (final mode in MrDeskDeviceView.values)
+        Padding(
+          padding: const EdgeInsets.only(left: 3),
+          child: Semantics(
+            selected: value == mode,
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: value == mode ? palette.selected : Colors.transparent,
+                borderRadius: BorderRadius.circular(4),
+                border: Border.all(color: value == mode
+                    ? const Color(0xFF5B7FE5) : Colors.transparent),
+              ),
+              child: MrDeskIconButton(
+                tooltip: labels[mode.index],
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints.tightFor(width: 32, height: 32),
+                onPressed: () => onChanged(mode),
+                icon: Icon(icons[mode.index], size: 19,
+                  color: value == mode ? const Color(0xFF5B7FE5) : palette.muted),
+              ),
+            ),
+          ),
+        ),
+    ]);
+  }
+}
+
+// Large and compact cards retain the same device identity and actions.
+// Lists stretch to the available width, independent of the number of peers.
+double mrDeskViewCardWidth(double available, MrDeskDeviceView mode) {
+  if (available <= 0) return 0;
+  if (mode == MrDeskDeviceView.list) return available;
+  final large = mode == MrDeskDeviceView.largeIcons;
+  final columns = ((available + 12) / (large ? 222 : 190))
+      .floor().clamp(1, large ? 6 : 8).toInt();
+  return math.min(large ? 280.0 : 240.0,
+      (available - (columns - 1) * 12) / columns);
+}
+
+double mrDeskDeviceArtworkRatio(MrDeskDeviceView mode) =>
+    mode == MrDeskDeviceView.largeIcons ? 1.75 : 4.5;
+
+class MrDeskDeviceCollection extends StatelessWidget {
+  const MrDeskDeviceCollection({super.key, required this.mode,
+    required this.children});
+  final MrDeskDeviceView mode;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, constraints) {
+      if (mode == MrDeskDeviceView.list) {
+        return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          for (var i = 0; i < children.length; i++) ...[
+            if (i != 0) const SizedBox(height: 4),
+            children[i],
+          ],
+        ]);
+      }
+      final width = mrDeskViewCardWidth(constraints.maxWidth, mode);
+      return Wrap(spacing: 12, runSpacing: 12, children: [
+        for (final child in children) SizedBox(width: width, child: child),
+      ]);
+    },
+  );
+}
+
 enum MrDeskServerState { ready, connecting, disconnected, unavailable }
 
 MrDeskServerState mrDeskServerState(int? status, {required bool stopped}) {

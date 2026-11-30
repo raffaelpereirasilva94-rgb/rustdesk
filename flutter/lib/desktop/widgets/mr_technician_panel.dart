@@ -62,6 +62,8 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
   late final _tabs = gFFI.peerTabModel;
   late final Listenable _models = Listenable.merge([_recent, _favorites, _lan, _tabs]);
   int _selected = 0;
+  MrDeskDeviceView _deviceView = MrDeskDeviceView.largeIcons;
+  Future<void> _viewSave = Future<void>.value();
   Set<String> _favoriteIds = {};
   Timer? _timer;
   bool _active = true, _querying = false, _updatingFavorites = false;
@@ -71,6 +73,12 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
   @override
   void initState() {
     super.initState();
+    try {
+      _deviceView = mrDeskDeviceViewFromOption(
+          bind.getLocalFlutterOption(k: mrDeskDeviceViewOption));
+    } catch (e) {
+      debugPrint('MR device view preference: $e');
+    }
     if (!_secondary) windowManager.addListener(this);
     final available = [0, 1, 2].where(_visible).toList();
     if (available.isNotEmpty) _selected = available.first;
@@ -262,6 +270,18 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
       _updatingFavorites = false;
     }
   }
+  void _selectDeviceView(MrDeskDeviceView mode) {
+    if (mode == _deviceView) return;
+    setState(() => _deviceView = mode);
+    // Serialize writes so rapid switching saves the last selected mode.
+    _viewSave = _viewSave.then((_) async {
+      await bind.setLocalFlutterOption(k: mrDeskDeviceViewOption, v: mode.name);
+    }).catchError((Object e, StackTrace stack) {
+      debugPrint('MR device view save: $e');
+      if (mounted) showToast('Não foi possível salvar o modo de visualização.');
+    });
+  }
+
   void _select(int i) {
     if (!_visible(i) || isOptionFixed(kOptionPeerTabIndex)) return;
     setState(() => _selected = i);
@@ -294,12 +314,23 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
                 if (widget.systemError.isNotEmpty)
                   Padding(padding: const EdgeInsets.all(8),
                     child: Text(widget.systemError, style: const TextStyle(color: Colors.redAccent))),
-                Padding(padding: const EdgeInsets.symmetric(horizontal: 24),
-                  child: Center(child: SingleChildScrollView(scrollDirection: Axis.horizontal, child: Row(mainAxisSize: MainAxisSize.min, children: [
-                    if (_visible(0)) _tab(0, selected, Icons.desktop_windows_outlined, 'Sessões recentes'),
-                    if (_visible(1)) _tab(1, selected, Icons.star_border_rounded, 'Favoritos'),
-                    if (_visible(2)) _tab(2, selected, Icons.radar_rounded, 'Encontrados'),
-                  ])))),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 24),
+                  child: LayoutBuilder(builder: (context, limits) => Row(children: [
+                    if (limits.maxWidth >= 760) const SizedBox(width: 113),
+                    Expanded(child: Center(child: SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: Row(mainAxisSize: MainAxisSize.min, children: [
+                          if (_visible(0)) _tab(0, selected, Icons.desktop_windows_outlined, 'Sessões recentes'),
+                          if (_visible(1)) _tab(1, selected, Icons.star_border_rounded, 'Favoritos'),
+                          if (_visible(2)) _tab(2, selected, Icons.radar_rounded, 'Encontrados'),
+                        ]),
+                      ))),
+                    const SizedBox(width: 8),
+                    MrDeskDeviceViewSelector(value: _deviceView,
+                        onChanged: _selectDeviceView),
+                  ])),
+                ),
                 Divider(height: 1, color: _border, indent: 24, endIndent: 24),
                 Expanded(child: SingleChildScrollView(
                   padding: const EdgeInsets.fromLTRB(24, 18, 24, 20),
@@ -513,11 +544,9 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
       if (devices.isEmpty)
         Padding(padding: const EdgeInsets.symmetric(vertical: 20),
           child: Text('Nenhum computador nesta lista.', style: TextStyle(color: _muted)))
-      else LayoutBuilder(builder: (context, constraints) {
-        final width = mrDeskCardWidth(constraints.maxWidth);
-        return Wrap(spacing: 12, runSpacing: 12, children: devices.map((peer) =>
-          SizedBox(width: width, child: _device(peer, tab))).toList());
-      }),
+      else MrDeskDeviceCollection(mode: _deviceView, children: [
+        for (final peer in devices) _device(peer, tab),
+      ]),
     ]);
   }
   Widget _device(Peer peer, PeerTabIndex tab) {
@@ -526,6 +555,9 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
     final BasePeerCard menu = tab == PeerTabIndex.recent ? RecentPeerCard(peer: peer) :
         tab == PeerTabIndex.fav ? FavoritePeerCard(peer: peer) : DiscoveredPeerCard(peer: peer);
     final favorite = _favoriteIds.contains(peer.id);
+    if (_deviceView == MrDeskDeviceView.list) {
+      return _deviceRow(peer, tab, title, menu, favorite);
+    }
     return Tooltip(message: title + ' • ' + formatID(peer.id),
       child: Material(color: _surface, borderRadius: BorderRadius.circular(8), clipBehavior: Clip.antiAlias,
         child: InkWell(
@@ -533,7 +565,7 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
           onTap: () { _id.id = peer.id; },
           child: Container(decoration: BoxDecoration(border: Border.all(color: _border), borderRadius: BorderRadius.circular(8)),
             child: Column(children: [
-              AspectRatio(aspectRatio: 3.3, child: Stack(fit: StackFit.expand, children: [
+              AspectRatio(aspectRatio: mrDeskDeviceArtworkRatio(_deviceView), child: Stack(fit: StackFit.expand, children: [
                 // Decorative artwork, never a captured remote screen.
                 CustomPaint(painter: _DeviceArtwork(peer.id)),
                 Positioned(top: 9, left: 10, child: Tooltip(
@@ -567,6 +599,69 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
         ),
       ));
   }
+  Widget _deviceRow(Peer peer, PeerTabIndex tab, String title,
+      BasePeerCard menu, bool favorite) {
+    return Tooltip(message: '$title • ${formatID(peer.id)}',
+      child: Material(color: _surface, borderRadius: BorderRadius.circular(5),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: () => _id.id = peer.id,
+          onDoubleTap: () { if (!bind.isIncomingOnly()) connectInPeerTab(context, peer, tab); },
+          child: Container(height: 58,
+            decoration: BoxDecoration(border: Border.all(color: _border),
+              borderRadius: BorderRadius.circular(5)),
+            child: Row(children: [
+              SizedBox(width: 66, height: double.infinity,
+                child: CustomPaint(painter: _DeviceArtwork(peer.id),
+                  child: const Center(child: Icon(Icons.desktop_windows_outlined,
+                      color: Colors.white, size: 20)))),
+              const SizedBox(width: 10),
+              Tooltip(message: peer.online ? 'Online' : 'Offline ou ainda não consultado',
+                child: Container(width: 11, height: 11,
+                  decoration: BoxDecoration(shape: BoxShape.circle,
+                    color: peer.online ? _green : const Color(0xFF9CA3AF)))),
+              const SizedBox(width: 9),
+              Expanded(child: Column(mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text(title, maxLines: 1, overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: _white, fontSize: 13, fontWeight: FontWeight.w600)),
+                  if (title != formatID(peer.id)) Text(formatID(peer.id),
+                    maxLines: 1, overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: _muted, fontSize: 12)),
+                ])),
+              if (_visible(1)) MrDeskIconButton(
+                tooltip: favorite ? 'Remover dos favoritos' : 'Adicionar aos favoritos',
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints.tightFor(width: 34, height: 34),
+                onPressed: () => _toggleFavorite(peer),
+                icon: Icon(favorite ? Icons.star_rounded : Icons.star_border_rounded,
+                  color: favorite ? const Color(0xFFFFC857) : _muted, size: 19)),
+              if (!bind.isIncomingOnly()) MrDeskIconButton(
+                tooltip: 'Conectar',
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints.tightFor(width: 34, height: 34),
+                onPressed: () => connectInPeerTab(context, peer, tab),
+                icon: Icon(Icons.arrow_forward, color: _white, size: 19)),
+              Builder(builder: (buttonContext) => MrDeskIconButton(
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints.tightFor(width: 35, height: 34),
+                tooltip: 'Mais opções',
+                onPressed: () async {
+                  final box = buttonContext.findRenderObject() as RenderBox;
+                  final pos = box.localToGlobal(box.size.center(Offset.zero));
+                  await menu.showMrTechnicianMenu(buttonContext,
+                      RelativeRect.fromLTRB(pos.dx, pos.dy, pos.dx, pos.dy));
+                  if (mounted) _refreshFavorites();
+                },
+                icon: Icon(Icons.more_vert, color: _white, size: 20))),
+              const SizedBox(width: 4),
+            ]),
+          ),
+        ),
+      ),
+    );
+  }
+
 }
 
 class _DeviceArtwork extends CustomPainter {

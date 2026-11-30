@@ -23,6 +23,57 @@ void main() {
     }
     expect(mrDeskCardWidth(0), 0);
   });
+  test('device view option round-trips and defaults to large icons', () {
+    for (final mode in MrDeskDeviceView.values) {
+      expect(mrDeskDeviceViewFromOption(mode.name), mode);
+    }
+    expect(mrDeskDeviceViewFromOption(''), MrDeskDeviceView.largeIcons);
+    expect(mrDeskDeviceViewFromOption('invalid'), MrDeskDeviceView.largeIcons);
+    expect(mrDeskDeviceArtworkRatio(MrDeskDeviceView.smallIcons),
+        greaterThan(mrDeskDeviceArtworkRatio(MrDeskDeviceView.largeIcons)));
+    for (final w in [160.0, 320.0, 1020.0, 1400.0]) {
+      for (final mode in MrDeskDeviceView.values) {
+        expect(mrDeskViewCardWidth(w, mode), inInclusiveRange(1, w));
+      }
+      expect(mrDeskViewCardWidth(w, MrDeskDeviceView.list), w);
+    }
+  });
+  testWidgets('view selector changes all device sections without losing their items',
+      (tester) async {
+    var mode = MrDeskDeviceView.largeIcons;
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: StatefulBuilder(
+      builder: (context, setState) => Column(children: [
+        MrDeskDeviceViewSelector(value: mode,
+            onChanged: (next) => setState(() => mode = next)),
+        for (final section in ['recent', 'favorite', 'found'])
+          MrDeskDeviceCollection(mode: mode, children: [
+            SizedBox(key: ValueKey(section), height: 24),
+            const SizedBox(height: 24),
+          ]),
+      ]),
+    ))));
+    expect(find.byType(Wrap), findsNWidgets(3));
+    final large = tester.getSize(find.byKey(const ValueKey('recent'))).width;
+    await tester.tap(find.byTooltip('Ícones pequenos'));
+    await tester.pumpAndSettle();
+    expect(mode, MrDeskDeviceView.smallIcons);
+    expect(find.byType(Wrap), findsNWidgets(3));
+    expect(tester.getSize(find.byKey(const ValueKey('recent'))).width,
+        lessThanOrEqualTo(large));
+    await tester.tap(find.byTooltip('Lista'));
+    await tester.pumpAndSettle();
+    expect(mode, MrDeskDeviceView.list);
+    expect(find.byType(Wrap), findsNothing);
+    expect(tester.getSize(find.byKey(const ValueKey('recent'))).width,
+        greaterThan(large));
+    for (final section in ['recent', 'favorite', 'found']) {
+      expect(find.byKey(ValueKey(section)), findsOneWidget);
+    }
+    await tester.tap(find.byTooltip('Ícones grandes'));
+    await tester.pumpAndSettle();
+    expect(mode, MrDeskDeviceView.largeIcons);
+    expect(tester.takeException(), isNull);
+  });
   testWidgets('new session requests a separate home window on each click',
       (tester) async {
     var opened = 0;

@@ -7,6 +7,7 @@ import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart' hide TabBarTheme;
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/desktop/widgets/mr_desk_brand_icon.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/pages/remote_page.dart';
 import 'package:flutter_hbb/desktop/pages/view_camera_page.dart';
@@ -655,7 +656,12 @@ class _DesktopTabState extends State<DesktopTab>
                       child: Row(children: [
                         Offstage(
                           offstage: !showLogo,
-                          child: loadIcon(16),
+                          child: isWindows &&
+                              (const bool.fromEnvironment('MR_TECHNICIAN_PREVIEW') ||
+                               const bool.fromEnvironment('MR_CLIENT_PREVIEW') ||
+                               bind.isIncomingOnly())
+                            ? const MrDeskBrandIcon(size: 16)
+                            : loadIcon(16),
                         ),
                         Offstage(
                             offstage: !showTitle,
