@@ -573,6 +573,8 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
                   child: Container(width: 12, height: 12, decoration: BoxDecoration(shape: BoxShape.circle,
                     color: peer.online ? _green : const Color(0xFF9CA3AF))))),
                 if (_visible(1)) Positioned(top: 0, right: 1, child: MrDeskIconButton(
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints.tightFor(width: 32, height: 32),
                   tooltip: favorite ? 'Remover dos favoritos' : 'Adicionar aos favoritos',
                   onPressed: () => _toggleFavorite(peer),
                   icon: Icon(favorite ? Icons.star_rounded : Icons.star_border_rounded,
@@ -642,6 +644,13 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
                 constraints: const BoxConstraints.tightFor(width: 34, height: 34),
                 onPressed: () => connectInPeerTab(context, peer, tab),
                 icon: Icon(Icons.arrow_forward, color: _white, size: 19)),
+              if (!bind.isIncomingOnly()) MrDeskIconButton(
+                tooltip: 'Transferir arquivos',
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints.tightFor(width: 34, height: 34),
+                onPressed: () => connectInPeerTab(context, peer, tab,
+                    isFileTransfer: true),
+                icon: Icon(Icons.file_open_outlined, color: _white, size: 19)),
               Builder(builder: (buttonContext) => MrDeskIconButton(
                 padding: EdgeInsets.zero,
                 constraints: const BoxConstraints.tightFor(width: 35, height: 34),
