@@ -1,0 +1,196 @@
+"""Recover the exact Windows Client application folder from CircleCI #42/job 137."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import urllib.parse
+import urllib.request
+
+BASE = "https://circleci.com/api/v2"
+PROJECT = "circleci/WHmNLasUeC6Qr1kjX3jNs3/4c34a7ca-50e6-47bb-ad6d-6cb6cbbd1f26"
+WORKFLOW = "a77b786e-33f1-49b5-82d6-8ab9706cec56"
+JOB = "352193ba-7fbc-40c1-908e-8bbf31a88eaa"
+SOURCE = "1846dbe7533fcd30fd7fb259d9a9322bf84be169"
+PINNED = {
+    "MRDesk-Cliente.exe": (364544, "DB1C77F66028DB73C9B0462607DAE34D9E4A8BCC96408A5A15E220B1EACCAA60"),
+    "librustdesk.dll": (41418240, "BFAD15605B0BFE860907446EF84A2C311B86DCF4C2B2DD0C2D987CE80056F70A"),
+    "flutter_windows.dll": (18049536, "295D3767A5E5C4017F4877E67A4A8926178ECDFBB1196C3BD21EC5F5097F5ED3"),
+    "dylib_virtual_display.dll": (310784, "9790E5D2B1B0A6E50CB727A3F2547EF497671B3FD53392E91DCF6974266D74B8"),
+    "data/app.so": (13812640, "4A8B0A9B5FDD9F9DB7F311CD3EDE338A7D94BA3F7C3AF251A084BF234A5B5D34"),
+    "data/icudtl.dat": (778864, "C12537022EF818991A7BFED41A76D8D6AE962FFBC0E6511AC762A5D0845E7F7C"),
+}
+# Exact original application inventory from job 138's packer log; supplemental
+# drivers and notices are excluded here because windows-package rebuilds/adds them.
+EXPECTED = set(PINNED) | set("""
+desktop_drop_plugin.dll
+desktop_multi_window_plugin.dll
+file_selector_windows_plugin.dll
+flutter_custom_cursor_plugin.dll
+flutter_gpu_texture_renderer_plugin.dll
+screen_retriever_plugin.dll
+texture_rgba_renderer_plugin.dll
+uni_links_desktop_plugin.dll
+url_launcher_windows_plugin.dll
+window_manager_plugin.dll
+window_size_plugin.dll
+""".split()) | {"data/flutter_assets/" + x for x in """
+AssetManifest.bin
+AssetManifest.json
+FontManifest.json
+NOTICES.Z
+fonts/MaterialIcons-Regular.otf
+packages/dash_chat_2/assets/placeholder.png
+packages/dash_chat_2/assets/profile_placeholder.png
+packages/flex_color_picker/assets/opacity.png
+packages/wakelock_plus/assets/no_sleep.js
+packages/window_manager/images/ic_chrome_close.png
+packages/window_manager/images/ic_chrome_maximize.png
+packages/window_manager/images/ic_chrome_minimize.png
+packages/window_manager/images/ic_chrome_unmaximize.png
+shaders/ink_sparkle.frag
+""".split()} | {"data/flutter_assets/assets/" + x for x in """
+actions.svg actions_mobile.svg address_book.ttf android.svg arrow.svg auth-apple.svg
+auth-auth0.svg auth-default.svg auth-facebook.svg auth-github.svg auth-gitlab.svg
+auth-google.svg auth-microsoft.svg auth-okta.svg call_end.svg call_wait.svg chat.svg
+chat2.svg checkbox-outline.svg chevron_up_chevron_down.svg close.svg device_group.ttf
+display.svg display_switcher.svg dots.svg file.svg file_transfer.svg folder.svg
+folder_new.svg fullscreen.svg fullscreen_exit.svg gestures.ttf home.svg icon.png
+icon.svg insecure.svg insecure_relay.svg Inter-Italic-Variable.ttf Inter-OFL.txt
+Inter-Variable.ttf kb_layout_iso.svg kb_layout_not_iso.svg keyboard_mouse.svg
+linux.svg mac.svg message_24dp_5F6368.svg more.ttf peer_searchbar.ttf pinned.svg
+rec.svg record_screen.svg refresh.svg scam.png screen.svg search.svg secure.svg
+secure_relay.svg tabbar.ttf transfer.svg trash.svg unpinned.svg voice_call.svg
+voice_call_waiting.svg win.svg
+""".split()}
+SUCCESS_JOBS = {"windows-native-bootstrap", "windows-rust-clipboard-tests",
+                "windows-rust-core-tests", "windows-flutter-tests",
+                "windows-core-build", "windows-flutter-build"}
+
+
+def trusted(url):
+    u = urllib.parse.urlsplit(url)
+    h = u.hostname or ""
+    return (u.scheme == "https" and not u.username and not u.password
+            and (h == "circleci.com" or h.endswith(".circleci.com")
+                 or h == "circle-artifacts.com" or h.endswith(".circle-artifacts.com"))
+            and u.port in (None, 443))
+
+
+class SafeRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        u = urllib.parse.urlsplit(newurl)
+        if u.scheme != "https" or u.username or u.password:
+            raise RuntimeError("Unsafe redirect")
+        result = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if result is not None and not trusted(newurl):
+            result.remove_header("Circle-token")
+            result.remove_header("Authorization")
+        return result
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def main():
+    token = os.environ.pop("MRDESK_ARTIFACT_TOKEN", "")
+    require(bool(token), "MRDESK_ARTIFACT_TOKEN missing")
+    dest = Path(sys.argv[1]).resolve()
+    dest.mkdir(parents=True, exist_ok=False)
+    app = dest / "windows-app"
+    app.mkdir()
+    opener = urllib.request.build_opener(SafeRedirect())
+    headers = {"Circle-Token": token, "Accept": "application/json"}
+
+    def api(endpoint):
+        with opener.open(urllib.request.Request(BASE + endpoint, headers=headers), timeout=45) as response:
+            return json.load(response)
+
+    def pages(endpoint):
+        result, page = [], None
+        for _ in range(20):
+            payload = api(endpoint + ("?" + urllib.parse.urlencode({"page-token": page}) if page else ""))
+            result.extend(payload["items"])
+            page = payload.get("next_page_token")
+            if not page:
+                return result
+        raise ValueError("Unexpected pagination")
+
+    workflow = api("/workflow/" + WORKFLOW)
+    require(workflow["pipeline_number"] == 42 and workflow["project_slug"] == PROJECT
+            and workflow["name"] == "release-candidate", "Wrong workflow identity")
+    pipeline_id = workflow["pipeline_id"]
+    require(isinstance(pipeline_id, str) and len(pipeline_id) == 36
+            and all(c in "0123456789abcdef-" for c in pipeline_id), "Invalid pipeline id")
+    pipeline = api("/pipeline/" + pipeline_id)
+    vcs = pipeline.get("vcs") or {}
+    require(pipeline["number"] == 42 and vcs.get("revision") == SOURCE
+            and vcs.get("branch") == "feature/v0.2-distribution", "Original source revision or branch not verified")
+    jobs = pages("/workflow/" + WORKFLOW + "/job")
+    require(SUCCESS_JOBS <= {j["name"] for j in jobs if j["status"] == "success"}, "Original build/test evidence missing")
+    require(any(j["id"] == JOB and j["job_number"] == 137 and j["name"] == "windows-flutter-build"
+                and j["status"] == "success" for j in jobs), "Job 137 not successful or wrong identity")
+    print("PIPELINE_42_JOB_137_SOURCE_OK", flush=True)
+
+    items = pages("/project/" + PROJECT + "/137/artifacts")
+    selected = {}
+    for item in items:
+        parts = item["path"].replace("\\", "/").split("/")
+        if "windows-app-preview" not in parts:
+            continue
+        require(parts.count("windows-app-preview") == 1, "Ambiguous artifact path")
+        relative = "/".join(parts[parts.index("windows-app-preview") + 1:])
+        require(relative in EXPECTED, "Unexpected application artifact")
+        require(relative not in selected and item["node_index"] == 0 and trusted(item["url"]),
+                "Duplicate artifact, wrong node or untrusted URL")
+        selected[relative] = item["url"]
+    require(set(selected) == EXPECTED, "Original application inventory incomplete")
+    require(len(EXPECTED) == 95, "Unexpected expected-inventory size")
+    print("CLIENT_ARTIFACT_INVENTORY_OK=95", flush=True)
+
+    manifest = []
+    total = 0
+    for relative, url in sorted(selected.items()):
+        target = app.joinpath(*relative.split("/"))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        digest, size = hashlib.sha256(), 0
+        request = urllib.request.Request(url, headers={"Circle-Token": token})
+        with opener.open(request, timeout=90) as response, target.open("xb") as out:
+            while True:
+                chunk = response.read(1024 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                total += len(chunk)
+                require(size <= 100 * 1024 * 1024 and total <= 300 * 1024 * 1024,
+                        "Artifact size limit exceeded")
+                digest.update(chunk)
+                out.write(chunk)
+        actual = digest.hexdigest()
+        require(size > 0, "Empty application artifact")
+        if relative in PINNED:
+            expected_size, expected_hash = PINNED[relative]
+            require(size == expected_size and actual.upper() == expected_hash,
+                    "Original build-log SHA256 mismatch: " + relative)
+            print("BUILD_LOG_SHA256_OK: " + relative, flush=True)
+        manifest.append(actual + " *" + relative)
+    (dest / "recovered-files.sha256").write_text("\n".join(manifest) + "\n", encoding="ascii")
+    print("CLIENT_RECOVERY_OK files=95 independently_pinned=6", flush=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except ValueError as exc:
+        # Only our fixed validation messages are safe to print. JSON decoding
+        # exceptions can include remote content, so avoid those details.
+        if type(exc) is ValueError:
+            print("Client recovery failed: " + str(exc), file=sys.stderr)
+        else:
+            print("Client recovery failed: " + type(exc).__name__, file=sys.stderr)
+        sys.exit(1)
+    except Exception as exc:
+        print("Client recovery failed: " + type(exc).__name__, file=sys.stderr)
+        sys.exit(1)
