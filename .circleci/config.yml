@@ -812,7 +812,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'Checkout does not descend from approved source.' }
             $changes = @(git diff --no-renames --name-only $baseline HEAD --)
             if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect source.' }
-            $allowed = @('.circleci/config.yml','res/mrdesk/package-windows.ps1','res/mrdesk/fetch-technician-upgrade.py','docs/mr-remote/V0.2-DISTRIBUTION.md')
+            $allowed = @('.circleci/config.yml','res/mrdesk/package-windows.ps1','res/mrdesk/fetch-technician-upgrade.py','res/mrdesk/verify-msi-upgrade.py','docs/mr-remote/V0.2-DISTRIBUTION.md')
             if (@($changes | Where-Object { $allowed -cnotcontains $_ }).Count -gt 0) { throw 'Source changed beyond MSI-only scope.' }
             $repo = (Get-Location).Path
             $inputDir = Join-Path $repo '.mr-upgrade-input'
@@ -835,16 +835,8 @@ jobs:
             if (@(Compare-Object -ReferenceObject $before -DifferenceObject $after -CaseSensitive).Count -ne 0) { throw 'Application payload changed during packaging.' }
             $msi = Join-Path $output 'MRDesk-Tecnico-V0.2.1.msi'
             if (-not (Test-Path -LiteralPath $msi -PathType Leaf)) { throw 'Missing upgrade MSI.' }
-            $installer = New-Object -ComObject WindowsInstaller.Installer
-            $db = $installer.GetType().InvokeMember('OpenDatabase','InvokeMethod',$null,$installer,@($msi,0))
-            $sql = "SELECT SQL_VALUE FROM SQL_PROPERTY WHERE SQL_PROPERTY = 'ProductVersion'"
-            $sql = $sql.Replace('SQL_VALUE',([string][char]96+'Value'+[char]96)).Replace('SQL_PROPERTY',([string][char]96+'Property'+[char]96))
-            $view = $db.GetType().InvokeMember('OpenView','InvokeMethod',$null,$db,@($sql))
-            $view.GetType().InvokeMember('Execute','InvokeMethod',$null,$view,$null) | Out-Null
-            $record = $view.GetType().InvokeMember('Fetch','InvokeMethod',$null,$view,$null)
-            $version = $record.GetType().InvokeMember('StringData','GetProperty',$null,$record,@(1))
-            if ($version -notmatch '^0\.2\.1(?:\.0)?$') { throw 'Incorrect MSI ProductVersion.' }
-            Write-Host "MSI_UPGRADE_VERSION_OK=$version"
+            & python .\res\mrdesk\verify-msi-upgrade.py $msi
+            if ($LASTEXITCODE -ne 0) { throw 'MSI ProductVersion verification failed.' }
             Write-Host 'APP_PAYLOAD_UNCHANGED'
           no_output_timeout: 15m
       - store_artifacts:
