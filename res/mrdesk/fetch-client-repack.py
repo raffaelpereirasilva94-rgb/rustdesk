@@ -89,9 +89,13 @@ class SafeRedirect(urllib.request.HTTPRedirectHandler):
         return result
 
 
+class ValidationError(Exception):
+    pass
+
+
 def require(condition, message):
     if not condition:
-        raise ValueError(message)
+        raise ValidationError(message)
 
 
 def main():
@@ -116,7 +120,7 @@ def main():
             page = payload.get("next_page_token")
             if not page:
                 return result
-        raise ValueError("Unexpected pagination")
+        raise ValidationError("Unexpected pagination")
 
     workflow = api("/workflow/" + WORKFLOW)
     require(workflow["pipeline_number"] == 42 and workflow["project_slug"] == PROJECT
@@ -183,13 +187,8 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except ValueError as exc:
-        # Only our fixed validation messages are safe to print. JSON decoding
-        # exceptions can include remote content, so avoid those details.
-        if type(exc) is ValueError:
-            print("Client recovery failed: " + str(exc), file=sys.stderr)
-        else:
-            print("Client recovery failed: " + type(exc).__name__, file=sys.stderr)
+    except ValidationError as exc:
+        print("Client recovery failed: " + str(exc), file=sys.stderr)
         sys.exit(1)
     except Exception as exc:
         print("Client recovery failed: " + type(exc).__name__, file=sys.stderr)
