@@ -11,6 +11,10 @@ set(BINARY_NAME "rustdesk")
 if("$ENV{MRDESK_PREVIEW_BRANDING}" STREQUAL "1")
   set(BINARY_NAME "MRDesk")
   add_compile_definitions(MRDESK_PREVIEW_BRANDING)
+  if("$ENV{MRDESK_CLIENT_RELEASE}" STREQUAL "1")
+    set(BINARY_NAME "MRDesk-Cliente")
+    add_compile_definitions(MRDESK_CLIENT_RELEASE)
+  endif()
 endif()
 
 # Explicitly opt into modern CMake behaviors to avoid warnings with recent

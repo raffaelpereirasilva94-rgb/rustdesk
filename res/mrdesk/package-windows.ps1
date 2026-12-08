@@ -1,0 +1,113 @@
+param(
+    [Parameter(Mandatory=$true)][ValidateSet('technician','client')][string]$Role,
+    [Parameter(Mandatory=$true)][string]$App,
+    [Parameter(Mandatory=$true)][string]$Output
+)
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+function Assert-Exit([string]$Action) {
+    if ($LASTEXITCODE -ne 0) { throw "$Action failed (exit $LASTEXITCODE)" }
+}
+function Assert-File([string]$Path) {
+    $file = Get-Item -LiteralPath $Path -ErrorAction Stop
+    if ($file.PSIsContainer -or $file.Length -le 0) { throw "Invalid file: $Path" }
+}
+$repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
+$App = (Resolve-Path -LiteralPath $App).Path
+New-Item -ItemType Directory -Force $Output | Out-Null
+$Output = (Resolve-Path -LiteralPath $Output).Path
+$name = if ($Role -eq 'client') { 'MRDesk-Cliente' } else { 'MRDesk' }
+$exe = Join-Path $App "$name.exe"
+foreach ($file in @("$name.exe",'librustdesk.dll','flutter_windows.dll','dylib_virtual_display.dll','data\app.so','data\icudtl.dat','WindowInjection.dll','printer_driver_adapter.dll')) {
+    Assert-File (Join-Path $App $file)
+}
+foreach ($directory in @('usbmmidd_v2','drivers\RustDeskPrinterDriver')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $App $directory) -PathType Container)) { throw "Missing distribution component: $directory" }
+}
+$meta = (Get-Item -LiteralPath $exe).VersionInfo
+if ($meta.ProductName -cne 'MRDesk' -or $meta.OriginalFilename -cne "$name.exe" -or $meta.InternalName -cne $name) { throw 'Unexpected runner identity.' }
+$report = & python -c "import subprocess,sys; r=subprocess.run([sys.argv[1],'--mrdesk-release-profile'],capture_output=True,text=True,timeout=30,check=True,cwd=sys.argv[2]); print(r.stdout.strip())" $exe $App
+Assert-Exit 'Native release profile probe'
+$expected = if ($Role -eq 'client') { 'MRDESK_PROFILE=client;APP=MRDesk-Cliente;INCOMING_ONLY=true;INSTALL_DISABLED=true' } else { 'MRDESK_PROFILE=technician;APP=MRDesk;INCOMING_ONLY=false;INSTALL_DISABLED=false' }
+if (($report | Out-String).Trim() -cne $expected) { throw 'Native role probe failed. Refusing to package a preview or wrong profile.' }
+Write-Host 'MRDESK_NATIVE_PROFILE_OK'
+$revision = (& git -C $repo rev-parse HEAD | Out-String).Trim()
+Assert-Exit 'Source revision'
+Copy-Item -LiteralPath (Join-Path $repo 'LICENCE') -Destination (Join-Path $App 'LICENCE') -Force
+@('MRDesk is based on RustDesk, licensed under AGPL-3.0.','Original notices and third-party licenses remain applicable.',"Corresponding source: https://github.com/raffaelpereirasilva94-rgb/rustdesk/tree/$revision",'Candidate build; unsigned; manual homologation required.') | Set-Content -LiteralPath (Join-Path $App 'MRDesk-SOURCE.txt') -Encoding UTF8
+$artifact = if ($Role -eq 'client') { Join-Path $Output 'MRDesk-Cliente.exe' } else { Join-Path $Output 'MRDesk-Tecnico.msi' }
+if (Test-Path -LiteralPath $artifact) { throw 'Refusing to overwrite existing candidate.' }
+$vswhere = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
+$vs = & $vswhere -latest -products '*' -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+Assert-Exit 'VS 2022 discovery'
+if (-not $vs) { throw 'VS 2022 x64 required.' }
+if ($Role -eq 'technician') {
+    $temp = Join-Path $env:TEMP ("mrdesk-msi-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $temp | Out-Null
+    try {
+        Copy-Item -LiteralPath (Join-Path $repo 'res\msi') -Destination (Join-Path $temp 'msi') -Recurse
+        Copy-Item -LiteralPath (Join-Path $repo 'flutter\windows\runner\resources\app_icon.ico') -Destination (Join-Path $temp 'icon.ico')
+        $msi = Join-Path $temp 'msi'
+        $license = [IO.File]::ReadAllText((Join-Path $repo 'LICENCE'))
+        $escaped = $license.Replace('\','\\').Replace('{','\{').Replace('}','\}').Replace([string][char]13,'').Replace([string][char]10,'\par ')
+        [IO.File]::WriteAllText((Join-Path $msi 'Package\License.rtf'), ('{\rtf1\ansi ' + $escaped + '}'), [Text.Encoding]::ASCII)
+        Push-Location $msi
+        try {
+            & python preprocess.py --dist-dir $App --app-name MRDesk --manufacturer 'MR Automação Comercial' --version 0.2.0 --revision-version 0
+            Assert-Exit 'WiX preprocessing'
+            & nuget.exe restore msi.sln -NonInteractive
+            Assert-Exit 'NuGet restore'
+            & (Join-Path $vs 'MSBuild\Current\Bin\MSBuild.exe') msi.sln -restore '-p:Configuration=Release' '-p:Platform=x64' '/p:TargetVersion=Windows10'
+            Assert-Exit 'WiX MSI build'
+            $found = @(Get-ChildItem -Path 'Package\bin\*\Release\en-us\Package.msi' -File)
+            if ($found.Count -ne 1) { throw 'Expected exactly one x64 MSI.' }
+            Copy-Item -LiteralPath $found[0].FullName -Destination $artifact
+        } finally { Pop-Location }
+    } finally { Remove-Item -LiteralPath $temp -Recurse -Force }
+} else {
+    $toolchain = '1.85.1-x86_64-pc-windows-msvc'
+    if (-not (Get-Command rustup.exe -ErrorAction SilentlyContinue)) {
+        $root = Join-Path $env:TEMP 'mrdesk-packer-rustup'
+        New-Item -ItemType Directory -Force $root | Out-Null
+        $installer = Join-Path $root 'rustup-init.exe'
+        $url = 'https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe'
+        Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $installer
+        Invoke-WebRequest -UseBasicParsing -Uri "$url.sha256" -OutFile "$installer.sha256"
+        $checksum = Get-Content -LiteralPath "$installer.sha256" -Raw -Encoding ASCII
+        if ($checksum -notmatch '^\s*([a-fA-F0-9]{64})(?:\s|$)') { throw 'Invalid Rustup checksum.' }
+        if ((Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ine $Matches[1]) { throw 'Rustup hash mismatch.' }
+        $env:CARGO_HOME = Join-Path $root 'cargo'
+        $env:RUSTUP_HOME = Join-Path $root 'rustup'
+        & $installer -y --no-modify-path --profile minimal --default-host x86_64-pc-windows-msvc --default-toolchain none
+        Assert-Exit 'Rustup install'
+        $env:Path = "$env:CARGO_HOME\bin;$env:Path"
+    }
+    & rustup toolchain install $toolchain --profile minimal
+    Assert-Exit 'Portable toolchain'
+    $env:RUSTUP_TOOLCHAIN = $toolchain
+    $env:MRDESK_CLIENT_PACKAGER = '1'
+    $env:CARGO_TARGET_DIR = Join-Path $repo '.mr-portable-target'
+    $devEnvironment = & cmd.exe /d /c ('call "' + (Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat') + '" >nul && set')
+    Assert-Exit 'MSVC environment'
+    foreach ($line in $devEnvironment) {
+        if ($line -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($Matches[1],$Matches[2],'Process') }
+    }
+    & git -C $repo submodule update --init --recursive
+    Assert-Exit 'Portable workspace submodules'
+    & python -m pip install --disable-pip-version-check 'brotli==1.1.0'
+    Assert-Exit 'Portable compression dependency'
+    Push-Location (Join-Path $repo 'libs\portable')
+    try {
+        & python generate.py -f $App -o . -e $exe -l 5
+        Assert-Exit 'Portable packer build'
+    } finally { Pop-Location }
+    $packed = Join-Path $env:CARGO_TARGET_DIR 'release\rustdesk-portable-packer.exe'
+    Assert-File $packed
+    if ((Get-Item -LiteralPath $packed).VersionInfo.OriginalFilename -cne 'MRDesk-Cliente.exe') { throw 'Portable branding mismatch.' }
+    Copy-Item -LiteralPath $packed -Destination $artifact
+}
+Assert-File $artifact
+$hash = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
+"$hash *$([IO.Path]::GetFileName($artifact))" | Set-Content -LiteralPath "$artifact.sha256" -Encoding ASCII
+@("source_commit=$revision","role=$Role","native_profile=$expected","artifact_sha256=$hash","status=unsigned candidate; not approved for production") | Set-Content -LiteralPath (Join-Path $Output 'distribution-provenance.txt') -Encoding ASCII
+Write-Host "MRDESK_DISTRIBUTION_CANDIDATE_OK role=$Role"

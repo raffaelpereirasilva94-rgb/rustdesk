@@ -163,6 +163,9 @@ inline std::optional<DWORD> HandleCommand(const wchar_t* command_line) {
        arguments[option.size()] != L'\t')) {
     return std::nullopt;
   }
+#ifdef MRDESK_CLIENT_RELEASE
+  return ERROR_ACCESS_DENIED;
+#endif
   int count = 0;
   wchar_t** args = CommandLineToArgvW(GetCommandLineW(), &count);
   if (!args) {

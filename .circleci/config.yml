@@ -8,7 +8,7 @@ parameters:
     default: false
   validation_suite:
     type: enum
-    enum: [all, rust-core, clipboard, flutter, owner-probe, rust-flutter, acl-chrome-probe, flutter-browser, package-verified, visual-preview, client-preview, technician-preview]
+    enum: [all, rust-core, clipboard, flutter, owner-probe, rust-flutter, acl-chrome-probe, flutter-browser, package-verified, visual-preview, client-preview, technician-preview, technician-distribution, client-distribution]
     default: all
 
 # Default: independent test jobs with native JUnit reports. Distribution and Smarter Testing opt-in; no deploy.
@@ -103,6 +103,10 @@ jobs:
     resource_class: windows.medium
     steps:
       - checkout
+      - run:
+          name: Validate MRDesk release inputs before native bootstrap
+          command: |
+            . .\res\mrdesk\release-env.ps1 -Suite '<< pipeline.parameters.validation_suite >>'
       - run:
           name: Calculate vcpkg cache identity
           command: |
@@ -584,6 +588,7 @@ jobs:
               if ((Get-Item -LiteralPath $source).Length -le 0) { throw "Empty bridge workspace file: $file" }
               Copy-Item -LiteralPath $source -Destination (Join-Path $repo $file) -Force
             }
+            . .\res\mrdesk\release-env.ps1 -Suite '<< pipeline.parameters.validation_suite >>'
             # Match the original build.py Windows sequence and release feature flags.
             $features = (& python .\build.py --portable --flutter --skip-portable-pack --hwcodec --vram --print-features | Out-String).Trim()
             Assert-NativeExit 'Resolve release features'
@@ -613,6 +618,8 @@ jobs:
               Write-Host "Built: $file ($($item.Length) bytes); SHA256=$((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash)"
             }
             $features | Set-Content -LiteralPath (Join-Path $output 'release-features.txt') -Encoding ASCII
+            $profile = if ($env:MRDESK_RELEASE_PROFILE) { $env:MRDESK_RELEASE_PROFILE } else { 'upstream' }
+            $profile | Set-Content -LiteralPath (Join-Path $output 'release-profile.txt') -Encoding ASCII
             Get-PSDrive -PSProvider FileSystem | Select-Object Name,@{N='Free_GiB';E={[math]::Round($_.Free/1GB,2)}} | Format-Table
             Write-Host 'RUST_CORE_BUILD_OK (native release libraries only; no Flutter application build or tests)'
           no_output_timeout: 25m
@@ -622,6 +629,7 @@ jobs:
             - target/release/librustdesk.dll
             - target/release/deps/dylib_virtual_display.dll
             - release-features.txt
+            - release-profile.txt
       - store_artifacts:
           path: .mr-core
           destination: rust-core-artifact
@@ -722,11 +730,20 @@ jobs:
             try {
               & $flutter pub get
               Assert-NativeExit 'Flutter release dependencies'
-              $brandedPreview = ('<< parameters.mr_client_preview >>' -eq 'true') -or ('<< parameters.mr_technician_preview >>' -eq 'true')
+              $suite = '<< pipeline.parameters.validation_suite >>'
+              $clientRelease = $suite -eq 'client-distribution'
+              $technicianRelease = $suite -eq 'technician-distribution'
+              $brandedPreview = ('<< parameters.mr_client_preview >>' -eq 'true') -or ('<< parameters.mr_technician_preview >>' -eq 'true') -or $clientRelease -or $technicianRelease
+              if ($clientRelease -or $technicianRelease) {
+                $expectedProfile = if ($clientRelease) { 'client' } else { 'technician' }
+                $actualProfile = (Get-Content -LiteralPath (Join-Path $workspace 'release-profile.txt') -Raw).Trim()
+                if ($actualProfile -cne $expectedProfile) { throw 'Native release profile mismatch.' }
+              }
               $env:MRDESK_PREVIEW_BRANDING = if ($brandedPreview) { '1' } else { '0' }
-              if ('<< parameters.mr_client_preview >>' -eq 'true') {
+              $env:MRDESK_CLIENT_RELEASE = if ($clientRelease) { '1' } else { '0' }
+              if (('<< parameters.mr_client_preview >>' -eq 'true') -or $clientRelease) {
                 & $flutter build windows --release --no-pub --dart-define=MR_CLIENT_PREVIEW=true
-              } elseif ('<< parameters.mr_technician_preview >>' -eq 'true') {
+              } elseif (('<< parameters.mr_technician_preview >>' -eq 'true') -or $technicianRelease) {
                 & $flutter test --no-pub test/mr_technician_chrome_test.dart
                 Assert-NativeExit 'MRDesk targeted UI tests'
                 & $flutter build windows --release --no-pub --dart-define=MR_TECHNICIAN_PREVIEW=true
@@ -738,11 +755,12 @@ jobs:
             $release = Join-Path $repo 'flutter\build\windows\x64\runner\Release'
             if (-not (Test-Path -LiteralPath $release -PathType Container)) { throw 'Flutter release folder missing.' }
             Copy-Item -LiteralPath (Join-Path $repo 'target\release\deps\dylib_virtual_display.dll') -Destination $release -Force
-            $appExe = if ($brandedPreview) { 'MRDesk.exe' } else { 'rustdesk.exe' }
+            $appExe = if ($clientRelease) { 'MRDesk-Cliente.exe' } elseif ($brandedPreview) { 'MRDesk.exe' } else { 'rustdesk.exe' }
+            $internalName = if ($clientRelease) { 'MRDesk-Cliente' } else { 'MRDesk' }
             if ($brandedPreview) {
               $exe = Get-Item -LiteralPath (Join-Path $release $appExe) -ErrorAction Stop
               $meta = $exe.VersionInfo
-              if ($meta.ProductName -cne 'MRDesk' -or $meta.OriginalFilename -cne 'MRDesk.exe' -or $meta.InternalName -cne 'MRDesk') {
+              if ($meta.ProductName -cne 'MRDesk' -or $meta.OriginalFilename -cne $appExe -or $meta.InternalName -cne $internalName) {
                 throw 'MRDesk executable metadata mismatch.'
               }
               if (Test-Path -LiteralPath (Join-Path $release 'rustdesk.exe')) { throw 'Unexpected legacy executable in branded preview.' }
@@ -811,7 +829,10 @@ jobs:
             $downloads = Join-Path $env:TEMP 'mr-package-downloads'
             New-Item -ItemType Directory -Force $stage,$output,$downloads | Out-Null
             Copy-Item -Path (Join-Path $inputApp '*') -Destination $stage -Recurse -Force
-            $required = @('rustdesk.exe','librustdesk.dll','flutter_windows.dll','dylib_virtual_display.dll','data\app.so','data\icudtl.dat')
+            $suite = '<< pipeline.parameters.validation_suite >>'
+            $role = if ($suite -eq 'client-distribution') { 'client' } elseif ($suite -eq 'technician-distribution') { 'technician' } else { 'upstream' }
+            $appExe = if ($role -eq 'client') { 'MRDesk-Cliente.exe' } elseif ($role -eq 'technician') { 'MRDesk.exe' } else { 'rustdesk.exe' }
+            $required = @($appExe,'librustdesk.dll','flutter_windows.dll','dylib_virtual_display.dll','data\app.so','data\icudtl.dat')
             foreach ($file in $required) {
               Assert-NonEmptyFile (Join-Path $stage $file)
               $originalHash = (Get-FileHash -LiteralPath (Join-Path $inputApp $file) -Algorithm SHA256).Hash
@@ -883,6 +904,10 @@ jobs:
             Assert-NonEmptyFile $adapter
             Copy-Item -LiteralPath $adapter -Destination $stage -Force
             Write-Host 'PRINTER_DRIVER_FILES_OK'
+            if ($role -ne 'upstream') {
+              & (Join-Path $repo 'res\mrdesk\package-windows.ps1') -Role $role -App $stage -Output $output
+              if (-not $?) { throw 'MRDesk distribution packaging failed.' }
+            }
             # Record individual file hashes and archive all application dependencies.
             $manifest = @(Get-ChildItem -LiteralPath $stage -File -Recurse -Force | Sort-Object FullName | ForEach-Object {
               $relative = $_.FullName.Substring($stage.Length + 1).Replace('\','/')
@@ -891,7 +916,7 @@ jobs:
             })
             if ($manifest.Count -eq 0) { throw 'Package manifest is empty.' }
             $manifest | Set-Content -LiteralPath (Join-Path $output 'files.sha256') -Encoding UTF8
-            $zipName = 'MRRemote-v0.1.0-windows-x64-test-unsigned.zip'
+            $zipName = if ($role -eq 'upstream') { 'MRRemote-v0.1.0-windows-x64-test-unsigned.zip' } else { "MRDesk-v0.2.0-$role-windows-x64-candidate-unsigned.zip" }
             $zip = Join-Path $output $zipName
             Add-Type -AssemblyName System.IO.Compression.FileSystem
             [IO.Compression.ZipFile]::CreateFromDirectory($stage,$zip,[IO.Compression.CompressionLevel]::Optimal,$false)
@@ -915,7 +940,7 @@ jobs:
             Write-Host "PACKAGE_FILES=$($manifest.Count)"
             Write-Host "PACKAGE_SIZE_MIB=$([math]::Round((Get-Item -LiteralPath $zip).Length/1MB,2))"
             Write-Host 'WINDOWS_PACKAGE_OK (unsigned test ZIP; application runtime and automated tests pending)'
-          no_output_timeout: 15m
+          no_output_timeout: 25m
       - store_artifacts:
           path: .mr-package-output
           destination: mr-remote-windows-x64-test

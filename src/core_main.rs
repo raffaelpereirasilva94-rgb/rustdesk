@@ -94,6 +94,21 @@ pub fn core_main() -> Option<CoreMainAction> {
         }
         i += 1;
     }
+    #[cfg(windows)]
+    if let Some(profile) = crate::common::mrdesk_release_profile() {
+        if args.len() == 1 && args[0] == "--mrdesk-release-profile" {
+            println!("MRDESK_PROFILE={};APP={};INCOMING_ONLY={};INSTALL_DISABLED={}",
+                profile, crate::get_app_name(), config::is_incoming_only(),
+                config::is_disable_installation());
+            return None;
+        }
+        if profile == "client" && (_is_flutter_invoke_new_connection ||
+            matches!(args.first().map(String::as_str),
+                Some("--install-service") | Some("--service") | Some("--deploy"))) {
+            return Some(CoreMainAction::ExitFailure(
+                hbb_common::anyhow::anyhow!("Command unavailable in MRDesk Client")));
+        }
+    }
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     if args.is_empty() {
         #[cfg(target_os = "linux")]

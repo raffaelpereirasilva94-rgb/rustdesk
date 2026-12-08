@@ -91,6 +91,23 @@ fn install_android_deps() {
 }
 
 fn main() {
+    for key in ["MRDESK_RELEASE_PROFILE", "MRDESK_ID_SERVER", "MRDESK_RELAY_SERVER", "MRDESK_SERVER_KEY"] {
+        println!("cargo:rerun-if-env-changed={}", key);
+    }
+    if let Ok(profile) = std::env::var("MRDESK_RELEASE_PROFILE") {
+        assert!(matches!(profile.as_str(), "technician" | "client"), "Invalid MRDesk release profile");
+        assert_eq!(std::env::var("CARGO_CFG_TARGET_OS").as_deref(), Ok("windows"));
+        for (key, port) in [("MRDESK_ID_SERVER", ":21116"), ("MRDESK_RELAY_SERVER", ":21117")] {
+            let value = std::env::var(key).expect("MRDesk release server required");
+            assert!(value.ends_with(port) && value.len() > port.len()
+                && value.bytes().all(|b| b.is_ascii_alphanumeric() || b".:-".contains(&b)),
+                "Invalid MRDesk release server");
+        }
+        let key = std::env::var("MRDESK_SERVER_KEY").expect("MRDesk public key required");
+        assert!(key.len() == 44 && key.ends_with('=')
+            && key[..43].bytes().all(|b| b.is_ascii_alphanumeric() || b"+/".contains(&b)),
+            "Invalid MRDesk public key");
+    }
     hbb_common::gen_version();
     install_android_deps();
     #[cfg(all(windows, feature = "inline"))]

@@ -184,8 +184,10 @@ def insert_components_between_tags(lines, index_start, app_name, dist_dir, templ
             # Don't generate Component Id and File Id like 'Component_{idx}' and 'File_{idx}'
             # because it will cause error
             # "Error WIX0130	The primary key 'xxxx' is duplicated in table 'Directory'"
+            component_guid = (uuid.uuid5(uuid.NAMESPACE_OID, app_name + ":" + relative.lower())
+                              if app_name == "MRDesk" else uuid.uuid4())
             to_insert_lines = f"""
-{indent}<Component Guid="{uuid.uuid4()}" {dir_attr}{condition_attr}>
+{indent}<Component Guid="{component_guid}" {dir_attr}{condition_attr}>
 {indent}{g_indent_unit}<File Source="{file_path.as_posix()}" KeyPath="yes" Checksum="yes"{disk_attr} />
 {indent}</Component>
 """
@@ -520,7 +522,9 @@ def replace_component_guids_in_wxs():
         for i, line in enumerate(lines):
             match = re.search(r'Component.+Guid="([^"]+)"', line)
             if match:
-                lines[i] = re.sub(r'Guid="[^"]+"', f'Guid="{uuid.uuid4()}"', line)
+                guid = (uuid.uuid5(uuid.NAMESPACE_OID, app_name + ":" + match.group(1).lower())
+                        if app_name == "MRDesk" else uuid.uuid4())
+                lines[i] = re.sub(r'Guid="[^"]+"', f'Guid="{guid}"', line)
 
         with open(file_path, "w", encoding="utf-8") as f:
             f.writelines(lines)
@@ -539,7 +543,8 @@ if __name__ == "__main__":
     if not init_global_vars(dist_dir, app_name, args):
         sys.exit(-1)
 
-    update_license_file(app_name)
+    if app_name != "MRDesk":
+        update_license_file(app_name)
 
     if not gen_pre_vars(args, dist_dir):
         sys.exit(-1)

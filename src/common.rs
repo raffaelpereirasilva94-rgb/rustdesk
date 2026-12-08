@@ -2506,7 +2506,57 @@ pub fn rustdesk_interval(i: Interval) -> ThrottledInterval {
     ThrottledInterval::new(i)
 }
 
+// Explicit native Windows distribution profile; absent in visual previews.
+#[cfg(windows)]
+pub fn mrdesk_release_profile() -> Option<&'static str> {
+    option_env!("MRDESK_RELEASE_PROFILE")
+}
+
+#[cfg(windows)]
+pub fn mrdesk_release_server() -> Option<crate::custom_server::CustomServer> {
+    mrdesk_release_profile()?;
+    Some(crate::custom_server::CustomServer {
+        host: option_env!("MRDESK_ID_SERVER")?.to_owned(),
+        relay: option_env!("MRDESK_RELAY_SERVER")?.to_owned(),
+        key: option_env!("MRDESK_SERVER_KEY")?.to_owned(),
+        api: String::new(),
+    })
+}
+
+#[cfg(windows)]
+fn apply_mrdesk_release_profile() -> bool {
+    let Some(profile) = mrdesk_release_profile() else { return false; };
+    let Some(server) = mrdesk_release_server() else {
+        panic!("Incomplete MRDesk release profile");
+    };
+    *config::APP_NAME.write().unwrap() = if profile == "client" {
+        "MRDesk-Cliente".to_owned()
+    } else {
+        "MRDesk".to_owned()
+    };
+    {
+        let mut settings = config::OVERWRITE_SETTINGS.write().unwrap();
+        settings.insert("custom-rendezvous-server".into(), server.host);
+        settings.insert("relay-server".into(), server.relay);
+        settings.insert("key".into(), server.key);
+        settings.insert("api-server".into(), server.api);
+        settings.insert("allow-auto-update".into(), "N".into());
+    }
+    config::OVERWRITE_LOCAL_SETTINGS.write().unwrap()
+        .insert("enable-check-update".into(), "N".into());
+    if profile == "client" {
+        let mut hard = config::HARD_SETTINGS.write().unwrap();
+        hard.insert("conn-type".into(), "incoming".into());
+        hard.insert("disable-installation".into(), "Y".into());
+    }
+    true
+}
+
 pub fn load_custom_client() {
+    #[cfg(windows)]
+    if apply_mrdesk_release_profile() {
+        return;
+    }
     #[cfg(debug_assertions)]
     if let Ok(data) = std::fs::read_to_string("./custom.txt") {
         read_custom_client(data.trim());

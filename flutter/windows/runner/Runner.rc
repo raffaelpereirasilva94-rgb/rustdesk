@@ -97,13 +97,18 @@ BEGIN
             VALUE "FileDescription", "RustDesk Remote Desktop" "\0"
 #endif
             VALUE "FileVersion", VERSION_AS_STRING "\0"
-#ifdef MRDESK_PREVIEW_BRANDING
+#if defined(MRDESK_CLIENT_RELEASE)
+            VALUE "InternalName", "MRDesk-Cliente" "\0"
+#elif defined(MRDESK_PREVIEW_BRANDING)
             VALUE "InternalName", "MRDesk" "\0"
 #else
             VALUE "InternalName", "rustdesk" "\0"
 #endif
             VALUE "LegalCopyright", "Copyright © 2026 Purslane Tech Pte. Ltd. All rights reserved." "\0"
-#ifdef MRDESK_PREVIEW_BRANDING
+#if defined(MRDESK_CLIENT_RELEASE)
+            VALUE "OriginalFilename", "MRDesk-Cliente.exe" "\0"
+            VALUE "ProductName", "MRDesk" "\0"
+#elif defined(MRDESK_PREVIEW_BRANDING)
             VALUE "OriginalFilename", "MRDesk.exe" "\0"
             VALUE "ProductName", "MRDesk" "\0"
 #else
