@@ -153,6 +153,69 @@ class MrDeskSessionTabs extends StatelessWidget {
   }
 }
 
+// The placeholder occupies the session slot only while this home has no
+// native sessions. Keep the new-window action outside the scrolling tabs.
+class MrDeskSessionHeader extends StatelessWidget {
+  const MrDeskSessionHeader({super.key, required this.sessions,
+    required this.placeholder, required this.labelFor, required this.onActivate,
+    required this.newWindowEnabled, required this.onOpen, required this.dragArea});
+
+  final List<MrDeskSession> sessions;
+  final Widget placeholder, dragArea;
+  final String Function(MrDeskSession) labelFor;
+  final ValueChanged<MrDeskSession> onActivate;
+  final bool newWindowEnabled;
+  final Future<void> Function() onOpen;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(builder: (context, constraints) {
+    final showNewWindow = constraints.maxWidth >= 44;
+    final available = (constraints.maxWidth - (showNewWindow ? 44 : 0) - 16)
+        .clamp(0.0, constraints.maxWidth).toDouble();
+    return Row(children: [
+      if (sessions.isEmpty)
+        SizedBox(width: math.min(132.0, available),
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal, child: placeholder)),
+      if (sessions.isNotEmpty)
+        ConstrainedBox(
+          constraints: BoxConstraints(maxWidth: available),
+          child: MrDeskSessionTabs(sessions: sessions,
+            labelFor: labelFor, onActivate: onActivate)),
+      if (showNewWindow) ...[
+        const SizedBox(width: 4),
+        MrDeskNewSessionButton(enabled: newWindowEnabled, onOpen: onOpen),
+        const SizedBox(width: 4),
+      ],
+      Expanded(child: dragArea),
+    ]);
+  });
+}
+
+class MrDeskDeviceSectionHeading extends StatelessWidget {
+  const MrDeskDeviceSectionHeading({super.key, this.title, this.icon});
+  final String? title;
+  final IconData? icon;
+
+  @override
+  Widget build(BuildContext context) {
+    if (title == null) return const SizedBox.shrink();
+    final palette = MrDeskTechnicianPalette(
+        Theme.of(context).brightness == Brightness.dark);
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Row(children: [
+        if (icon != null) ...[
+          Icon(icon, color: palette.muted, size: 20),
+          const SizedBox(width: 9),
+        ],
+        Text(title!, style: TextStyle(color: palette.foreground,
+            fontSize: 16, fontWeight: FontWeight.w700)),
+      ]),
+      const SizedBox(height: 13),
+    ]);
+  }
+}
+
 // All device sections use the same width and aspect ratio. A short list
 // never grows its cards to fill the unused columns.
 double mrDeskCardWidth(double available) {
