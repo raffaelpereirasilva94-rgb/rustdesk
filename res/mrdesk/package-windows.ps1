@@ -28,7 +28,7 @@ $meta = (Get-Item -LiteralPath $exe).VersionInfo
 if ($meta.ProductName -cne 'MRDesk' -or $meta.OriginalFilename -cne "$name.exe" -or $meta.InternalName -cne $name) { throw 'Unexpected runner identity.' }
 $report = & python -c "import subprocess,sys; r=subprocess.run([sys.argv[1],'--mrdesk-release-profile'],capture_output=True,text=True,timeout=30,check=True,cwd=sys.argv[2]); print(r.stdout.strip())" $exe $App
 Assert-Exit 'Native release profile probe'
-$expected = if ($Role -eq 'client') { 'MRDESK_PROFILE=client;APP=MRDesk-Cliente;INCOMING_ONLY=true;INSTALL_DISABLED=true' } else { 'MRDESK_PROFILE=technician;APP=MRDesk;INCOMING_ONLY=false;INSTALL_DISABLED=false' }
+$expected = if ($Role -eq 'client') { 'MRDESK_PROFILE=client;APP=MRDesk-Cliente;INCOMING_ONLY=true;INSTALL_DISABLED=true;SERVER_FIXED=true' } else { 'MRDESK_PROFILE=technician;APP=MRDesk;INCOMING_ONLY=false;INSTALL_DISABLED=false;SERVER_FIXED=true' }
 if (($report | Out-String).Trim() -cne $expected) { throw 'Native role probe failed. Refusing to package a preview or wrong profile.' }
 Write-Host 'MRDESK_NATIVE_PROFILE_OK'
 $revision = (& git -C $repo rev-parse HEAD | Out-String).Trim()

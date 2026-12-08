@@ -466,11 +466,13 @@ def init_global_vars(dist_dir, app_name, args):
     dist_app = dist_dir.joinpath(app_name + ".exe")
 
     def read_process_output(args):
+        command = [str(dist_app), args] if app_name == "MRDesk" else f"{dist_app} {args}"
         process = subprocess.Popen(
-            f"{dist_app} {args}",
+            command,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            shell=True,
+            shell=app_name != "MRDesk",
+            cwd=dist_dir if app_name == "MRDesk" else None,
         )
         output, _ = process.communicate()
         return output.decode("utf-8").strip()

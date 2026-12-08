@@ -97,7 +97,21 @@ pub fn core_main() -> Option<CoreMainAction> {
     #[cfg(windows)]
     if let Some(profile) = crate::common::mrdesk_release_profile() {
         if args.len() == 1 && args[0] == "--mrdesk-release-profile" {
-            println!("MRDESK_PROFILE={};APP={};INCOMING_ONLY={};INSTALL_DISABLED={}",
+            let Some(server) = crate::common::mrdesk_release_server() else {
+                return Some(CoreMainAction::ExitFailure(
+                    hbb_common::anyhow::anyhow!("Missing MRDesk release server")));
+            };
+            let fixed = {
+                let settings = config::OVERWRITE_SETTINGS.read().unwrap();
+                [("custom-rendezvous-server", &server.host), ("relay-server", &server.relay),
+                    ("key", &server.key), ("api-server", &server.api)]
+                    .iter().all(|(key, value)| settings.get(*key) == Some(*value))
+            };
+            if !fixed || crate::get_rs_pk(&server.key).is_none() {
+                return Some(CoreMainAction::ExitFailure(
+                    hbb_common::anyhow::anyhow!("Invalid locked MRDesk release settings")));
+            }
+            println!("MRDESK_PROFILE={};APP={};INCOMING_ONLY={};INSTALL_DISABLED={};SERVER_FIXED=true",
                 profile, crate::get_app_name(), config::is_incoming_only(),
                 config::is_disable_installation());
             return None;
