@@ -1,7 +1,9 @@
 param(
     [Parameter(Mandatory=$true)][ValidateSet('technician','client')][string]$Role,
     [Parameter(Mandatory=$true)][string]$App,
-    [Parameter(Mandatory=$true)][string]$Output
+    [Parameter(Mandatory=$true)][string]$Output,
+    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$MsiVersion = '0.2.0',
+    [ValidatePattern('^[a-f0-9]{40}$')][string]$RepackSourceCommit
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -33,9 +35,18 @@ if (($report | Out-String).Trim() -cne $expected) { throw 'Native role probe fai
 Write-Host 'MRDESK_NATIVE_PROFILE_OK'
 $revision = (& git -C $repo rev-parse HEAD | Out-String).Trim()
 Assert-Exit 'Source revision'
+$packagingRevision = $revision
+if ($RepackSourceCommit) {
+    if ($Role -ne 'technician' -or $MsiVersion -ne '0.2.1' -or $RepackSourceCommit -cne 'aba6bb2a1c9ed082a4745ed4db7d261c861e4928') { throw 'Unsupported repack source or role.' }
+    $revision = $RepackSourceCommit
+    Assert-File (Join-Path $App 'LICENCE')
+    Assert-File (Join-Path $App 'MRDesk-SOURCE.txt')
+    if ((Get-Content -LiteralPath (Join-Path $App 'MRDesk-SOURCE.txt') -Raw) -notlike "*$revision*") { throw 'Original source notice mismatch.' }
+} else {
 Copy-Item -LiteralPath (Join-Path $repo 'LICENCE') -Destination (Join-Path $App 'LICENCE') -Force
 @('MRDesk is based on RustDesk, licensed under AGPL-3.0.','Original notices and third-party licenses remain applicable.',"Corresponding source: https://github.com/raffaelpereirasilva94-rgb/rustdesk/tree/$revision",'Candidate build; unsigned; manual homologation required.') | Set-Content -LiteralPath (Join-Path $App 'MRDesk-SOURCE.txt') -Encoding UTF8
-$artifact = if ($Role -eq 'client') { Join-Path $Output 'MRDesk-Cliente.exe' } else { Join-Path $Output 'MRDesk-Tecnico.msi' }
+}
+$artifact = if ($Role -eq 'client') { Join-Path $Output 'MRDesk-Cliente.exe' } elseif ($RepackSourceCommit) { Join-Path $Output "MRDesk-Tecnico-V$MsiVersion.msi" } else { Join-Path $Output 'MRDesk-Tecnico.msi' }
 if (Test-Path -LiteralPath $artifact) { throw 'Refusing to overwrite existing candidate.' }
 $vswhere = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
 $vs = & $vswhere -latest -products '*' -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
@@ -53,7 +64,7 @@ if ($Role -eq 'technician') {
         [IO.File]::WriteAllText((Join-Path $msi 'Package\License.rtf'), ('{\rtf1\ansi ' + $escaped + '}'), [Text.Encoding]::ASCII)
         Push-Location $msi
         try {
-            & python preprocess.py --dist-dir $App --app-name MRDesk --manufacturer 'MR Automação Comercial' --version 0.2.0 --revision-version 0
+            & python preprocess.py --dist-dir $App --app-name MRDesk --manufacturer 'MR Automação Comercial' --version $MsiVersion --revision-version 0
             Assert-Exit 'WiX preprocessing'
             & nuget.exe restore msi.sln -NonInteractive
             Assert-Exit 'NuGet restore'
@@ -109,5 +120,9 @@ if ($Role -eq 'technician') {
 Assert-File $artifact
 $hash = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
 "$hash *$([IO.Path]::GetFileName($artifact))" | Set-Content -LiteralPath "$artifact.sha256" -Encoding ASCII
-@("source_commit=$revision","role=$Role","native_profile=$expected","artifact_sha256=$hash","status=unsigned candidate; not approved for production") | Set-Content -LiteralPath (Join-Path $Output 'distribution-provenance.txt') -Encoding ASCII
+$provenance = @("source_commit=$revision","role=$Role","native_profile=$expected","artifact_sha256=$hash","status=unsigned candidate; not approved for production")
+if ($RepackSourceCommit) {
+    $provenance += @("packaging_commit=$packagingRevision","msi_version=$MsiVersion","source_pipeline=39","source_job=129","source_zip_sha256=577f8448d6d26fa8fcf8ea2d8c7bf43fc47e0f4a91820fdd3749caa640deebee","purpose=MSI upgrade test only; application binaries unchanged")
+}
+$provenance | Set-Content -LiteralPath (Join-Path $Output 'distribution-provenance.txt') -Encoding ASCII
 Write-Host "MRDESK_DISTRIBUTION_CANDIDATE_OK role=$Role"
