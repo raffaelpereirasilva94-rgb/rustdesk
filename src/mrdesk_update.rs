@@ -1,5 +1,6 @@
 //! MRDesk-only signed release discovery and verified download. No installer execution.
 mod download;
+mod authenticode;
 use hbb_common::{
     anyhow::{anyhow, Context},
     base64::{engine::general_purpose::STANDARD, Engine as _},
@@ -82,9 +83,9 @@ fn verify_manifest(raw: &[u8], signature: &[u8], key: &PublicKey) -> ResultType<
     }
     let m: Manifest = serde_json::from_slice(raw).context("invalid signed release metadata")?;
     parse_version(&m.version)?;
-    let expected_url = format!("{RELEASE_BASE}download/v{}/{MSI_NAME}", m.version);
+    let expected_url = format!("{RELEASE_BASE}download/{}/{MSI_NAME}", authenticode::release_tag(&m.version));
     if m.schema_version != 1 || m.app != "mrdesk" || m.role != "technician"
-        || m.channel != "stable" || m.platform != "windows" || m.arch != "x86_64"
+        || m.channel != authenticode::channel() || m.platform != "windows" || m.arch != "x86_64"
         || m.format != "msi" || m.file_name != MSI_NAME || m.url != expected_url
         || m.size == 0 || m.size > MAX_MSI || m.sha256.len() != 64
         || !m.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -149,12 +150,15 @@ fn check_impl() -> ResultType<Value> {
     if !installed_technician() {
         return Ok(json!({"status":"unsupported"}));
     }
+    if !authenticode::publisher_configured() {
+        return Ok(json!({"status":"unconfigured","current":version()}));
+    }
     let Some(key) = trusted_key()? else {
         return Ok(json!({"status":"unconfigured","current":version()}));
     };
     let _guard = CHECK_LOCK.try_lock().map_err(|_| anyhow!("update check already running"))?;
     let client = http_client(Duration::from_secs(30))?;
-    let manifest_url = format!("{RELEASE_BASE}latest/download/{MANIFEST}");
+    let manifest_url = authenticode::discovery_url();
     let Some(raw) = fetch(&client, &manifest_url, MAX_METADATA)? else {
         return Ok(json!({"status":"no_release","current":version()}));
     };
@@ -195,9 +199,9 @@ mod tests {
 
     fn fixture() -> Value {
         json!({"schema_version":1,"app":"mrdesk","role":"technician",
-            "channel":"stable","platform":"windows","arch":"x86_64","format":"msi",
+            "channel":authenticode::channel(),"platform":"windows","arch":"x86_64","format":"msi",
             "version":"0.3.1","file_name":MSI_NAME,
-            "url":format!("{RELEASE_BASE}download/v0.3.1/{MSI_NAME}"),
+            "url":format!("{RELEASE_BASE}download/{}/{MSI_NAME}", authenticode::release_tag("0.3.1")),
             "size":100,"sha256":"a".repeat(64)})
     }
 

@@ -1,11 +1,11 @@
-//! Verified download only. The temporary file is never executable or handed to
-//! an elevated process. A later phase must implement publisher verification
-//! and a protected handoff, rechecking all bytes before execution.
+//! Verified download only. No elevated handoff or installer execution.
+//! A later phase must recheck all bytes in a protected installation handoff.
 use super::*;
 use std::{
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     os::windows::fs::OpenOptionsExt,
+    path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -22,7 +22,7 @@ struct Job {
 
 impl Job {
     fn running(&self) -> bool {
-        matches!(self.phase, "preparing" | "downloading" | "verifying")
+        matches!(self.phase, "preparing" | "downloading" | "verifying" | "authenticode")
     }
     fn report(&self) -> String {
         json!({"id":self.id.to_string(),"status":self.phase,
@@ -33,7 +33,7 @@ impl Job {
 fn error() -> String { json!({"status":"error"}).to_string() }
 
 pub(super) fn start(requested: &str) -> String {
-    if !installed_technician() || !matches!(trusted_key(), Ok(Some(_))) {
+    if !installed_technician() || !authenticode::publisher_configured() || !matches!(trusted_key(), Ok(Some(_))) {
         return error();
     }
     let (Ok(requested_version), Ok(current)) = (parse_version(requested), parse_version(version())) else {
@@ -90,16 +90,16 @@ fn update(id: u64, phase: &'static str, received: u64, total: u64) -> ResultType
     Ok(())
 }
 
-fn temporary_file() -> ResultType<File> {
+fn temporary_file() -> ResultType<(File, PathBuf)> {
     // CREATE_NEW + no sharing. FILE_FLAG_DELETE_ON_CLOSE means Windows
     // removes the temporary file even when the process terminates.
     const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x04000000;
     for _ in 0..16 {
         let path = std::env::temp_dir().join(format!(
-            "mrdesk-verify-{:016x}.download", hbb_common::rand::random::<u64>()));
+            "mrdesk-verify-{:016x}.msi", hbb_common::rand::random::<u64>()));
         match OpenOptions::new().read(true).write(true).create_new(true)
-            .share_mode(0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE).open(path) {
-            Ok(file) => return Ok(file),
+            .share_mode(0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE).open(&path) {
+            Ok(file) => return Ok((file, path)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e.into()),
         }
@@ -151,7 +151,7 @@ fn run(id: u64, requested: &str) -> ResultType<()> {
     let client = http_client(Duration::from_secs(30))?;
     // Fetch the exact signed version, never a caller-provided URL and never
     // the moving latest alias at download time.
-    let manifest_url = format!("{RELEASE_BASE}download/v{requested}/{MANIFEST}");
+    let manifest_url = format!("{RELEASE_BASE}download/{}/{MANIFEST}", authenticode::release_tag(requested));
     let raw = fetch(&client, &manifest_url, MAX_METADATA)?
         .ok_or_else(|| anyhow!("missing update manifest"))?;
     update(id, "preparing", 0, 0)?;
@@ -167,10 +167,14 @@ fn run(id: u64, requested: &str) -> ResultType<()> {
     if response.content_length().is_some_and(|len| len != manifest.size) {
         return Err(anyhow!("download content length mismatch"));
     }
-    let mut file = temporary_file()?;
+    let (mut file, path) = temporary_file()?;
     copy_verified(&mut response, &mut file, manifest.size, &manifest.sha256,
         |bytes, verifying| update(id, if verifying {"verifying"} else {"downloading"},
             bytes, manifest.size))?;
+    update(id, "authenticode", manifest.size, manifest.size)?;
+    file.seek(SeekFrom::Start(0))?;
+    authenticode::verify(&path, &file)?;
+    update(id, "authenticode", manifest.size, manifest.size)?;
     // Intentional: no installation path exists yet. Delete the checked
     // temporary payload upon return, including on failure or cancellation.
     Ok(())

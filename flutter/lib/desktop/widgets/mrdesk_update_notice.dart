@@ -257,7 +257,8 @@ class _MrDeskDownloadDialogState extends State<_MrDeskDownloadDialog> {
     switch (_phase) {
       case 'downloading': return 'Baixando instalador...';
       case 'verifying': return 'Validando integridade SHA-256...';
-      case 'verified': return 'Download e SHA-256 aprovados. O arquivo temporário foi descartado. Nenhum instalador foi executado.';
+      case 'authenticode': return 'Validando assinatura Authenticode e identidade do assinante...';
+      case 'verified': return 'Ed25519, SHA-256 e Authenticode aprovados. O arquivo temporário foi descartado. Nenhum instalador foi executado.';
       case 'cancelled': return 'Download cancelado.';
       case 'busy': return 'Já existe um download em andamento.';
       case 'error': return 'Não foi possível baixar e validar a atualização.';
