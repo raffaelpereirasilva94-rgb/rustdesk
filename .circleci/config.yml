@@ -8,7 +8,7 @@ parameters:
     default: false
   validation_suite:
     type: enum
-    enum: [all, rust-core, clipboard, flutter, owner-probe, rust-flutter, acl-chrome-probe, flutter-browser, package-verified, visual-preview, client-preview, technician-preview, technician-distribution, client-distribution, technician-msi-upgrade]
+    enum: [all, rust-core, clipboard, flutter, owner-probe, rust-flutter, acl-chrome-probe, flutter-browser, package-verified, visual-preview, client-preview, technician-preview, technician-distribution, client-distribution, technician-msi-upgrade, client-portable-repack]
     default: all
 
 # Default: independent test jobs with native JUnit reports. Distribution and Smarter Testing opt-in; no deploy.
@@ -850,8 +850,34 @@ jobs:
     resource_class: windows.medium
     steps:
       - checkout
-      - attach_workspace:
-          at: .mr-package-input
+      - unless:
+          condition:
+            equal: [client-portable-repack, << pipeline.parameters.validation_suite >>]
+          steps:
+            - attach_workspace:
+                at: .mr-package-input
+      - when:
+          condition:
+            equal: [client-portable-repack, << pipeline.parameters.validation_suite >>]
+          steps:
+            - run:
+                name: Recover exact approved Client application from Pipeline 42 job 137
+                command: |
+                  $ErrorActionPreference = 'Stop'
+                  $baseline = '1846dbe7533fcd30fd7fb259d9a9322bf84be169'
+                  git cat-file -t $baseline
+                  if ($LASTEXITCODE -ne 0) { git fetch --no-tags origin $baseline; if ($LASTEXITCODE -ne 0) { throw 'Cannot retrieve original source.' } }
+                  git merge-base --is-ancestor $baseline HEAD
+                  if ($LASTEXITCODE -ne 0) { throw 'Checkout does not descend from original source.' }
+                  $changes = @(git diff --no-renames --name-only $baseline HEAD --)
+                  if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect source changes.' }
+                  $allowed = @('.circleci/config.yml','res/mrdesk/package-windows.ps1','res/mrdesk/fetch-client-repack.py','docs/mr-remote/V0.2-DISTRIBUTION.md')
+                  if (@($changes | Where-Object { $allowed -cnotcontains $_ }).Count -gt 0) { throw 'Source changed beyond packaging scope.' }
+                  & python .\res\mrdesk\fetch-client-repack.py .mr-package-input
+                  $downloadExit = $LASTEXITCODE
+                  Remove-Item Env:MRDESK_ARTIFACT_TOKEN -ErrorAction SilentlyContinue
+                  if ($downloadExit -ne 0) { throw 'Client artifact recovery failed.' }
+                no_output_timeout: 10m
       - run:
           name: Assemble unsigned Windows x64 distribution
           command: |
@@ -880,7 +906,7 @@ jobs:
             New-Item -ItemType Directory -Force $stage,$output,$downloads | Out-Null
             Copy-Item -Path (Join-Path $inputApp '*') -Destination $stage -Recurse -Force
             $suite = '<< pipeline.parameters.validation_suite >>'
-            $role = if ($suite -eq 'client-distribution') { 'client' } elseif ($suite -eq 'technician-distribution') { 'technician' } else { 'upstream' }
+            $role = if ($suite -in @('client-distribution','client-portable-repack')) { 'client' } elseif ($suite -eq 'technician-distribution') { 'technician' } else { 'upstream' }
             $appExe = if ($role -eq 'client') { 'MRDesk-Cliente.exe' } elseif ($role -eq 'technician') { 'MRDesk.exe' } else { 'rustdesk.exe' }
             $required = @($appExe,'librustdesk.dll','flutter_windows.dll','dylib_virtual_display.dll','data\app.so','data\icudtl.dat')
             foreach ($file in $required) {
@@ -955,8 +981,25 @@ jobs:
             Copy-Item -LiteralPath $adapter -Destination $stage -Force
             Write-Host 'PRINTER_DRIVER_FILES_OK'
             if ($role -ne 'upstream') {
-              & (Join-Path $repo 'res\mrdesk\package-windows.ps1') -Role $role -App $stage -Output $output
+              $packageArgs = @{Role=$role; App=$stage; Output=$output}
+              if ($suite -eq 'client-portable-repack') {
+                $packageArgs.ClientSourceCommit = '1846dbe7533fcd30fd7fb259d9a9322bf84be169'
+              }
+              & (Join-Path $repo 'res\mrdesk\package-windows.ps1') @packageArgs
               if (-not $?) { throw 'MRDesk distribution packaging failed.' }
+            }
+            if ($suite -eq 'client-portable-repack') {
+              $recoveredManifest = Join-Path $workspace 'recovered-files.sha256'
+              $originalFiles = @(Get-Content -LiteralPath $recoveredManifest)
+              if ($originalFiles.Count -ne 95) { throw 'Unexpected recovered manifest size.' }
+              foreach ($line in $originalFiles) {
+                if ($line -notmatch '^([0-9a-f]{64}) \*(.+)$') { throw 'Invalid recovery manifest.' }
+                $expectedHash = $Matches[1]
+                $relative = $Matches[2]
+                Assert-Sha256 (Join-Path $stage $relative) $expectedHash
+              }
+              Copy-Item -LiteralPath $recoveredManifest -Destination $output
+              Write-Host 'CLIENT_APP_PAYLOAD_UNCHANGED'
             }
             # Record individual file hashes and archive all application dependencies.
             $manifest = @(Get-ChildItem -LiteralPath $stage -File -Recurse -Force | Sort-Object FullName | ForEach-Object {
@@ -985,7 +1028,11 @@ jobs:
             Assert-NativeExit 'Package source revision'
             $configBlob = git rev-parse HEAD:.circleci/config.yml
             Assert-NativeExit 'Package CI config identity'
-            @("source_commit=$revision","config_blob=$configBlob","package_sha256=$archiveHash") | Set-Content -LiteralPath (Join-Path $output 'build-provenance.txt') -Encoding ASCII
+            $buildProvenance = @("source_commit=$revision","config_blob=$configBlob","package_sha256=$archiveHash")
+            if ($suite -eq 'client-portable-repack') {
+              $buildProvenance = @("source_commit=1846dbe7533fcd30fd7fb259d9a9322bf84be169","packaging_commit=$revision","config_blob=$configBlob","package_sha256=$archiveHash","source_pipeline=42","source_job=137")
+            }
+            $buildProvenance | Set-Content -LiteralPath (Join-Path $output 'build-provenance.txt') -Encoding ASCII
             Write-Host "PACKAGE_SHA256=$archiveHash"
             Write-Host "PACKAGE_FILES=$($manifest.Count)"
             Write-Host "PACKAGE_SIZE_MIB=$([math]::Round((Get-Item -LiteralPath $zip).Length/1MB,2))"
@@ -2149,6 +2196,8 @@ workflows:
             equal: [package-verified, << pipeline.parameters.validation_suite >>]
         - not:
             equal: [technician-msi-upgrade, << pipeline.parameters.validation_suite >>]
+        - not:
+            equal: [client-portable-repack, << pipeline.parameters.validation_suite >>]
     jobs:
       - windows-native-bootstrap
       - windows-rust-core-tests:
@@ -2171,6 +2220,15 @@ workflows:
       - windows-package:
           requires:
             - windows-flutter-build
+
+  client-portable-repack-v020:
+    when:
+      and:
+        - << pipeline.parameters.build_distribution >>
+        - not: << pipeline.parameters.smarter_testing >>
+        - equal: [client-portable-repack, << pipeline.parameters.validation_suite >>]
+    jobs:
+      - windows-package
 
   technician-msi-upgrade-v021:
     when:
