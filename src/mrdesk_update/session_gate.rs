@@ -81,7 +81,11 @@ pub(crate) fn snapshot() -> String {
         return json!({"status":"unsupported","install_allowed":false}).to_string();
     }
     // No snapshot can grant installation permission, even when idle.
-    json!({"status":observe().as_str(),"install_allowed":false}).to_string()
+    let observation = observe();
+    let gate = if observation == Observation::IdleObserved {
+        super::session_lock::probe()
+    } else { "not_probed" };
+    json!({"status":observation.as_str(),"gate":gate,"install_allowed":false}).to_string()
 }
 
 #[cfg(test)]

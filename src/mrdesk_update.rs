@@ -2,6 +2,7 @@
 mod download;
 mod authenticode;
 pub(crate) mod session_gate;
+pub(crate) mod session_lock;
 use hbb_common::{
     anyhow::{anyhow, Context},
     base64::{engine::general_purpose::STANDARD, Engine as _},

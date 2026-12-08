@@ -319,6 +319,15 @@ Future<String> _mrDeskSessionSnapshot() async {
       case 'active':
         return 'Há atendimentos ou conexões em andamento. A atualização permanece bloqueada.';
       case 'idle_observed':
+        if (value['gate'] == 'busy') {
+          return 'Há uma reserva ou conexão protegida em outro processo. A instalação permanece bloqueada.';
+        }
+        if (value['gate'] == 'unknown') {
+          return 'Não foi possível verificar a reserva entre processos. A instalação permanece bloqueada.';
+        }
+        if (value['gate'] == 'exclusive_probe_ok') {
+          return 'Teste de reserva exclusiva concluído e liberado. A instalação permanece desabilitada.';
+        }
         return 'Nenhum atendimento detectado nesta consulta. A instalação permanece desabilitada até a proteção entre processos ser homologada.';
       default:
         return 'Não foi possível confirmar o estado dos atendimentos. A atualização permanece bloqueada.';

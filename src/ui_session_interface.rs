@@ -1972,6 +1972,17 @@ impl<T: InvokeUiSession> Session<T> {
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
+    // Held across the real outgoing loop, including reconnects and the
+    // port-forward/RDP branch. Dropped on return or process termination.
+    #[cfg(all(windows, feature = "flutter"))]
+    let _mrdesk_update_lease = match crate::mrdesk_update::session_lock::session_lease() {
+        Ok(lease) => lease,
+        Err(err) => {
+            log::warn!("MRDesk outgoing connection deferred by session gate: {err}");
+            handler.on_error("MRDesk: atualização reservada ou estado de segurança indisponível.");
+            return;
+        }
+    };
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let (sender, receiver) = mpsc::unbounded_channel::<Data>();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]

@@ -10,7 +10,10 @@ fn build_windows() {
     build.file(file).file(file2).compile("windows");
     if cfg!(feature = "flutter") {
         let auth = "src/mrdesk_update/authenticode.cc";
-        cc::Build::new().cpp(true).file(auth).compile("mrdesk_authenticode");
+        let gate = "src/mrdesk_update/session_lock.cc";
+        cc::Build::new().cpp(true).file(auth).file(gate).compile("mrdesk_authenticode");
+        println!("cargo:rustc-link-lib=shell32");
+        println!("cargo:rerun-if-changed={}", gate);
         println!("cargo:rustc-link-lib=wintrust");
         println!("cargo:rustc-link-lib=crypt32");
         println!("cargo:rerun-if-changed={}", auth);
@@ -98,11 +101,18 @@ fn install_android_deps() {
 }
 
 fn main() {
-    for key in ["MRDESK_RELEASE_PROFILE", "MRDESK_ID_SERVER", "MRDESK_RELAY_SERVER", "MRDESK_SERVER_KEY", "MRDESK_UPDATE_PUBLIC_KEY", "MRDESK_UPDATE_HOMOLOGATION"] {
+    for key in ["MRDESK_RELEASE_PROFILE", "MRDESK_ID_SERVER", "MRDESK_RELAY_SERVER", "MRDESK_SERVER_KEY", "MRDESK_UPDATE_PUBLIC_KEY", "MRDESK_UPDATE_HOMOLOGATION", "MRDESK_UPDATE_SESSION_GATE"] {
         println!("cargo:rerun-if-env-changed={}", key);
     }
     if let Ok(mode) = std::env::var("MRDESK_UPDATE_HOMOLOGATION") {
         assert!(mode == "0" || mode == "1", "Invalid MRDesk homologation flag");
+    }
+    if let Ok(flag) = std::env::var("MRDESK_UPDATE_SESSION_GATE") {
+        assert!(flag == "0" || flag == "1", "Invalid MRDesk session gate flag");
+        if flag == "1" {
+            assert_eq!(std::env::var("MRDESK_UPDATE_HOMOLOGATION").as_deref(), Ok("1"));
+            assert_eq!(std::env::var("MRDESK_RELEASE_PROFILE").as_deref(), Ok("technician"));
+        }
     }
     if let Ok(profile) = std::env::var("MRDESK_RELEASE_PROFILE") {
         assert!(matches!(profile.as_str(), "technician" | "client"), "Invalid MRDesk release profile");

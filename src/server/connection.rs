@@ -539,6 +539,16 @@ impl Connection {
         // Android is not supported yet, so we always set control_permissions to None.
         #[cfg(target_os = "android")]
         let control_permissions = None;
+        // The optional homologation gate tracks the entire incoming connection,
+        // including unauthenticated attempts. No change to ordinary builds.
+        #[cfg(all(windows, feature = "flutter"))]
+        let _mrdesk_update_lease = match crate::mrdesk_update::session_lock::session_lease() {
+            Ok(lease) => lease,
+            Err(err) => {
+                log::warn!("MRDesk incoming connection deferred by session gate: {err}");
+                return;
+            }
+        };
         let _raii_id = raii::ConnectionID::new(id);
         let _raii_control_permissions_id =
             raii::ControlPermissionsID::new(id, &control_permissions);
