@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -122,19 +123,36 @@ def main():
                 return result
         raise ValidationError("Unexpected pagination")
 
+    # The URL slug and API canonical project slug need not have identical
+    # representations. Bind the known project and job through resource IDs,
+    # rather than comparing opaque slug strings.
+    project = api("/project/" + PROJECT)
+    project_id = project.get("id")
+    require(isinstance(project_id, str) and bool(project_id), "Expected project ID missing")
     workflow = api("/workflow/" + WORKFLOW)
-    require(workflow["pipeline_number"] == 42 and workflow["project_slug"] == PROJECT
-            and workflow["name"] == "release-candidate", "Wrong workflow identity")
-    pipeline_id = workflow["pipeline_id"]
+    require(workflow.get("id") == WORKFLOW, "Workflow UUID mismatch")
+    require(workflow.get("name") == "release-candidate", "Workflow name mismatch")
+    pipeline_id = workflow.get("pipeline_id")
     require(isinstance(pipeline_id, str) and len(pipeline_id) == 36
             and all(c in "0123456789abcdef-" for c in pipeline_id), "Invalid pipeline id")
+    job = api("/job/" + JOB)
+    require(job.get("id") == JOB, "Original job UUID mismatch")
+    require(job.get("project_id") == project_id, "Original job belongs to another project")
+    require(job.get("workflow_id") == WORKFLOW, "Original job workflow mismatch")
+    require(job.get("pipeline_id") == pipeline_id, "Original job pipeline mismatch")
+    require(str(job.get("job_number")) == "137", "Original job number mismatch")
+    require(job.get("name") == "windows-flutter-build" and job.get("status") == "success",
+            "Original job name or success status mismatch")
+    print("CLIENT_PROJECT_WORKFLOW_JOB_IDS_OK", flush=True)
     pipeline = api("/pipeline/" + pipeline_id)
+    require(pipeline.get("id") == pipeline_id, "Pipeline UUID mismatch")
+    require(str(pipeline.get("number")) == "42", "Original pipeline number mismatch")
     vcs = pipeline.get("vcs") or {}
-    require(pipeline["number"] == 42 and vcs.get("revision") == SOURCE
-            and vcs.get("branch") == "feature/v0.2-distribution", "Original source revision or branch not verified")
+    require(vcs.get("revision") == SOURCE, "Original source revision not verified")
+    require(vcs.get("branch") == "feature/v0.2-distribution", "Original source branch not verified")
     jobs = pages("/workflow/" + WORKFLOW + "/job")
     require(SUCCESS_JOBS <= {j["name"] for j in jobs if j["status"] == "success"}, "Original build/test evidence missing")
-    require(any(j["id"] == JOB and j["job_number"] == 137 and j["name"] == "windows-flutter-build"
+    require(any(j["id"] == JOB and str(j["job_number"]) == "137" and j["name"] == "windows-flutter-build"
                 and j["status"] == "success" for j in jobs), "Job 137 not successful or wrong identity")
     print("PIPELINE_42_JOB_137_SOURCE_OK", flush=True)
 
@@ -189,6 +207,9 @@ if __name__ == "__main__":
         main()
     except ValidationError as exc:
         print("Client recovery failed: " + str(exc), file=sys.stderr)
+        sys.exit(1)
+    except urllib.error.HTTPError as exc:
+        print("Client recovery failed: HTTP " + str(exc.code), file=sys.stderr)
         sys.exit(1)
     except Exception as exc:
         print("Client recovery failed: " + type(exc).__name__, file=sys.stderr)
