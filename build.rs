@@ -13,6 +13,7 @@ fn build_windows() {
         let gate = "src/mrdesk_update/session_lock.cc";
         cc::Build::new().cpp(true).file(auth).file(gate).compile("mrdesk_authenticode");
         println!("cargo:rustc-link-lib=shell32");
+        println!("cargo:rustc-link-lib=advapi32");
         println!("cargo:rerun-if-changed={}", gate);
         println!("cargo:rustc-link-lib=wintrust");
         println!("cargo:rustc-link-lib=crypt32");
