@@ -331,16 +331,16 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
                   padding: const EdgeInsets.fromLTRB(24, 18, 24, 20),
                   child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
                     if (selected == 0) ...[
-                      _section(Icons.desktop_windows_outlined, 'Sessões recentes', _recent.peers, PeerTabIndex.recent),
+                      _section(null, null, _recent.peers, PeerTabIndex.recent),
                       if (_visible(2)) ...[
                         const SizedBox(height: 20),
                         Divider(height: 1, color: _border),
                         const SizedBox(height: 15),
-                        _section(Icons.radar_rounded, 'Encontrados', _lan.peers, PeerTabIndex.lan),
+                        _section(null, 'Encontrados', _lan.peers, PeerTabIndex.lan),
                       ],
                     ],
                     if (selected == 1) _section(Icons.star_border_rounded, 'Favoritos', _favorites.peers, PeerTabIndex.fav),
-                    if (selected == 2) _section(Icons.radar_rounded, 'Encontrados', _lan.peers, PeerTabIndex.lan),
+                    if (selected == 2) _section(null, 'Encontrados', _lan.peers, PeerTabIndex.lan),
                   ]),
                 )),
               ]);
@@ -364,54 +364,26 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
         const MrDeskWordmark(),
         const SizedBox(width: 14),
         Container(width: 1, height: 23, color: _border),
-        Expanded(child: LayoutBuilder(builder: (context, constraints) {
-          // Keep the plus button accessible even when many tabs are open.
-          final primaryWidth = (constraints.maxWidth - 44)
-              .clamp(0.0, 132.0).toDouble();
-          return Row(children: [
-            SizedBox(
-              width: primaryWidth,
-              child: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: _sessionTab('Nova sessão',
-                  selected: true,
-                  onTap: () => _idFocus.requestFocus()),
-              ),
-            ),
-            if (constraints.maxWidth >= 44) ...[
-              const SizedBox(width: 4),
-              MrDeskNewSessionButton(
-                enabled: !bind.isIncomingOnly() && !_openingWindow,
-                onOpen: _newWindow,
-              ),
-              const SizedBox(width: 4),
-            ],
-            Expanded(child: LayoutBuilder(builder: (context, space) {
-              return Row(children: [
-                ConstrainedBox(
-                  constraints: BoxConstraints(
-                    maxWidth: (space.maxWidth - 16).clamp(0.0, space.maxWidth).toDouble()),
-                  child: MrDeskSessionTabs(
-                    sessions: _sessions,
-                    labelFor: (session) => formatID(session.peerId),
-                    onActivate: _activateSession,
-                  ),
-                ),
-                Expanded(child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onPanStart: (_) {
-                    if (_secondary) {
-                      WindowController.fromWindowId(widget.technicianWindowId!).startDragging();
-                    } else {
-                      windowManager.startDragging();
-                    }
-                  },
-                  child: const SizedBox.expand(),
-                )),
-              ]);
-            })),
-          ]);
-        })),
+        Expanded(child: MrDeskSessionHeader(
+          sessions: _sessions,
+          placeholder: _sessionTab('Nova sessão',
+              selected: true, onTap: () => _idFocus.requestFocus()),
+          labelFor: (session) => formatID(session.peerId),
+          onActivate: _activateSession,
+          newWindowEnabled: !bind.isIncomingOnly() && !_openingWindow,
+          onOpen: _newWindow,
+          dragArea: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onPanStart: (_) {
+              if (_secondary) {
+                WindowController.fromWindowId(widget.technicianWindowId!).startDragging();
+              } else {
+                windowManager.startDragging();
+              }
+            },
+            child: const SizedBox.expand(),
+          ),
+        )),
         if (!_secondary && !kUseCompatibleUiMode) ...[
           _chromeButton('Minimizar', Icons.remove, () => windowManager.minimize()),
           Obx(() => _chromeButton(
@@ -528,14 +500,10 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
           Text(title, style: TextStyle(color: active ? _white : _muted, fontSize: 15, fontWeight: FontWeight.w600)),
         ])));
   }
-  Widget _section(IconData icon, String title, List<Peer> peers, PeerTabIndex tab) {
+  Widget _section(IconData? icon, String? title, List<Peer> peers, PeerTabIndex tab) {
     final devices = peers.where((p) => p.id.isNotEmpty).take(1000).toList();
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Row(children: [
-        Icon(icon, color: _muted, size: 20), const SizedBox(width: 9),
-        Text(title, style: TextStyle(color: _white, fontSize: 16, fontWeight: FontWeight.w700)),
-      ]),
-      const SizedBox(height: 13),
+      if (title != null) MrDeskDeviceSectionHeading(title: title, icon: icon),
       if (devices.isEmpty)
         Padding(padding: const EdgeInsets.symmetric(vertical: 20),
           child: Text('Nenhum computador nesta lista.', style: TextStyle(color: _muted)))
