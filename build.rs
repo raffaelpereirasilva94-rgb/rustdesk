@@ -97,6 +97,13 @@ fn main() {
     if let Ok(profile) = std::env::var("MRDESK_RELEASE_PROFILE") {
         assert!(matches!(profile.as_str(), "technician" | "client"), "Invalid MRDesk release profile");
         assert_eq!(std::env::var("CARGO_CFG_TARGET_OS").as_deref(), Ok("windows"));
+        if profile == "technician" {
+            // Public key only, pinned to the offline key ceremony. Fail closed
+            // on an absent or mistyped CI value; rotation requires review.
+            assert!(std::env::var("MRDESK_UPDATE_PUBLIC_KEY").as_deref() ==
+                Ok("NcRbruV6U2gDmb+aghJ2iT28gduJ6AQWbNw2uWU3h58="),
+                "MRDesk update public key missing or does not match approved signing key");
+        }
         for (key, port) in [("MRDESK_ID_SERVER", ":21116"), ("MRDESK_RELAY_SERVER", ":21117")] {
             let value = std::env::var(key).expect("MRDesk release server required");
             assert!(value.ends_with(port) && value.len() > port.len()

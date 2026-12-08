@@ -21,7 +21,7 @@ class MrDeskUpdateResult {
   String get message {
     switch (status) {
       case 'available':
-        return 'MRDesk $latest disponível. A instalação integrada ainda não foi habilitada.';
+        return 'MRDesk $latest disponível. O download pode ser validado; a instalação integrada ainda não foi habilitada.';
       case 'current':
         return 'Você está utilizando a versão mais recente do MRDesk.';
       case 'no_release':
@@ -74,6 +74,11 @@ class _MrDeskUpdateCheckButtonState extends State<MrDeskUpdateCheckButton> {
         title: const Text('Atualizações do MRDesk'),
         content: Text(result.message),
         actions: [
+          if (result.status == 'available')
+            TextButton(onPressed: () {
+              Navigator.of(context).pop();
+              if (mounted) showMrDeskDownload(this.context, result.latest);
+            }, child: const Text('Baixar e validar')),
           TextButton(onPressed: () => Navigator.of(context).pop(),
               child: const Text('Fechar')),
         ],
@@ -145,8 +150,14 @@ class _MrDeskUpdateNoticeState extends State<MrDeskUpdateNotice> {
             builder: (context) => AlertDialog(
               title: const Text('Atualização disponível'),
               content: Text(update.message),
-              actions: [TextButton(onPressed: () => Navigator.of(context).pop(),
-                  child: const Text('Fechar'))],
+              actions: [
+                TextButton(onPressed: () {
+                  Navigator.of(context).pop();
+                  if (mounted) showMrDeskDownload(this.context, update.latest);
+                }, child: const Text('Baixar e validar')),
+                TextButton(onPressed: () => Navigator.of(context).pop(),
+                  child: const Text('Fechar')),
+              ],
             ),
           ),
           child: const Text('Detalhes'),
@@ -154,6 +165,137 @@ class _MrDeskUpdateNoticeState extends State<MrDeskUpdateNotice> {
         IconButton(tooltip: 'Mais tarde', icon: const Icon(Icons.close, size: 18),
             onPressed: () => setState(() => _available = null)),
       ]),
+    );
+  }
+}
+
+
+Future<void> showMrDeskDownload(BuildContext context, String version) =>
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => _MrDeskDownloadDialog(version: version),
+    );
+
+class _MrDeskDownloadDialog extends StatefulWidget {
+  const _MrDeskDownloadDialog({required this.version});
+  final String version;
+
+  @override
+  State<_MrDeskDownloadDialog> createState() => _MrDeskDownloadDialogState();
+}
+
+class _MrDeskDownloadDialogState extends State<_MrDeskDownloadDialog> {
+  Timer? _timer;
+  String? _id;
+  String _phase = 'preparing';
+  int _received = 0, _total = 0;
+  bool _polling = false, _cancelling = false;
+
+  bool get _finished => const ['verified', 'cancelled', 'error', 'busy'].contains(_phase);
+
+  Map<String, dynamic> _command(String key) =>
+      jsonDecode(bind.mainGetCommonSync(key: key)) as Map<String, dynamic>;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      try {
+        final result = _command('mrdesk-update-download-start:' + widget.version);
+        _id = result['id'] as String?;
+        _apply(result);
+        if (_id != null && !_finished) {
+          _timer = Timer.periodic(const Duration(milliseconds: 350), (_) => _poll());
+        }
+      } catch (_) {
+        if (mounted) setState(() => _phase = 'error');
+      }
+    });
+  }
+
+  void _apply(Map<String, dynamic> result) {
+    if (!mounted) return;
+    setState(() {
+      _phase = result['status'] as String? ?? 'error';
+      _received = result['received'] as int? ?? 0;
+      _total = result['total'] as int? ?? 0;
+    });
+    if (_finished) _timer?.cancel();
+  }
+
+  void _poll() {
+    if (!mounted || _polling || _id == null) return;
+    _polling = true;
+    try {
+      _apply(_command('mrdesk-update-download-status:' + _id!));
+    } catch (_) {
+      _cancelNative();
+      if (mounted) setState(() => _phase = 'error');
+      _timer?.cancel();
+    } finally {
+      _polling = false;
+    }
+  }
+
+  void _cancelNative() {
+    if (_id != null && !_finished) {
+      try { _command('mrdesk-update-download-cancel:' + _id!); } catch (_) {}
+    }
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    _cancelNative();
+    super.dispose();
+  }
+
+  String get _message {
+    if (_cancelling && !_finished) return 'Cancelando...';
+    switch (_phase) {
+      case 'downloading': return 'Baixando instalador...';
+      case 'verifying': return 'Validando integridade SHA-256...';
+      case 'verified': return 'Download e SHA-256 aprovados. O arquivo temporário foi descartado. Nenhum instalador foi executado.';
+      case 'cancelled': return 'Download cancelado.';
+      case 'busy': return 'Já existe um download em andamento.';
+      case 'error': return 'Não foi possível baixar e validar a atualização.';
+      default: return 'Verificando assinatura e preparando download...';
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final progress = _total > 0 ? (_received / _total).clamp(0.0, 1.0).toDouble() : null;
+    return PopScope(
+      canPop: _finished,
+      child: AlertDialog(
+        title: Text('MRDesk ' + widget.version),
+        content: SizedBox(
+          width: 340,
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(_message),
+              if (!_finished) ...[
+                const SizedBox(height: 16),
+                LinearProgressIndicator(value: _phase == 'downloading' ? progress : null),
+                if (_phase == 'downloading' && progress != null)
+                  Padding(padding: const EdgeInsets.only(top: 8),
+                    child: Text((progress * 100).toStringAsFixed(0) + '%')),
+              ],
+            ]),
+        ),
+        actions: [
+          if (_finished)
+            TextButton(onPressed: () => Navigator.of(context).pop(), child: const Text('Fechar'))
+          else
+            TextButton(onPressed: _cancelling || _id == null ? null : () {
+              setState(() => _cancelling = true);
+              _cancelNative();
+            }, child: const Text('Cancelar')),
+        ],
+      ),
     );
   }
 }

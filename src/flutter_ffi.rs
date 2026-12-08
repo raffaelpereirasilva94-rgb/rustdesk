@@ -2771,6 +2771,9 @@ pub fn main_get_common(key: String) -> String {
         if key == "mrdesk-update-check" {
             return crate::mrdesk_update::check();
         }
+        if let Some(result) = crate::mrdesk_update::download_command(&key) {
+            return result;
+        }
     }
     if key == "is-printer-installed" {
         #[cfg(target_os = "windows")]

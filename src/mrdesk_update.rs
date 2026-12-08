@@ -1,4 +1,5 @@
-//! MRDesk-only signed release discovery. No installer execution in this phase.
+//! MRDesk-only signed release discovery and verified download. No installer execution.
+mod download;
 use hbb_common::{
     anyhow::{anyhow, Context},
     base64::{engine::general_purpose::STANDARD, Engine as _},
@@ -122,27 +123,37 @@ fn fetch(client: &reqwest::blocking::Client, url: &str, max: u64) -> ResultType<
     Ok(Some(raw))
 }
 
-fn check_impl() -> ResultType<Value> {
-    if crate::common::mrdesk_release_profile() != Some("technician")
-        || !crate::platform::windows::is_msi_installed().unwrap_or(false)
-        || !crate::platform::windows::is_cur_exe_the_installed() {
-        return Ok(json!({"status":"unsupported"}));
-    }
-    let Some(key) = trusted_key()? else {
-        return Ok(json!({"status":"unconfigured","current":version()}));
-    };
-    let _guard = CHECK_LOCK.try_lock().map_err(|_| anyhow!("update check already running"))?;
-    let client = reqwest::blocking::Client::builder()
+fn installed_technician() -> bool {
+    crate::common::mrdesk_release_profile() == Some("technician")
+        && cfg!(target_arch = "x86_64")
+        && crate::platform::windows::is_msi_installed().unwrap_or(false)
+        && crate::platform::windows::is_cur_exe_the_installed()
+}
+
+fn http_client(timeout: Duration) -> ResultType<reqwest::blocking::Client> {
+    Ok(reqwest::blocking::Client::builder()
         .use_rustls_tls()
         .https_only(true)
-        .timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(timeout)
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 5 || !trusted_asset_url(attempt.url()) {
                 attempt.error("untrusted update redirect")
             } else { attempt.follow() }
         }))
         .user_agent("MRDesk-Updater/1")
-        .build()?;
+        .build()?)
+}
+
+fn check_impl() -> ResultType<Value> {
+    if !installed_technician() {
+        return Ok(json!({"status":"unsupported"}));
+    }
+    let Some(key) = trusted_key()? else {
+        return Ok(json!({"status":"unconfigured","current":version()}));
+    };
+    let _guard = CHECK_LOCK.try_lock().map_err(|_| anyhow!("update check already running"))?;
+    let client = http_client(Duration::from_secs(30))?;
     let manifest_url = format!("{RELEASE_BASE}latest/download/{MANIFEST}");
     let Some(raw) = fetch(&client, &manifest_url, MAX_METADATA)? else {
         return Ok(json!({"status":"no_release","current":version()}));
@@ -153,8 +164,21 @@ fn check_impl() -> ResultType<Value> {
     if parse_version(&manifest.version)? <= parse_version(version())? {
         return Ok(json!({"status":"current","current":version()}));
     }
-    // Discovery only: no executable URL exposed to Flutter, no download or launch.
+    // No executable URL exposed to Flutter; download re-verifies the exact release.
     Ok(json!({"status":"available","current":version(),"latest":manifest.version}))
+}
+
+pub(crate) fn download_command(key: &str) -> Option<String> {
+    if let Some(version) = key.strip_prefix("mrdesk-update-download-start:") {
+        return Some(download::start(version));
+    }
+    if let Some(id) = key.strip_prefix("mrdesk-update-download-status:") {
+        return Some(download::status(id));
+    }
+    if let Some(id) = key.strip_prefix("mrdesk-update-download-cancel:") {
+        return Some(download::cancel(id));
+    }
+    None
 }
 
 pub(crate) fn check() -> String {

@@ -1,0 +1,208 @@
+//! Verified download only. The temporary file is never executable or handed to
+//! an elevated process. A later phase must implement publisher verification
+//! and a protected handoff, rechecking all bytes before execution.
+use super::*;
+use std::{
+    fs::{File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    os::windows::fs::OpenOptionsExt,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static JOB: Mutex<Option<Job>> = Mutex::new(None);
+
+struct Job {
+    id: u64,
+    phase: &'static str,
+    received: u64,
+    total: u64,
+    cancel: bool,
+}
+
+impl Job {
+    fn running(&self) -> bool {
+        matches!(self.phase, "preparing" | "downloading" | "verifying")
+    }
+    fn report(&self) -> String {
+        json!({"id":self.id.to_string(),"status":self.phase,
+            "received":self.received,"total":self.total}).to_string()
+    }
+}
+
+fn error() -> String { json!({"status":"error"}).to_string() }
+
+pub(super) fn start(requested: &str) -> String {
+    if !installed_technician() || !matches!(trusted_key(), Ok(Some(_))) {
+        return error();
+    }
+    let (Ok(requested_version), Ok(current)) = (parse_version(requested), parse_version(version())) else {
+        return error();
+    };
+    if requested_version <= current { return error(); }
+    let mut guard = JOB.lock().unwrap();
+    if guard.as_ref().is_some_and(Job::running) {
+        return json!({"status":"busy"}).to_string();
+    }
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let job = Job { id, phase:"preparing", received:0, total:0, cancel:false };
+    let report = job.report();
+    *guard = Some(job);
+    drop(guard);
+    let requested = requested.to_owned();
+    if std::thread::Builder::new().name("mrdesk-update-download".into())
+        .spawn(move || {
+            let result = run(id, &requested);
+            if let Some(job) = JOB.lock().unwrap().as_mut().filter(|j| j.id == id) {
+                job.phase = if job.cancel { "cancelled" }
+                    else if result.is_ok() { "verified" } else { "error" };
+            }
+        }).is_err() {
+        if let Some(job) = JOB.lock().unwrap().as_mut().filter(|j| j.id == id) {
+            job.phase = "error";
+        }
+        return error();
+    }
+    report
+}
+
+pub(super) fn status(id: &str) -> String {
+    let Ok(id) = id.parse::<u64>() else { return error(); };
+    JOB.lock().unwrap().as_ref().filter(|job| job.id == id)
+        .map(Job::report).unwrap_or_else(error)
+}
+
+pub(super) fn cancel(id: &str) -> String {
+    let Ok(id) = id.parse::<u64>() else { return error(); };
+    let mut guard = JOB.lock().unwrap();
+    let Some(job) = guard.as_mut().filter(|job| job.id == id) else { return error(); };
+    if job.running() { job.cancel = true; }
+    job.report()
+}
+
+fn update(id: u64, phase: &'static str, received: u64, total: u64) -> ResultType<()> {
+    let mut guard = JOB.lock().unwrap();
+    let job = guard.as_mut().filter(|job| job.id == id && !job.cancel)
+        .ok_or_else(|| anyhow!("download cancelled"))?;
+    job.phase = phase;
+    job.received = received;
+    job.total = total;
+    Ok(())
+}
+
+fn temporary_file() -> ResultType<File> {
+    // CREATE_NEW + no sharing. FILE_FLAG_DELETE_ON_CLOSE means Windows
+    // removes the temporary file even when the process terminates.
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x04000000;
+    for _ in 0..16 {
+        let path = std::env::temp_dir().join(format!(
+            "mrdesk-verify-{:016x}.download", hbb_common::rand::random::<u64>()));
+        match OpenOptions::new().read(true).write(true).create_new(true)
+            .share_mode(0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE).open(path) {
+            Ok(file) => return Ok(file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(anyhow!("cannot create temporary download file"))
+}
+
+fn copy_verified<R: Read, F: Read + Write + Seek>(
+    reader: &mut R, file: &mut F, expected_size: u64, expected_hash: &str,
+    mut progress: impl FnMut(u64, bool) -> ResultType<()>,
+) -> ResultType<()> {
+    if expected_size == 0 || expected_size > MAX_MSI {
+        return Err(anyhow!("invalid signed download size"));
+    }
+    let mut total = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        progress(total, false)?;
+        let n = reader.read(&mut buffer)?;
+        if n == 0 { break; }
+        total += n as u64;
+        if total > expected_size { return Err(anyhow!("download exceeds signed size")); }
+        file.write_all(&buffer[..n])?;
+    }
+    if total != expected_size { return Err(anyhow!("truncated download")); }
+    file.flush()?;
+    progress(total, true)?;
+    file.seek(SeekFrom::Start(0))?;
+    // Hash the downloaded file itself, not just the network stream. Check
+    // cancellation throughout the verification as well.
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    loop {
+        progress(total, true)?;
+        let n = file.read(&mut buffer)?;
+        if n == 0 { break; }
+        digest.update(&buffer[..n]);
+    }
+    if !format!("{:x}", digest.finalize()).eq_ignore_ascii_case(expected_hash) {
+        return Err(anyhow!("download SHA-256 mismatch"));
+    }
+    progress(total, true)?;
+    Ok(())
+}
+
+fn run(id: u64, requested: &str) -> ResultType<()> {
+    update(id, "preparing", 0, 0)?;
+    let key = trusted_key()?.ok_or_else(|| anyhow!("missing update key"))?;
+    let client = http_client(Duration::from_secs(30))?;
+    // Fetch the exact signed version, never a caller-provided URL and never
+    // the moving latest alias at download time.
+    let manifest_url = format!("{RELEASE_BASE}download/v{requested}/{MANIFEST}");
+    let raw = fetch(&client, &manifest_url, MAX_METADATA)?
+        .ok_or_else(|| anyhow!("missing update manifest"))?;
+    update(id, "preparing", 0, 0)?;
+    let signature = fetch(&client, &format!("{manifest_url}.sig"), 256)?
+        .ok_or_else(|| anyhow!("missing update signature"))?;
+    let manifest = verify_manifest(&raw, &signature, &key)?;
+    if manifest.version != requested || parse_version(&manifest.version)? <= parse_version(version())? {
+        return Err(anyhow!("release changed or is not newer"));
+    }
+    update(id, "downloading", 0, manifest.size)?;
+    let download_client = http_client(Duration::from_secs(1800))?;
+    let mut response = download_client.get(&manifest.url).send()?.error_for_status()?;
+    if response.content_length().is_some_and(|len| len != manifest.size) {
+        return Err(anyhow!("download content length mismatch"));
+    }
+    let mut file = temporary_file()?;
+    copy_verified(&mut response, &mut file, manifest.size, &manifest.sha256,
+        |bytes, verifying| update(id, if verifying {"verifying"} else {"downloading"},
+            bytes, manifest.size))?;
+    // Intentional: no installation path exists yet. Delete the checked
+    // temporary payload upon return, including on failure or cancellation.
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    const HASH: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    #[test]
+    fn downloads_and_verifies_exact_bytes() {
+        let mut target = Cursor::new(Vec::new());
+        let mut verified = false;
+        copy_verified(&mut Cursor::new(b"abc"), &mut target, 3, HASH,
+            |_, verifying| { verified |= verifying; Ok(()) }).unwrap();
+        assert!(verified);
+        assert_eq!(target.into_inner(), b"abc".to_vec());
+    }
+
+    #[test]
+    fn rejects_truncated_oversized_and_modified_payloads() {
+        for data in [b"ab".as_slice(), b"abcd".as_slice(), b"abd".as_slice()] {
+            assert!(copy_verified(&mut Cursor::new(data), &mut Cursor::new(Vec::new()),
+                3, HASH, |_,_| Ok(())).is_err());
+        }
+    }
+
+    #[test]
+    fn cancellation_prevents_success() {
+        assert!(copy_verified(&mut Cursor::new(b"abc"), &mut Cursor::new(Vec::new()),
+            3, HASH, |_,verifying| if verifying { Err(anyhow!("cancelled")) } else { Ok(()) }).is_err());
+    }
+}
