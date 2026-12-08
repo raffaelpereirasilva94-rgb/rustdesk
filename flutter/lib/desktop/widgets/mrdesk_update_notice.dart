@@ -319,6 +319,22 @@ Future<String> _mrDeskSessionSnapshot() async {
       case 'active':
         return 'Há atendimentos ou conexões em andamento. A atualização permanece bloqueada.';
       case 'idle_observed':
+        final inventory = value['inventory'];
+        if (inventory is! Map) {
+          return 'Não foi possível verificar as instâncias do MRDesk. A instalação permanece bloqueada.';
+        }
+        switch (inventory['status']) {
+          case 'other_instance':
+            return 'Outra instância do MRDesk ou RustDesk foi detectada. A instalação permanece bloqueada.';
+          case 'unconfirmed':
+            return 'Há processos do MRDesk cuja participação na proteção ainda não foi confirmada. A instalação permanece bloqueada.';
+          case 'unknown':
+            return 'Não foi possível confirmar todas as instâncias do MRDesk. A instalação permanece bloqueada.';
+          case 'observed_participants':
+            break;
+          default:
+            return 'Não foi possível verificar as instâncias do MRDesk. A instalação permanece bloqueada.';
+        }
         if (value['gate'] == 'busy') {
           return 'Há uma reserva ou conexão protegida em outro processo. A instalação permanece bloqueada.';
         }

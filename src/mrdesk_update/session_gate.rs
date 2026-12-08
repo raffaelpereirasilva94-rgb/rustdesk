@@ -44,36 +44,39 @@ pub(crate) fn local_busy() -> bool {
 
 // Only called for a request on the authenticated Windows main IPC listener.
 // Return no identity, remote ID, address, or credentials.
-pub(crate) fn server_snapshot() -> Option<bool> {
+pub(crate) fn server_snapshot() -> Option<(bool, bool)> {
     if !installed_technician() {
         return None;
     }
-    Some(!local_busy())
+    Some((!local_busy(), super::session_lock::enabled()))
 }
 
-async fn remote_snapshot() -> ResultType<Option<bool>> {
+async fn remote_snapshot() -> ResultType<(Option<bool>, Option<u32>)> {
     const MS: u64 = 1000;
     let mut connection = ipc::connect(MS, "").await?;
+    let pid = connection.mrdesk_server_pid()?;
     connection.send(&Data::MrDeskSessionSnapshot(None)).await?;
     match connection.next_timeout(MS).await? {
-        Some(Data::MrDeskSessionSnapshot(value)) => Ok(value),
+        Some(Data::MrDeskSessionSnapshot(Some((idle, enabled)))) =>
+            Ok((Some(idle), if enabled { Some(pid) } else { None })),
+        Some(Data::MrDeskSessionSnapshot(None)) => Ok((None, None)),
         _ => Err(anyhow!("unexpected session snapshot response")),
     }
 }
 
-fn observe() -> Observation {
+fn observe() -> (Observation, Option<u32>) {
     let before = local_busy();
     if before {
-        return Observation::Active;
+        return (Observation::Active, None);
     }
-    let remote = tokio::runtime::Builder::new_current_thread()
+    let (remote, peer_pid) = tokio::runtime::Builder::new_current_thread()
         .enable_all().build().ok().and_then(|runtime| {
             runtime.block_on(async {
                 tokio::time::timeout(Duration::from_secs(3), remote_snapshot())
-                    .await.ok().and_then(Result::ok).flatten()
+                    .await.ok().and_then(Result::ok)
             })
-        });
-    combine(before, remote, local_busy())
+        }).unwrap_or((None, None));
+    (combine(before, remote, local_busy()), peer_pid)
 }
 
 pub(crate) fn snapshot() -> String {
@@ -81,11 +84,14 @@ pub(crate) fn snapshot() -> String {
         return json!({"status":"unsupported","install_allowed":false}).to_string();
     }
     // No snapshot can grant installation permission, even when idle.
-    let observation = observe();
-    let gate = if observation == Observation::IdleObserved {
+    let (observation, peer_pid) = observe();
+    let inventory = super::process_inventory::inspect(peer_pid);
+    let gate = if observation == Observation::IdleObserved &&
+        inventory.status() == "observed_participants" {
         super::session_lock::probe()
     } else { "not_probed" };
-    json!({"status":observation.as_str(),"gate":gate,"install_allowed":false}).to_string()
+    json!({"status":observation.as_str(),"gate":gate,
+        "inventory":inventory.report(),"install_allowed":false}).to_string()
 }
 
 #[cfg(test)]

@@ -518,7 +518,7 @@ pub enum Data {
     #[cfg(target_os = "macos")]
     HasNoActiveConns(Option<bool>),
     #[cfg(all(windows, feature = "flutter"))]
-    MrDeskSessionSnapshot(Option<bool>),
+    MrDeskSessionSnapshot(Option<(bool, bool)>),
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     Whiteboard((String, crate::whiteboard::CustomEvent)),
     ControlPermissionsRemoteModify(Option<bool>),
@@ -1690,6 +1690,20 @@ pub struct ConnectionTmpl<T> {
 }
 
 pub type Connection = ConnectionTmpl<Conn>;
+
+#[cfg(all(windows, feature = "flutter"))]
+impl ConnectionTmpl<ConnClient> {
+    // Bind diagnostic peer identity to the actual kernel pipe endpoint,
+    // never a PID claimed in the JSON response.
+    pub(crate) fn mrdesk_server_pid(&self) -> ResultType<u32> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::{Foundation::HANDLE, System::Pipes::GetNamedPipeServerProcessId};
+        let mut pid = 0u32;
+        unsafe { GetNamedPipeServerProcessId(HANDLE(self.inner.get_ref().as_raw_handle()), &mut pid)?; }
+        if pid == 0 { bail!("missing MRDesk IPC server PID"); }
+        Ok(pid)
+    }
+}
 
 impl<T> ConnectionTmpl<T>
 where
