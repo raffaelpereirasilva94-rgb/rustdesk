@@ -15,7 +15,11 @@ Push-Location -LiteralPath $dir.FullName
 try {
     & $compiler.Source /nologo /EHsc /W4 /MT /DMRDESK_GATE_TOOL $source /Fe:MRDesk-GateTool.exe /link shell32.lib advapi32.lib
     if ($LASTEXITCODE -ne 0) { throw "GateTool compilation failed: $LASTEXITCODE" }
+    $auth = Join-Path (Split-Path -Parent $source) 'authenticode.cc'
+    & $compiler.Source /nologo /EHsc /W4 /MT /c $auth /Fo:authenticode.obj
+    if ($LASTEXITCODE -ne 0) { throw "Authenticode compilation failed: $LASTEXITCODE" }
     Get-FileHash -LiteralPath (Join-Path $dir.FullName 'MRDesk-GateTool.exe') -Algorithm SHA256
+    Write-Host 'MRDESK_NATIVE_BUILD_OK'
 } finally {
     Pop-Location
 }

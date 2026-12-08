@@ -8,6 +8,8 @@
 #include <string>
 #include <cwchar>
 #include <cstdio>
+#include <cstdlib>
+#include <cerrno>
 
 namespace {
 struct Handle {
@@ -209,7 +211,6 @@ extern "C" void mrdesk_gate_unlock(HANDLE file) {
     UnlockFileEx(file, 0, 1, 0, &offset);
 }
 
-#ifndef MRDESK_GATE_TOOL
 namespace {
 // Diagnostic protocol only. A local process may deny availability, but no
 // response grants an installation permit. Each reply contains the identity of
@@ -267,7 +268,7 @@ extern "C" int mrdesk_gate_serve_participant() {
     LocalMemory sd;
     SECURITY_ATTRIBUTES sa = {};
     // Read-only authenticated local clients; no remote connections or commands.
-    if (!attributes(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;AU)", sd, sa)) return 1;
+    if (!attributes(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GR;;;AU)", sd, sa)) return 1;
     Handle pipe;
     const auto name = participant_pipe(GetCurrentProcessId());
     pipe.value = CreateNamedPipeW(name.c_str(),
@@ -318,37 +319,57 @@ extern "C" int mrdesk_gate_query_participant(DWORD pid) {
         WaitForSingleObject(process.value, 0) != WAIT_TIMEOUT) return 1;
     return 0;
 }
-#endif
 
 #ifdef MRDESK_GATE_TOOL
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 3 && wcscmp(argv[1], L"--participant-query") == 0) {
+        wchar_t* end = nullptr;
+        errno = 0;
+        unsigned long pid = wcstoul(argv[2], &end, 10);
+        if (errno || !pid || end == argv[2] || *end) return 2;
+        const int result = mrdesk_gate_query_participant(static_cast<DWORD>(pid));
+        std::wprintf(result == 0 ? L"MRDESK_PARTICIPANT_CONFIRMED\n" :
+                                   L"MRDESK_PARTICIPANT_UNCONFIRMED\n");
+        return result;
+    }
     if (argc != 2) return 2;
+    if (wcscmp(argv[1], L"--participant-serve") == 0)
+        return mrdesk_gate_serve_participant();
     if (wcscmp(argv[1], L"--provision") == 0) {
         if (!provision()) {
             std::fwprintf(stderr, L"MRDESK_GATE_PROVISION_FAILED: do not repair or replace existing objects automatically.\n");
             return 1;
         }
     } else if (wcscmp(argv[1], L"--check") != 0 &&
-               wcscmp(argv[1], L"--reserve-test") != 0) {
+               wcscmp(argv[1], L"--reserve-test") != 0 &&
+               wcscmp(argv[1], L"--shared-test") != 0 &&
+               wcscmp(argv[1], L"--shared-try") != 0 &&
+               wcscmp(argv[1], L"--exclusive-try") != 0) {
         return 2;
     }
     const bool reserve = wcscmp(argv[1], L"--reserve-test") == 0;
-    if (reserve && !administrator()) return 1;
+    const bool shared = wcscmp(argv[1], L"--shared-test") == 0;
+    const bool exclusive_try = wcscmp(argv[1], L"--exclusive-try") == 0;
+    const bool shared_try = wcscmp(argv[1], L"--shared-try") == 0;
+    if ((reserve || exclusive_try) && !administrator()) return 1;
     HANDLE root, dir, file;
     if (mrdesk_gate_open(&root, &dir, &file) != 0) {
         std::fwprintf(stderr, L"MRDESK_GATE_VALIDATION_FAILED\n");
         return 1;
     }
-    if (reserve) {
-        const int result = mrdesk_gate_try_lock(file, 1);
+    if (reserve || shared || exclusive_try || shared_try) {
+        const int result = mrdesk_gate_try_lock(file, reserve || exclusive_try ? 1 : 0);
         if (result != 0) {
             CloseHandle(file); CloseHandle(dir); CloseHandle(root);
             std::fwprintf(stderr, L"MRDESK_GATE_RESERVATION_BLOCKED\n");
             return result == 1 ? 3 : 1;
         }
-        std::wprintf(L"MRDESK_GATE_RESERVATION_HELD_5_SECONDS\n");
+        if (reserve) std::wprintf(L"MRDESK_GATE_RESERVATION_HELD_5_SECONDS\n");
+        else if (shared) std::wprintf(L"MRDESK_GATE_SHARED_HELD_30_SECONDS\n");
+        else std::wprintf(L"MRDESK_GATE_TRY_ACQUIRED\n");
         std::fflush(stdout);
-        Sleep(5000);
+        if (reserve) Sleep(5000);
+        if (shared) Sleep(30000);
         mrdesk_gate_unlock(file);
         std::wprintf(L"MRDESK_GATE_RESERVATION_RELEASED\n");
     }
