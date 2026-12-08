@@ -14,6 +14,8 @@ extern "C" {
         file: *mut *mut c_void) -> i32;
     fn mrdesk_gate_try_lock(file: *mut c_void, exclusive: i32) -> i32;
     fn mrdesk_gate_unlock(file: *mut c_void);
+    fn mrdesk_gate_serve_participant() -> i32;
+    fn mrdesk_gate_query_participant(pid: u32) -> i32;
 }
 
 pub(crate) struct Lease {
@@ -31,6 +33,27 @@ pub(super) fn enabled() -> bool {
     authenticode::homologation()
         && option_env!("MRDESK_UPDATE_SESSION_GATE") == Some("1")
         && crate::common::mrdesk_release_profile() == Some("technician")
+}
+
+// Startup hook only for an explicitly enabled, installed technician. The
+// listener is read-only, process-bound and independent of session handling.
+pub(crate) fn start_participant() {
+    if !enabled() || !super::installed_technician() { return; }
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        if let Err(err) = std::thread::Builder::new()
+            .name("mrdesk-gate-participant".into())
+            .spawn(|| {
+                let result = unsafe { mrdesk_gate_serve_participant() };
+                hbb_common::log::warn!("MRDesk participant listener exited: {result}");
+            }) {
+            hbb_common::log::warn!("MRDesk participant listener unavailable: {err}");
+        }
+    });
+}
+
+pub(super) fn confirms_participation(pid: u32) -> bool {
+    enabled() && unsafe { mrdesk_gate_query_participant(pid) == 0 }
 }
 
 enum Attempt {

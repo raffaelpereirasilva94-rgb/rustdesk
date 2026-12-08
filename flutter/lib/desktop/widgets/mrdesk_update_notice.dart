@@ -313,7 +313,7 @@ class _MrDeskDownloadDialogState extends State<_MrDeskDownloadDialog> {
 Future<String> _mrDeskSessionSnapshot() async {
   try {
     final raw = await bind.mainGetCommon(key: 'mrdesk-update-session-snapshot')
-        .timeout(const Duration(seconds: 5));
+        .timeout(const Duration(seconds: 10));
     final value = jsonDecode(raw) as Map<String, dynamic>;
     switch (value['status']) {
       case 'active':

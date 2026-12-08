@@ -123,6 +123,8 @@ pub fn core_main() -> Option<CoreMainAction> {
                 hbb_common::anyhow::anyhow!("Command unavailable in MRDesk Client")));
         }
     }
+    #[cfg(all(windows, feature = "flutter"))]
+    crate::mrdesk_update::session_lock::start_participant();
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     if args.is_empty() {
         #[cfg(target_os = "linux")]

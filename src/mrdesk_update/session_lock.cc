@@ -7,6 +7,7 @@
 #include <sddl.h>
 #include <string>
 #include <cwchar>
+#include <cstdio>
 
 namespace {
 struct Handle {
@@ -121,7 +122,6 @@ bool open_gate(const std::wstring& root, const std::wstring& dir,
            trusted_acl(file_h.value, false);
 }
 
-#ifdef MRDESK_GATE_TOOL
 bool attributes(const wchar_t* sddl, LocalMemory& memory, SECURITY_ATTRIBUTES& sa) {
     PSECURITY_DESCRIPTOR sd = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -133,7 +133,7 @@ bool attributes(const wchar_t* sddl, LocalMemory& memory, SECURITY_ATTRIBUTES& s
     return true;
 }
 
-bool provision() {
+bool administrator() {
     BOOL elevated = FALSE;
     SID_IDENTIFIER_AUTHORITY nt = SECURITY_NT_AUTHORITY;
     PSID administrators = nullptr;
@@ -142,7 +142,12 @@ bool provision() {
         return false;
     const BOOL member = CheckTokenMembership(nullptr, administrators, &elevated);
     FreeSid(administrators);
-    if (!member || !elevated) return false;
+    return member && elevated;
+}
+
+#ifdef MRDESK_GATE_TOOL
+bool provision() {
+    if (!administrator()) return false;
 
     std::wstring root, dir, file;
     Handle root_h, dir_h, file_h;
@@ -204,8 +209,118 @@ extern "C" void mrdesk_gate_unlock(HANDLE file) {
     UnlockFileEx(file, 0, 1, 0, &offset);
 }
 
+#ifndef MRDESK_GATE_TOOL
+namespace {
+// Diagnostic protocol only. A local process may deny availability, but no
+// response grants an installation permit. Each reply contains the identity of
+// the gate file actually opened and validated by the responding process.
+struct GateReply {
+    DWORD protocol;
+    DWORD volume;
+    DWORD index_high;
+    DWORD index_low;
+};
+
+std::wstring participant_pipe(DWORD pid) {
+    return L"\\\\.\\pipe\\MRDesk-UpdateGate-v1-" + std::to_wstring(pid);
+}
+
+bool gate_reply(Handle& root, Handle& dir, Handle& file, GateReply& reply) {
+    if (mrdesk_gate_open(&root.value, &dir.value, &file.value) != 0) return false;
+    BY_HANDLE_FILE_INFORMATION metadata = {};
+    if (!GetFileInformationByHandle(file.value, &metadata)) return false;
+    reply = {1, metadata.dwVolumeSerialNumber, metadata.nFileIndexHigh,
+        metadata.nFileIndexLow};
+    return true;
+}
+
+bool same_reply(const GateReply& a, const GateReply& b) {
+    return a.protocol == b.protocol && a.volume == b.volume &&
+        a.index_high == b.index_high && a.index_low == b.index_low;
+}
+
+bool read_reply(HANDLE pipe, GateReply& reply) {
+    Handle event;
+    event.value = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!event.value) { event.value = INVALID_HANDLE_VALUE; return false; }
+    OVERLAPPED io = {};
+    io.hEvent = event.value;
+    DWORD bytes = 0;
+    if (!ReadFile(pipe, &reply, sizeof(reply), &bytes, &io)) {
+        if (GetLastError() != ERROR_IO_PENDING) return false;
+        if (WaitForSingleObject(event.value, 250) != WAIT_OBJECT_0) {
+            CancelIoEx(pipe, &io);
+            // Keep OVERLAPPED and its buffer alive until cancellation completes.
+            GetOverlappedResult(pipe, &io, &bytes, TRUE);
+            return false;
+        }
+        if (!GetOverlappedResult(pipe, &io, &bytes, FALSE)) return false;
+    }
+    return bytes == sizeof(reply);
+}
+} // namespace
+
+// Called on a dedicated Rust thread, never on the session or UI thread.
+// A pipe instance is not recreated under a new name. Squatting or an
+// unresponsive reader may deny diagnostics, never permit installation.
+extern "C" int mrdesk_gate_serve_participant() {
+    LocalMemory sd;
+    SECURITY_ATTRIBUTES sa = {};
+    // Read-only authenticated local clients; no remote connections or commands.
+    if (!attributes(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;AU)", sd, sa)) return 1;
+    Handle pipe;
+    const auto name = participant_pipe(GetCurrentProcessId());
+    pipe.value = CreateNamedPipeW(name.c_str(),
+        PIPE_ACCESS_OUTBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+        1, 256, 0, 250, &sa);
+    if (pipe.value == INVALID_HANDLE_VALUE) return 1;
+    for (;;) {
+        if (!ConnectNamedPipe(pipe.value, nullptr) &&
+            GetLastError() != ERROR_PIPE_CONNECTED) return 1;
+        {
+            Handle root, dir, file;
+            GateReply reply = {};
+            if (gate_reply(root, dir, file, reply)) {
+                DWORD written = 0;
+                if (WriteFile(pipe.value, &reply, sizeof(reply), &written, nullptr)
+                    && written == sizeof(reply)) {
+                    // A malicious local reader can delay this diagnostic thread.
+                    // Session admission uses the file lock independently.
+                    FlushFileBuffers(pipe.value);
+                }
+            }
+        }
+        DisconnectNamedPipe(pipe.value);
+    }
+}
+
+extern "C" int mrdesk_gate_query_participant(DWORD pid) {
+    if (!pid) return 1;
+    // Pin the process object and verify it is still live before and after
+    // the exchange. PID from the kernel must match, not a payload claim.
+    Handle process;
+    process.value = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+        FALSE, pid);
+    if (!process.value) { process.value = INVALID_HANDLE_VALUE; return 1; }
+    if (WaitForSingleObject(process.value, 0) != WAIT_TIMEOUT) return 1;
+    Handle root, dir, file;
+    GateReply expected = {}, actual = {};
+    if (!gate_reply(root, dir, file, expected)) return 1;
+    Handle pipe;
+    const auto name = participant_pipe(pid);
+    pipe.value = CreateFileW(name.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+    if (pipe.value == INVALID_HANDLE_VALUE) return 1;
+    ULONG actual_pid = 0;
+    if (!GetNamedPipeServerProcessId(pipe.value, &actual_pid) || actual_pid != pid ||
+        !read_reply(pipe.value, actual) || !same_reply(expected, actual) ||
+        WaitForSingleObject(process.value, 0) != WAIT_TIMEOUT) return 1;
+    return 0;
+}
+#endif
+
 #ifdef MRDESK_GATE_TOOL
-#include <cstdio>
 int wmain(int argc, wchar_t** argv) {
     if (argc != 2) return 2;
     if (wcscmp(argv[1], L"--provision") == 0) {
@@ -213,13 +328,29 @@ int wmain(int argc, wchar_t** argv) {
             std::fwprintf(stderr, L"MRDESK_GATE_PROVISION_FAILED: do not repair or replace existing objects automatically.\n");
             return 1;
         }
-    } else if (wcscmp(argv[1], L"--check") != 0) {
+    } else if (wcscmp(argv[1], L"--check") != 0 &&
+               wcscmp(argv[1], L"--reserve-test") != 0) {
         return 2;
     }
+    const bool reserve = wcscmp(argv[1], L"--reserve-test") == 0;
+    if (reserve && !administrator()) return 1;
     HANDLE root, dir, file;
     if (mrdesk_gate_open(&root, &dir, &file) != 0) {
         std::fwprintf(stderr, L"MRDESK_GATE_VALIDATION_FAILED\n");
         return 1;
+    }
+    if (reserve) {
+        const int result = mrdesk_gate_try_lock(file, 1);
+        if (result != 0) {
+            CloseHandle(file); CloseHandle(dir); CloseHandle(root);
+            std::fwprintf(stderr, L"MRDESK_GATE_RESERVATION_BLOCKED\n");
+            return result == 1 ? 3 : 1;
+        }
+        std::wprintf(L"MRDESK_GATE_RESERVATION_HELD_5_SECONDS\n");
+        std::fflush(stdout);
+        Sleep(5000);
+        mrdesk_gate_unlock(file);
+        std::wprintf(L"MRDESK_GATE_RESERVATION_RELEASED\n");
     }
     CloseHandle(file);
     CloseHandle(dir);

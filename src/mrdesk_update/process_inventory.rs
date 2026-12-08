@@ -1,11 +1,11 @@
 //! Conservative diagnostic inventory, never an installation authorization.
 //! Process names identify candidates, not their provenance. A same-path
 //! executable may be a previous loaded image. Only the running local code
-//! and a current authenticated IPC response are evidence of participation.
+//! and a PID-bound per-process diagnostic response are evidence of participation.
 use super::*;
 use std::{collections::BTreeSet, path::{Path, PathBuf}};
 use windows::Win32::{
-    Foundation::{CloseHandle, ERROR_NO_MORE_FILES, GetLastError},
+    Foundation::{CloseHandle, ERROR_NO_MORE_FILES},
     System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW,
         PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -31,13 +31,12 @@ fn normalized(path: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(path).ok()
 }
 
-fn classify(pid: u32, self_pid: u32, peer_pid: Option<u32>, same_path: Option<bool>,
-    local_enabled: bool) -> Kind {
+fn classify(pid: u32, self_pid: u32, confirmed: bool, same_path: Option<bool>) -> Kind {
     match same_path {
         None => Kind::Unknown,
         Some(false) => Kind::OtherPath,
-        Some(true) if pid == self_pid && local_enabled => Kind::Local,
-        Some(true) if peer_pid == Some(pid) => Kind::Responded,
+        Some(true) if confirmed && pid == self_pid => Kind::Local,
+        Some(true) if confirmed => Kind::Responded,
         Some(true) => Kind::SamePathUnconfirmed,
     }
 }
@@ -59,8 +58,8 @@ fn process_ids() -> ResultType<BTreeSet<u32>> {
         if candidate(&String::from_utf16_lossy(&entry.szExeFile[..end])) {
             pids.insert(entry.th32ProcessID);
         }
-        if unsafe { Process32NextW(snapshot.0, &mut entry) }.is_err() {
-            if unsafe { GetLastError() } != ERROR_NO_MORE_FILES {
+        if let Err(err) = unsafe { Process32NextW(snapshot.0, &mut entry) } {
+            if err.code() != windows::core::HRESULT::from_win32(ERROR_NO_MORE_FILES.0) {
                 return Err(anyhow!("incomplete process inventory"));
             }
             break;
@@ -102,13 +101,24 @@ pub(super) fn inspect(peer_pid: Option<u32>) -> Inventory {
         if !initial.contains(&self_pid) {
             return Err(anyhow!("current process missing from inventory"));
         }
+        // Bound the number of per-process diagnostic queries. Too many known
+        // instances is an unknown state, not a partial positive result.
+        if initial.len() > 16 {
+            return Err(anyhow!("too many candidate instances"));
+        }
         let mut counts = Inventory::default();
         for &pid in &initial {
             let same = crate::platform::windows::get_process_executable_path(pid)
                 .ok().and_then(|p| normalized(&p))
                 .map(|p| p.as_os_str().to_string_lossy().eq_ignore_ascii_case(
                     &own_path.as_os_str().to_string_lossy()));
-            match classify(pid, self_pid, peer_pid, same, super::session_lock::enabled()) {
+            let confirmed = same == Some(true)
+                && super::session_lock::confirms_participation(pid);
+            // The main server must provide both its protected IPC response
+            // and the per-process gate evidence. Other known processes must
+            // each provide their own diagnostic response.
+            let confirmed = confirmed && (pid != self_pid || super::session_lock::enabled());
+            match classify(pid, self_pid, confirmed, same) {
                 Kind::Local => counts.local += 1,
                 Kind::Responded => counts.responded += 1,
                 Kind::SamePathUnconfirmed => counts.unconfirmed += 1,
@@ -118,7 +128,8 @@ pub(super) fn inspect(peer_pid: Option<u32>) -> Inventory {
         }
         // Detect a changing set of known process names. This is still not a
         // continuous admission barrier or proof against renamed processes.
-        if process_ids()? != initial {
+        if !peer_pid.is_some_and(|pid| initial.contains(&pid)) ||
+            process_ids()? != initial {
             return Err(anyhow!("process inventory changed during inspection"));
         }
         Ok(counts)
@@ -143,11 +154,12 @@ mod tests {
 
     #[test]
     fn same_path_does_not_prove_participation() {
-        assert_eq!(classify(2, 1, None, Some(true), true), Kind::SamePathUnconfirmed);
-        assert_eq!(classify(2, 1, Some(2), Some(false), true), Kind::OtherPath);
-        assert_eq!(classify(2, 1, Some(2), None, true), Kind::Unknown);
-        assert_eq!(classify(2, 1, Some(2), Some(true), true), Kind::Responded);
-        assert_eq!(classify(1, 1, None, Some(true), false), Kind::SamePathUnconfirmed);
+        assert_eq!(classify(2, 1, false, Some(true)), Kind::SamePathUnconfirmed);
+        assert_eq!(classify(2, 1, true, Some(false)), Kind::OtherPath);
+        assert_eq!(classify(2, 1, true, None), Kind::Unknown);
+        assert_eq!(classify(2, 1, true, Some(true)), Kind::Responded);
+        assert_eq!(classify(1, 1, false, Some(true)), Kind::SamePathUnconfirmed);
+        assert_eq!(classify(1, 1, true, Some(true)), Kind::Local);
     }
 
     #[test]
