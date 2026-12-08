@@ -76,10 +76,37 @@ if ($Role -eq 'technician') {
         } finally { Pop-Location }
     } finally { Remove-Item -LiteralPath $temp -Recurse -Force }
 } else {
+    # Build only the portable crate, outside the RustDesk workspace.
+    # The old crate-local Cargo.lock is for 0.1.0; seed from the reviewed
+    # root lock, prune in isolation, and forbid new dependency versions.
     $toolchain = '1.85.1-x86_64-pc-windows-msvc'
-    if (-not (Get-Command rustup.exe -ErrorAction SilentlyContinue)) {
-        $root = Join-Path $env:TEMP 'mrdesk-packer-rustup'
-        New-Item -ItemType Directory -Force $root | Out-Null
+    $root = Join-Path "$($env:SystemDrive)\" ('mrp-' + [guid]::NewGuid().ToString('N').Substring(0,8))
+    New-Item -ItemType Directory -Path $root | Out-Null
+    $packer = Join-Path $root 'libs\portable'
+    $resources = Join-Path $root 'flutter\windows\runner\resources'
+    $res = Join-Path $root 'res'
+    New-Item -ItemType Directory -Force $packer,$resources,$res | Out-Null
+    foreach ($file in @('Cargo.toml','build.rs','generate.py','src')) {
+        Copy-Item -LiteralPath (Join-Path $repo "libs\portable\$file") -Destination $packer -Recurse
+    }
+    Copy-Item -LiteralPath (Join-Path $repo 'flutter\windows\runner\resources\app_icon.ico') -Destination $resources
+    Copy-Item -LiteralPath (Join-Path $repo 'res\manifest.xml') -Destination $res
+    Copy-Item -LiteralPath (Join-Path $repo 'res\icon.ico') -Destination $res
+    $rootLock = Join-Path $repo 'Cargo.lock'
+    Copy-Item -LiteralPath $rootLock -Destination (Join-Path $packer 'Cargo.lock')
+    $devEnvironment = & cmd.exe /d /c ('call "' + (Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat') + '" >nul && set')
+    Assert-Exit 'MSVC environment'
+    foreach ($line in $devEnvironment) {
+        if ($line -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($Matches[1],$Matches[2],'Process') }
+    }
+    $env:CARGO_HOME = Join-Path $root 'c'
+    $env:RUSTUP_HOME = Join-Path $root 'r'
+    $env:CARGO_TARGET_DIR = Join-Path $root 't'
+    $env:MRDESK_CLIENT_PACKAGER = '1'
+    $env:RUSTUP_INIT_SKIP_PATH_CHECK = 'yes'
+    $env:Path = "$env:CARGO_HOME\bin;$env:Path"
+    $existingRustup = Get-Command rustup.exe -ErrorAction SilentlyContinue
+    if (-not $existingRustup) {
         $installer = Join-Path $root 'rustup-init.exe'
         $url = 'https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe'
         Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $installer
@@ -87,28 +114,47 @@ if ($Role -eq 'technician') {
         $checksum = Get-Content -LiteralPath "$installer.sha256" -Raw -Encoding ASCII
         if ($checksum -notmatch '^\s*([a-fA-F0-9]{64})(?:\s|$)') { throw 'Invalid Rustup checksum.' }
         if ((Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ine $Matches[1]) { throw 'Rustup hash mismatch.' }
-        $env:CARGO_HOME = Join-Path $root 'cargo'
-        $env:RUSTUP_HOME = Join-Path $root 'rustup'
         & $installer -y --no-modify-path --profile minimal --default-host x86_64-pc-windows-msvc --default-toolchain none
         Assert-Exit 'Rustup install'
-        $env:Path = "$env:CARGO_HOME\bin;$env:Path"
+        $rustup = Join-Path $env:CARGO_HOME 'bin\rustup.exe'
+    } else {
+        $rustup = $existingRustup.Source
+        # Existing rustup proxies must take precedence over non-rustup Cargo.
+        $env:Path = "$(Split-Path -Parent $rustup);$env:Path"
     }
-    & rustup toolchain install $toolchain --profile minimal
+    & $rustup toolchain install $toolchain --profile minimal
     Assert-Exit 'Portable toolchain'
     $env:RUSTUP_TOOLCHAIN = $toolchain
-    $env:MRDESK_CLIENT_PACKAGER = '1'
-    $env:CARGO_TARGET_DIR = Join-Path $repo '.mr-portable-target'
-    $devEnvironment = & cmd.exe /d /c ('call "' + (Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat') + '" >nul && set')
-    Assert-Exit 'MSVC environment'
-    foreach ($line in $devEnvironment) {
-        if ($line -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($Matches[1],$Matches[2],'Process') }
-    }
-    & git -C $repo submodule update --init --recursive
-    Assert-Exit 'Portable workspace submodules'
+    # Use the actual installed Cargo, independent of any Chocolatey shim.
+    $cargo = (& $rustup which --toolchain $toolchain cargo | Out-String).Trim()
+    Assert-Exit 'Resolve isolated Cargo'
+    Assert-File $cargo
+    $env:Path = "$(Split-Path -Parent $cargo);$env:Path"
     & python -m pip install --disable-pip-version-check 'brotli==1.1.0'
     Assert-Exit 'Portable compression dependency'
-    Push-Location (Join-Path $repo 'libs\portable')
+    Push-Location $packer
     try {
+        # Metadata resolves only this crate and normalizes the copied root lock.
+        & $cargo metadata --format-version 1 --filter-platform x86_64-pc-windows-msvc | Out-Null
+        Assert-Exit 'Resolve standalone portable lock'
+        $lockCheck = @'
+import sys, tomllib
+from pathlib import Path
+def packages(path):
+    with open(path, "rb") as f:
+        return tomllib.load(f)["package"]
+def identity(p):
+    return (p["name"], p["version"], p.get("source"), p.get("checksum"))
+original = {identity(p) for p in packages(sys.argv[1])}
+selected = packages(sys.argv[2])
+assert any(p["name"] == "rustdesk-portable-packer" and p["version"] == "1.5.3" for p in selected)
+for p in selected:
+    assert identity(p) in original, "Unexpected dependency: " + p["name"]
+    assert p["name"] == "rustdesk-portable-packer" or (p.get("source", "").startswith("registry+") and p.get("checksum")), "Non-registry dependency: " + p["name"]
+print("MRDESK_PORTABLE_LOCK_VERIFIED packages=" + str(len(selected)))
+'@
+        & python -c $lockCheck $rootLock (Join-Path $packer 'Cargo.lock')
+        Assert-Exit 'Verify standalone lock against source lock'
         & python generate.py -f $App -o . -e $exe -l 5
         Assert-Exit 'Portable packer build'
     } finally { Pop-Location }
