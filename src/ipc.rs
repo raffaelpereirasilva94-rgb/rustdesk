@@ -517,6 +517,8 @@ pub enum Data {
     SocksWs(Option<Box<(Option<config::Socks5Server>, String)>>),
     #[cfg(target_os = "macos")]
     HasNoActiveConns(Option<bool>),
+    #[cfg(all(windows, feature = "flutter"))]
+    MrDeskSessionSnapshot(Option<bool>),
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     Whiteboard((String, crate::whiteboard::CustomEvent)),
     ControlPermissionsRemoteModify(Option<bool>),
@@ -650,6 +652,17 @@ pub(crate) async fn start_with_listener(postfix: &str, mut incoming: Incoming) {
                                     break;
                                 }
                                 Ok(Some(data)) => {
+                                    #[cfg(all(windows, feature = "flutter"))]
+                                    if matches!(&data, Data::MrDeskSessionSnapshot(_)) {
+                                        // Only the authenticated main listener may respond.
+                                        // Do not expose session state on other IPC channels.
+                                        if postfix.is_empty() &&
+                                            matches!(&data, Data::MrDeskSessionSnapshot(None)) {
+                                            let state = crate::mrdesk_update::session_gate::server_snapshot();
+                                            allow_err!(stream.send(&Data::MrDeskSessionSnapshot(state)).await);
+                                        }
+                                        break;
+                                    }
                                     // On Linux/macOS, the protected `_service` channel is used only for
                                     // syncing config between root service and the active user process.
                                     //

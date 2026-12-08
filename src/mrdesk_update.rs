@@ -1,6 +1,7 @@
 //! MRDesk-only signed release discovery and verified download. No installer execution.
 mod download;
 mod authenticode;
+pub(crate) mod session_gate;
 use hbb_common::{
     anyhow::{anyhow, Context},
     base64::{engine::general_purpose::STANDARD, Engine as _},

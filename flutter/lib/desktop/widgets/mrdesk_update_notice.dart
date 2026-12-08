@@ -74,6 +74,10 @@ class _MrDeskUpdateCheckButtonState extends State<MrDeskUpdateCheckButton> {
         title: const Text('Atualizações do MRDesk'),
         content: Text(result.message),
         actions: [
+          TextButton(
+            onPressed: () => showMrDeskSessionStatus(context),
+            child: const Text('Verificar atendimentos'),
+          ),
           if (result.status == 'available')
             TextButton(onPressed: () {
               Navigator.of(context).pop();
@@ -288,6 +292,9 @@ class _MrDeskDownloadDialogState extends State<_MrDeskDownloadDialog> {
             ]),
         ),
         actions: [
+          if (_phase == 'verified')
+            TextButton(onPressed: () => showMrDeskSessionStatus(context),
+                child: const Text('Verificar atendimentos')),
           if (_finished)
             TextButton(onPressed: () => Navigator.of(context).pop(), child: const Text('Fechar'))
           else
@@ -299,4 +306,52 @@ class _MrDeskDownloadDialogState extends State<_MrDeskDownloadDialog> {
       ),
     );
   }
+}
+
+
+// Diagnostic only. Even an idle observation is not permission to install.
+Future<String> _mrDeskSessionSnapshot() async {
+  try {
+    final raw = await bind.mainGetCommon(key: 'mrdesk-update-session-snapshot')
+        .timeout(const Duration(seconds: 5));
+    final value = jsonDecode(raw) as Map<String, dynamic>;
+    switch (value['status']) {
+      case 'active':
+        return 'Há atendimentos ou conexões em andamento. A atualização permanece bloqueada.';
+      case 'idle_observed':
+        return 'Nenhum atendimento detectado nesta consulta. A instalação permanece desabilitada até a proteção entre processos ser homologada.';
+      default:
+        return 'Não foi possível confirmar o estado dos atendimentos. A atualização permanece bloqueada.';
+    }
+  } catch (_) {
+    return 'Não foi possível confirmar o estado dos atendimentos. A atualização permanece bloqueada.';
+  }
+}
+
+Future<void> showMrDeskSessionStatus(BuildContext context) {
+  final observation = _mrDeskSessionSnapshot();
+  return showDialog<void>(
+    context: context,
+    builder: (context) => AlertDialog(
+      title: const Text('Atendimentos em andamento'),
+      content: SizedBox(
+        width: 340,
+        child: FutureBuilder<String>(
+          future: observation,
+          builder: (context, snapshot) {
+            if (!snapshot.hasData) {
+              return const Column(mainAxisSize: MainAxisSize.min, children: [
+                LinearProgressIndicator(),
+                SizedBox(height: 12),
+                Text('Consultando atendimentos...'),
+              ]);
+            }
+            return Text(snapshot.data!);
+          },
+        ),
+      ),
+      actions: [TextButton(onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Fechar'))],
+    ),
+  );
 }
