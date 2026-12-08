@@ -10,6 +10,7 @@ import 'package:flutter_hbb/common/widgets/peer_card.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/widgets/mr_client_panel.dart';
 import 'package:flutter_hbb/desktop/widgets/mr_technician_chrome.dart';
+import 'package:flutter_hbb/desktop/widgets/mrdesk_update_notice.dart';
 import 'package:flutter_hbb/desktop/widgets/mr_technician_windows.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
@@ -302,6 +303,7 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
         color: _bg,
         child: Column(children: [
           _header(),
+          if (!_secondary) const MrDeskUpdateNotice(),
           Expanded(child: AnimatedBuilder(
             animation: _models,
             builder: (context, _) {

@@ -37,6 +37,14 @@ Write-Host 'MRDESK_NATIVE_PROFILE_OK'
 $revision = (& git -C $repo rev-parse HEAD | Out-String).Trim()
 Assert-Exit 'Source revision'
 $packagingRevision = $revision
+if ($Role -eq 'technician' -and -not $RepackSourceCommit) {
+    $MsiVersion = (Get-Content -LiteralPath (Join-Path $repo 'res\mrdesk\technician-version.txt') -Raw).Trim()
+    if ($MsiVersion -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid MRDesk product version.' }
+    $parts = $MsiVersion.Split('.')
+    if ($meta.ProductMajorPart -ne [int]$parts[0] -or $meta.ProductMinorPart -ne [int]$parts[1] -or $meta.ProductBuildPart -ne [int]$parts[2]) {
+        throw 'MSI product version differs from compiled runner.'
+    }
+}
 if ($ClientSourceCommit) {
     if ($Role -ne 'client' -or $RepackSourceCommit -or $ClientSourceCommit -cne '1846dbe7533fcd30fd7fb259d9a9322bf84be169') { throw 'Unsupported Client recovery source.' }
     $revision = $ClientSourceCommit
@@ -69,7 +77,9 @@ if ($Role -eq 'technician') {
         [IO.File]::WriteAllText((Join-Path $msi 'Package\License.rtf'), ('{\rtf1\ansi ' + $escaped + '}'), [Text.Encoding]::ASCII)
         Push-Location $msi
         try {
-            & python preprocess.py --dist-dir $App --app-name MRDesk --manufacturer 'MR Automação Comercial' --version $MsiVersion --revision-version 0
+            # PowerShell 5.1 may decode UTF-8 scripts without BOM as ANSI.
+            $manufacturer = 'MR Automa' + [char]0x00E7 + [char]0x00E3 + 'o Comercial'
+            & python preprocess.py --dist-dir $App --app-name MRDesk --manufacturer $manufacturer --version $MsiVersion --revision-version 0
             Assert-Exit 'WiX preprocessing'
             & nuget.exe restore msi.sln -NonInteractive
             Assert-Exit 'NuGet restore'
@@ -174,6 +184,7 @@ Assert-File $artifact
 $hash = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
 "$hash *$([IO.Path]::GetFileName($artifact))" | Set-Content -LiteralPath "$artifact.sha256" -Encoding ASCII
 $provenance = @("source_commit=$revision","role=$Role","native_profile=$expected","artifact_sha256=$hash","status=unsigned candidate; not approved for production")
+if ($Role -eq 'technician' -and -not $RepackSourceCommit) { $provenance += "msi_version=$MsiVersion" }
 if ($RepackSourceCommit) {
     $provenance += @("packaging_commit=$packagingRevision","msi_version=$MsiVersion","source_pipeline=39","source_job=129","source_zip_sha256=577f8448d6d26fa8fcf8ea2d8c7bf43fc47e0f4a91820fdd3749caa640deebee","purpose=MSI upgrade test only; application binaries unchanged")
 }

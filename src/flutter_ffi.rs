@@ -2763,6 +2763,15 @@ pub fn main_get_printer_names() -> SyncReturn<String> {
 }
 
 pub fn main_get_common(key: String) -> String {
+    #[cfg(all(target_os = "windows", feature = "flutter"))]
+    {
+        if key == "mrdesk-product-version" {
+            return crate::mrdesk_update::product_version().to_owned();
+        }
+        if key == "mrdesk-update-check" {
+            return crate::mrdesk_update::check();
+        }
+    }
     if key == "is-printer-installed" {
         #[cfg(target_os = "windows")]
         {
@@ -2844,7 +2853,7 @@ pub fn main_get_common_sync(key: String) -> SyncReturn<String> {
     }
     // Metadata verification performs blocking network requests. Keep this key on
     // the asynchronous FFI path to avoid blocking the calling Flutter isolate.
-    if key.starts_with("verified-download-url-") {
+    if key.starts_with("verified-download-url-") || key == "mrdesk-update-check" {
         return SyncReturn("error:unsupported".to_owned());
     }
     SyncReturn(main_get_common(key))

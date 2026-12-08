@@ -15,6 +15,7 @@ import 'package:flutter_hbb/common/widgets/keyboard_shortcuts/page_body.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_keyboard_shortcuts_page.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
+import 'package:flutter_hbb/desktop/widgets/mrdesk_update_notice.dart';
 import 'package:flutter_hbb/mobile/widgets/dialog.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/printer_model.dart';
@@ -2578,12 +2579,15 @@ class _AboutState extends State<_About> {
     return futureBuilder(future: () async {
       final license = await bind.mainGetLicense();
       final version = await bind.mainGetVersion();
+      final productVersion = branded && isWindows
+          ? await bind.mainGetCommon(key: 'mrdesk-product-version') : '';
       final buildDate = await bind.mainGetBuildDate();
       final fingerprint = await bind.mainGetFingerprint();
       final myId = await bind.mainGetMyId();
       return {
         'license': license,
         'version': version,
+        'productVersion': productVersion,
         'buildDate': buildDate,
         'fingerprint': fingerprint,
         'myId': myId
@@ -2591,6 +2595,7 @@ class _AboutState extends State<_About> {
     }(), hasData: (data) {
       final license = data['license'].toString();
       final version = data['version'].toString();
+      final productVersion = data['productVersion'].toString();
       final buildDate = data['buildDate'].toString();
       final fingerprint = data['fingerprint'].toString();
       final myId = data['myId'].toString();
@@ -2612,7 +2617,11 @@ class _AboutState extends State<_About> {
                 )),
                 const SizedBox(height: 4),
                 const Text('MR Automação Comercial'),
-                const Text('Acesso remoto • Prévia V0.2'),
+                Text(productVersion.isEmpty ? 'Acesso remoto • Prévia de desenvolvimento'
+                    : 'Acesso remoto • Versão $productVersion'),
+                if (productVersion.isNotEmpty &&
+                    const bool.fromEnvironment('MR_TECHNICIAN_PREVIEW'))
+                  const MrDeskUpdateCheckButton(),
                 const SizedBox(height: 12),
                 const Text('Baseado no RustDesk Open Source.'),
               ],

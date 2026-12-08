@@ -91,7 +91,7 @@ fn install_android_deps() {
 }
 
 fn main() {
-    for key in ["MRDESK_RELEASE_PROFILE", "MRDESK_ID_SERVER", "MRDESK_RELAY_SERVER", "MRDESK_SERVER_KEY"] {
+    for key in ["MRDESK_RELEASE_PROFILE", "MRDESK_ID_SERVER", "MRDESK_RELAY_SERVER", "MRDESK_SERVER_KEY", "MRDESK_UPDATE_PUBLIC_KEY"] {
         println!("cargo:rerun-if-env-changed={}", key);
     }
     if let Ok(profile) = std::env::var("MRDESK_RELEASE_PROFILE") {

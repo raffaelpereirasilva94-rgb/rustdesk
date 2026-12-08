@@ -746,7 +746,12 @@ jobs:
               } elseif (('<< parameters.mr_technician_preview >>' -eq 'true') -or $technicianRelease) {
                 & $flutter test --no-pub test/mr_technician_chrome_test.dart
                 Assert-NativeExit 'MRDesk targeted UI tests'
-                & $flutter build windows --release --no-pub --dart-define=MR_TECHNICIAN_PREVIEW=true
+                if ($technicianRelease) {
+                  $mrVersion = (Get-Content -LiteralPath (Join-Path $repo 'res\mrdesk\technician-version.txt') -Raw).Trim()
+                  & $flutter build windows --release --no-pub --dart-define=MR_TECHNICIAN_PREVIEW=true "--build-name=$mrVersion" --build-number=0
+                } else {
+                  & $flutter build windows --release --no-pub --dart-define=MR_TECHNICIAN_PREVIEW=true
+                }
               } else {
                 & $flutter build windows --release --no-pub
               }
@@ -1009,7 +1014,10 @@ jobs:
             })
             if ($manifest.Count -eq 0) { throw 'Package manifest is empty.' }
             $manifest | Set-Content -LiteralPath (Join-Path $output 'files.sha256') -Encoding UTF8
-            $zipName = if ($role -eq 'upstream') { 'MRRemote-v0.1.0-windows-x64-test-unsigned.zip' } else { "MRDesk-v0.2.0-$role-windows-x64-candidate-unsigned.zip" }
+            $zipName = if ($role -eq 'upstream') { 'MRRemote-v0.1.0-windows-x64-test-unsigned.zip' } elseif ($role -eq 'technician') {
+              $mrVersion = (Get-Content -LiteralPath (Join-Path $repo 'res\mrdesk\technician-version.txt') -Raw).Trim()
+              "MRDesk-v$mrVersion-$role-windows-x64-candidate-unsigned.zip"
+            } else { "MRDesk-v0.2.0-$role-windows-x64-candidate-unsigned.zip" }
             $zip = Join-Path $output $zipName
             Add-Type -AssemblyName System.IO.Compression.FileSystem
             [IO.Compression.ZipFile]::CreateFromDirectory($stage,$zip,[IO.Compression.CompressionLevel]::Optimal,$false)
