@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory=$true)][string]$App,
     [Parameter(Mandatory=$true)][string]$Output,
     [ValidatePattern('^\d+\.\d+\.\d+$')][string]$MsiVersion = '0.2.0',
-    [ValidatePattern('^[a-f0-9]{40}$')][string]$RepackSourceCommit
+    [ValidatePattern('^[a-f0-9]{40}$')][string]$RepackSourceCommit,
+    [ValidatePattern('^[a-f0-9]{40}$')][string]$ClientSourceCommit
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -36,6 +37,10 @@ Write-Host 'MRDESK_NATIVE_PROFILE_OK'
 $revision = (& git -C $repo rev-parse HEAD | Out-String).Trim()
 Assert-Exit 'Source revision'
 $packagingRevision = $revision
+if ($ClientSourceCommit) {
+    if ($Role -ne 'client' -or $RepackSourceCommit -or $ClientSourceCommit -cne '1846dbe7533fcd30fd7fb259d9a9322bf84be169') { throw 'Unsupported Client recovery source.' }
+    $revision = $ClientSourceCommit
+}
 if ($RepackSourceCommit) {
     if ($Role -ne 'technician' -or $MsiVersion -ne '0.2.1' -or $RepackSourceCommit -cne 'aba6bb2a1c9ed082a4745ed4db7d261c861e4928') { throw 'Unsupported repack source or role.' }
     $revision = $RepackSourceCommit
@@ -171,6 +176,9 @@ $hash = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInva
 $provenance = @("source_commit=$revision","role=$Role","native_profile=$expected","artifact_sha256=$hash","status=unsigned candidate; not approved for production")
 if ($RepackSourceCommit) {
     $provenance += @("packaging_commit=$packagingRevision","msi_version=$MsiVersion","source_pipeline=39","source_job=129","source_zip_sha256=577f8448d6d26fa8fcf8ea2d8c7bf43fc47e0f4a91820fdd3749caa640deebee","purpose=MSI upgrade test only; application binaries unchanged")
+}
+if ($ClientSourceCommit) {
+    $provenance += @("packaging_commit=$packagingRevision","source_pipeline=42","source_job=137","recovered_files=95","independently_pinned_files=6","purpose=Client portable recovery; original application binaries unchanged")
 }
 $provenance | Set-Content -LiteralPath (Join-Path $Output 'distribution-provenance.txt') -Encoding ASCII
 Write-Host "MRDESK_DISTRIBUTION_CANDIDATE_OK role=$Role"
