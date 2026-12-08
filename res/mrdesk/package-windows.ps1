@@ -153,7 +153,9 @@ for p in selected:
     assert p["name"] == "rustdesk-portable-packer" or (p.get("source", "").startswith("registry+") and p.get("checksum")), "Non-registry dependency: " + p["name"]
 print("MRDESK_PORTABLE_LOCK_VERIFIED packages=" + str(len(selected)))
 '@
-        & python -c $lockCheck $rootLock (Join-Path $packer 'Cargo.lock')
+        $lockScript = Join-Path $root 'verify-lock.py'
+        $lockCheck | Set-Content -LiteralPath $lockScript -Encoding ASCII
+        & python $lockScript $rootLock (Join-Path $packer 'Cargo.lock')
         Assert-Exit 'Verify standalone lock against source lock'
         & python generate.py -f $App -o . -e $exe -l 5
         Assert-Exit 'Portable packer build'
