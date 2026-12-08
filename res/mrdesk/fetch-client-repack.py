@@ -135,7 +135,7 @@ def main():
     pipeline_id = workflow.get("pipeline_id")
     require(isinstance(pipeline_id, str) and len(pipeline_id) == 36
             and all(c in "0123456789abcdef-" for c in pipeline_id), "Invalid pipeline id")
-    job = api("/job/" + JOB)
+    job = api("/jobs/" + JOB)
     require(job.get("id") == JOB, "Original job UUID mismatch")
     require(job.get("project_id") == project_id, "Original job belongs to another project")
     require(job.get("workflow_id") == WORKFLOW, "Original job workflow mismatch")
