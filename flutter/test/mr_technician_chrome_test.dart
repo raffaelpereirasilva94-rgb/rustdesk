@@ -170,6 +170,102 @@ void main() {
     expect(opened, 1);
     expect(tester.takeException(), isNull);
   });
+  testWidgets('real sessions replace the placeholder before the new-window button',
+      (tester) async {
+    var sessions = <MrDeskSession>[];
+    var opened = 0;
+    var focused = 0;
+    MrDeskSession? activated;
+    late StateSetter update;
+    const first = MrDeskSession(1, '5100585');
+    const second = MrDeskSession(2, '1279324151');
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: Align(
+      alignment: Alignment.topLeft,
+      child: SizedBox(width: 320, height: 36, child: StatefulBuilder(
+        builder: (context, setState) {
+          update = setState;
+          return MrDeskSessionHeader(sessions: sessions,
+            placeholder: TextButton(onPressed: () => focused++,
+                child: const Text('Nova sessão')),
+            labelFor: (s) => s.peerId == first.peerId ? '5 100 585' : '1 279 324 151',
+            onActivate: (s) => activated = s,
+            newWindowEnabled: true, onOpen: () async { opened++; },
+            dragArea: const SizedBox.expand());
+        },
+      )),
+    ))));
+    expect(find.text('Nova sessão'), findsOneWidget);
+    await tester.tap(find.text('Nova sessão'));
+    expect(focused, 1);
+    update(() => sessions = [first]);
+    await tester.pumpAndSettle();
+    expect(find.text('Nova sessão'), findsNothing);
+    expect(find.text('5 100 585'), findsOneWidget);
+    final button = find.byTooltip('Nova sessão');
+    expect(tester.getRect(find.byType(MrDeskSessionTabs)).right,
+        lessThanOrEqualTo(tester.getRect(button).left));
+    await tester.tap(find.text('5 100 585'));
+    expect(activated, same(first));
+    update(() => sessions = [first, second]);
+    await tester.pumpAndSettle();
+    expect(find.text('5 100 585'), findsOneWidget);
+    expect(find.text('1 279 324 151'), findsOneWidget);
+    await tester.tap(button);
+    expect(opened, 1);
+    expect(sessions.length, 2);
+    update(() => sessions = [second]);
+    await tester.pumpAndSettle();
+    expect(find.text('5 100 585'), findsNothing);
+    expect(find.text('Nova sessão'), findsNothing);
+    update(() => sessions = []);
+    await tester.pumpAndSettle();
+    expect(find.text('Nova sessão'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+  testWidgets('session tabs remain bounded and new window remains accessible',
+      (tester) async {
+    var opened = 0;
+    final sessions = List.generate(8, (i) => MrDeskSession(i + 1, '12345678$i'));
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: Align(
+      alignment: Alignment.topLeft,
+      child: SizedBox(width: 180, height: 36, child: MrDeskSessionHeader(
+        sessions: sessions, placeholder: const Text('Nova sessão'),
+        labelFor: (s) => s.peerId, onActivate: (_) {},
+        newWindowEnabled: true, onOpen: () async { opened++; },
+        dragArea: const SizedBox.expand(),
+      )),
+    ))));
+    final button = find.byTooltip('Nova sessão');
+    expect(tester.getRect(find.byType(MrDeskSessionTabs)).right,
+        lessThanOrEqualTo(tester.getRect(button).left));
+    await tester.drag(find.byType(SingleChildScrollView), const Offset(-90, 0));
+    await tester.pumpAndSettle();
+    await tester.tap(button);
+    expect(opened, 1);
+    expect(tester.takeException(), isNull);
+  });
+  testWidgets('section headings omit recent title and found icon only',
+      (tester) async {
+    await tester.pumpWidget(MaterialApp(home: const Scaffold(body: Column(
+      children: [
+        MrDeskDeviceSectionHeading(key: ValueKey('recent-heading')),
+        Text('recent-device'),
+        MrDeskDeviceSectionHeading(title: 'Encontrados'),
+        Text('found-device'),
+        MrDeskDeviceSectionHeading(title: 'Favoritos', icon: Icons.star_border_rounded),
+      ],
+    ))));
+    expect(find.text('Sessões recentes'), findsNothing);
+    expect(tester.getSize(find.byKey(const ValueKey('recent-heading'))).height, 0);
+    expect(find.byIcon(Icons.desktop_windows_outlined), findsNothing);
+    expect(find.byIcon(Icons.radar_rounded), findsNothing);
+    expect(find.text('Encontrados'), findsOneWidget);
+    expect(find.text('Favoritos'), findsOneWidget);
+    expect(find.byIcon(Icons.star_border_rounded), findsOneWidget);
+    expect(find.text('recent-device'), findsOneWidget);
+    expect(find.text('found-device'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
   testWidgets('Windows icon hover stays inside its own button in both themes', (tester) async {
     final previousPlatform = debugDefaultTargetPlatformOverride;
     debugDefaultTargetPlatformOverride = TargetPlatform.windows;
