@@ -7,6 +7,9 @@
 #include <string>
 #include <cwchar>
 #include <cstdio>
+#include <vector>
+#include <cstring>
+#include "install_state.h"
 
 namespace {
 struct Handle {
@@ -214,6 +217,156 @@ extern "C" int mrdesk_staging_prepare(HANDLE source, unsigned long long size,
     *dir_out = protected_dir.release();
     *file_out = protected_file.release();
     return 0;
+}
+
+namespace {
+// The root and directory must match the already pinned Gate V3 objects.
+// Gate ACL validation and exclusive reservation remain the caller's job.
+bool pending_path(HANDLE gate_root, HANDLE gate_dir, std::wstring& path) {
+    std::wstring root;
+    if (!common_root(root)) return false;
+    const std::wstring dir = root + L"\\MRDesk-UpdateGate";
+    Handle r, d;
+    BY_HANDLE_FILE_INFORMATION ri = {}, di = {}, held_r = {}, held_d = {};
+    if (!open_dir(root, FILE_READ_ATTRIBUTES, r, ri) ||
+        !open_dir(dir, FILE_READ_ATTRIBUTES, d, di) ||
+        !info(gate_root, true, held_r) || !info(gate_dir, true, held_d) ||
+        !same_id(ri, held_r) || !same_id(di, held_d) ||
+        ri.dwVolumeSerialNumber != di.dwVolumeSerialNumber) return false;
+    path = dir + L"\\install.pending";
+    return true;
+}
+
+bool record_guid(const std::wstring& s) {
+    if (s.size() != 38 || s.front() != L'{' || s.back() != L'}') return false;
+    for (size_t i = 1; i < 37; ++i) {
+        const wchar_t ch = s[i];
+        if (i == 9 || i == 14 || i == 19 || i == 24) {
+            if (ch != L'-') return false;
+        } else if (!((ch >= L'0' && ch <= L'9') ||
+                     (ch >= L'A' && ch <= L'F') ||
+                     (ch >= L'a' && ch <= L'f'))) return false;
+    }
+    return true;
+}
+
+bool record_version(const std::wstring& value, std::array<unsigned, 3>& version) {
+    const wchar_t* p = value.c_str();
+    for (size_t i = 0; i < version.size(); ++i) {
+        if (*p < L'0' || *p > L'9' ||
+            (*p == L'0' && p[1] >= L'0' && p[1] <= L'9')) return false;
+        unsigned n = 0;
+        while (*p >= L'0' && *p <= L'9') {
+            n = n * 10 + static_cast<unsigned>(*p++ - L'0');
+            if (n > (i == 2 ? 65535u : 255u)) return false;
+        }
+        version[i] = n;
+        if (i < 2 && *p++ != L'.') return false;
+    }
+    return !*p && static_cast<size_t>(p - value.c_str()) == value.size() &&
+        version != std::array<unsigned, 3>{0,0,0};
+}
+
+std::string ascii(const std::wstring& value) {
+    // Only used after strict ASCII GUID/version validation.
+    std::string out;
+    for (const auto ch : value) out.push_back(static_cast<char>(ch));
+    return out;
+}
+
+bool record_payload(const mrdesk::InstallRecord& record, std::string& payload) {
+    std::array<unsigned, 3> old_version = {}, new_version = {};
+    if (!record_guid(record.old_product) || !record_guid(record.new_product) ||
+        _wcsicmp(record.old_product.c_str(), record.new_product.c_str()) == 0 ||
+        !record_version(record.old_version, old_version) ||
+        !record_version(record.new_version, new_version) || new_version <= old_version ||
+        !record.size || record.size > 500ULL * 1024 * 1024) return false;
+    constexpr char hex[] = "0123456789ABCDEF";
+    std::string hash;
+    for (const auto byte : record.sha256) {
+        hash += hex[byte >> 4];
+        hash += hex[byte & 15];
+    }
+    payload = "MRDESK_MSI_TRANSACTION_V1\nold_product=" + ascii(record.old_product) +
+        "\nnew_product=" + ascii(record.new_product) +
+        "\nold_version=" + ascii(record.old_version) +
+        "\nnew_version=" + ascii(record.new_version) +
+        "\nsize=" + std::to_string(record.size) + "\nsha256=" + hash + "\n";
+    return true;
+}
+}
+
+namespace mrdesk {
+InstallPending::~InstallPending() {
+    if (marker_ != INVALID_HANDLE_VALUE) CloseHandle(marker_);
+}
+
+PendingStatus pending_status(HANDLE gate_root, HANDLE gate_dir) {
+    std::wstring path;
+    if (!pending_path(gate_root, gate_dir, path)) return PendingStatus::unknown;
+    Handle h;
+    h.value = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+        nullptr);
+    if (h.value != INVALID_HANDLE_VALUE) return PendingStatus::present;
+    const DWORD error = GetLastError();
+    return error == ERROR_FILE_NOT_FOUND ? PendingStatus::absent : PendingStatus::unknown;
+}
+
+bool InstallPending::create(HANDLE gate_root, HANDLE gate_dir, const InstallRecord& record) {
+    if (marker_ != INVALID_HANDLE_VALUE || flushed_ || !path_.empty() ||
+        !administrator() || !record_payload(record, payload_) ||
+        !pending_path(gate_root, gate_dir, path_)) return false;
+    SecurityMemory sd;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)", SDDL_REVISION_1,
+            &sd.value, nullptr)) return false;
+    SECURITY_ATTRIBUTES sa = {sizeof(SECURITY_ATTRIBUTES), sd.value, FALSE};
+    // Never adopt, repair or overwrite an existing pending object.
+    marker_ = CreateFileW(path_.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE,
+        0, &sa, CREATE_NEW,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH, nullptr);
+    BY_HANDLE_FILE_INFORMATION m = {}, d = {};
+    if (!info(marker_, false, m) || !info(gate_dir, true, d) ||
+        m.dwVolumeSerialNumber != d.dwVolumeSerialNumber || !trusted_acl(marker_))
+        return false;
+    DWORD written = 0;
+    const DWORD length = static_cast<DWORD>(payload_.size());
+    flushed_ = WriteFile(marker_, payload_.data(), length, &written, nullptr) &&
+        written == length && FlushFileBuffers(marker_);
+    return flushed_;
+}
+
+bool InstallPending::complete_live_success() {
+    // No general recovery/clear command. Only the instance that created
+    // this exact marker may remove it after the caller confirms success.
+    if (!flushed_ || !administrator() || marker_ == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION meta = {};
+    LARGE_INTEGER size = {}, zero = {};
+    const DWORD length = static_cast<DWORD>(payload_.size());
+    std::vector<char> bytes(length);
+    DWORD read = 0;
+    if (!info(marker_, false, meta) || !trusted_acl(marker_) ||
+        !GetFileSizeEx(marker_, &size) || size.QuadPart != length ||
+        !SetFilePointerEx(marker_, zero, nullptr, FILE_BEGIN) ||
+        !ReadFile(marker_, bytes.data(), length, &read, nullptr) ||
+        read != length || std::memcmp(bytes.data(), payload_.data(), length) != 0)
+        return false;
+    FILE_DISPOSITION_INFO disposition = {};
+    disposition.DeleteFile = TRUE;
+    if (!SetFileInformationByHandle(marker_, FileDispositionInfo,
+            &disposition, sizeof(disposition))) return false;
+    CloseHandle(marker_);
+    marker_ = INVALID_HANDLE_VALUE;
+    flushed_ = false;
+    Handle check;
+    check.value = CreateFileW(path_.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+        nullptr);
+    return check.value == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND;
+}
 }
 
 #ifdef MRDESK_STAGING_TOOL
