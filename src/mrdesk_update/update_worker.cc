@@ -27,7 +27,7 @@ struct Gate {
     ~Gate() { if (held) mrdesk_gate_unlock(file.h); }
 };
 
-#ifdef MRDESK_UPDATE_WORKER_HOMOLOGATION
+#if defined(MRDESK_UPDATE_WORKER_HOMOLOGATION) || defined(MRDESK_WORKER_RUST_BRIDGE)
 constexpr unsigned char signer[32] = {
     0x90,0x37,0xa3,0x42,0xab,0x6a,0x32,0x5b,0x61,0xce,0x69,0x7e,0x25,0x08,0xe2,0xff,
     0x49,0x33,0xf7,0x97,0x4b,0xac,0x87,0x1a,0x1d,0x39,0xe7,0x2a,0x10,0xd6,0x39,0x3c
@@ -93,6 +93,7 @@ bool machine_product(Version& installed, std::wstring& product) {
 #endif
 }
 
+#ifndef MRDESK_WORKER_RUST_BRIDGE
 int wmain(int argc, wchar_t** argv) {
     // No working-directory or PATH-based DLL discovery after startup.
     // The linker restriction is required for imports before wmain.
@@ -148,3 +149,30 @@ int wmain(int argc, wchar_t** argv) {
     return 20;
 #endif
 }
+
+#else
+// Standalone Rust worker owns all three handles and releases the exclusive
+// lock only after the protected staging guard is dropped. No second lease.
+extern "C" int mrdesk_worker_preflight(const wchar_t* requested_arg,
+    const wchar_t* compiled_arg, HANDLE* root, HANDLE* dir, HANDLE* file) {
+    if (!root || !dir || !file || root == dir || root == file || dir == file) return 2;
+    *root = *dir = *file = INVALID_HANDLE_VALUE;
+    Version requested = {}, compiled = {}, installed = {};
+    if (!parse_version(requested_arg, false, requested) ||
+        !parse_version(compiled_arg, false, compiled) || requested <= compiled) return 2;
+    if (!elevated() || mrdesk_validate_worker_self(signer) != 0) return 3;
+    Gate gate;
+    if (mrdesk_gate_open(&gate.root.h, &gate.dir.h, &gate.file.h) != 0) return 4;
+    const int admission = mrdesk_gate_try_admission(gate.file.h, 1);
+    if (admission != 0) return admission == 3 ? 7 : 5;
+    gate.held = true;
+    std::wstring product;
+    if (!machine_product(installed, product) || installed != compiled || requested <= installed)
+        return 6;
+    *root = gate.root.h; gate.root.h = INVALID_HANDLE_VALUE;
+    *dir = gate.dir.h; gate.dir.h = INVALID_HANDLE_VALUE;
+    *file = gate.file.h; gate.file.h = INVALID_HANDLE_VALUE;
+    gate.held = false;
+    return 0;
+}
+#endif
