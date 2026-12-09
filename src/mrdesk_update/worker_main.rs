@@ -1,6 +1,6 @@
 //! Independent Windows worker. Not wired to UI or package distribution.
 //! Privileged network retrieval never consumes a user-selected local file.
-//! Stop at verified staging; no MSI execution or marker removal yet.
+//! Transaction mutation is restricted to the existing homologation VM.
 #![cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
 #[cfg(not(all(windows, target_arch = "x86_64")))]
 compile_error!("MRDesk update worker requires Windows x64");
@@ -40,6 +40,12 @@ extern "C" {
     fn mrdesk_cleanup_verified_stage(gate_root: Raw, gate_dir: Raw,
         root: Raw, dir: Raw, file: Raw) -> i32;
     fn mrdesk_worker_cleanup_runtime(gate_root: Raw, gate_dir: Raw) -> i32;
+    fn mrdesk_worker_transaction_lab() -> i32;
+    fn mrdesk_worker_execute_transaction(gate_root: Raw, gate_dir: Raw,
+        held_stage: Raw, old_product: *const u16, new_product: *const u16,
+        old_version: *const u16, new_version: *const u16, size: u64,
+        hash: *const u8, verify: extern "C" fn(Raw) -> i32,
+        context: Raw, installer_result: *mut u32) -> i32;
     fn mrdesk_worker_finish_recovery(gate_root: Raw, gate_dir: Raw,
         observed: Raw, held_stage: Raw, old_product: *const u16,
         new_product: *const u16, old_version: *const u16, new_version: *const u16,
@@ -556,7 +562,70 @@ impl<'a> PreparedInstall<'a> {
     }
 }
 
-enum Outcome { HandoffStarted, DiagnosticComplete }
+// Only this synchronous callback can produce live post-install evidence.
+// The context borrows the same authenticated stage and manifest, and keeps
+// the full tree guard alive until the native transaction returns.
+struct PostInstallCheck<'a> {
+    stage: &'a mut Stage,
+    manifest: &'a Manifest,
+    catalog: &'a [payload_catalog::Entry],
+    verified: Option<VerifiedPayload>,
+    error: Option<String>,
+}
+
+extern "C" fn verify_post_install(context: Raw) -> i32 {
+    if context.is_null() { return 1; }
+    let check = unsafe { &mut *(context as *mut PostInstallCheck<'_>) };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if check.verified.is_some() { return Err(anyhow!("unexpected repeated post-install callback")); }
+        file_verify::verify_bytes(&mut check.stage.file, check.manifest.size,
+            &check.manifest.sha256, || Ok(()))?;
+        check.stage.file.seek(SeekFrom::Start(0))?;
+        authenticode::verify(&check.stage.path, &check.stage.file)?;
+        let entries = read_payload_catalog(check.stage)?;
+        if entries.as_slice() != check.catalog {
+            return Err(anyhow!("authenticated payload catalog changed"));
+        }
+        check.verified = Some(verify_installed_payload(&entries)?);
+        Ok::<(), hbb_common::anyhow::Error>(())
+    }));
+    match result {
+        Ok(Ok(())) => 0,
+        Ok(Err(err)) => { check.error = Some(err.to_string()); 1 }
+        Err(_) => { check.error = Some("post-install verification panicked".to_owned()); 1 }
+    }
+}
+
+impl PreparedInstall<'_> {
+    fn execute_lab(mut self, catalog: &[payload_catalog::Entry]) -> ResultType<VerifiedPayload> {
+        if unsafe { mrdesk_worker_transaction_lab() } != 1 {
+            return Err(anyhow!("installation restricted to homologation VM"));
+        }
+        self.revalidate()?;
+        cached_package_preflight()?;
+        let Self { _gate, stage, manifest, package, digest } = self;
+        let (old, new, before, after) = (wide(&package.old_product),
+            wide(&package.new_product), wide(version()), wide(&manifest.version));
+        let held = stage.file.as_raw_handle();
+        let mut check = PostInstallCheck { stage, manifest, catalog, verified: None, error: None };
+        let mut installer_result = 1603u32;
+        let status = unsafe { mrdesk_worker_execute_transaction(
+            _gate._root.as_raw_handle(), _gate._dir.as_raw_handle(), held,
+            old.as_ptr(), new.as_ptr(), before.as_ptr(), after.as_ptr(),
+            manifest.size, digest.as_ptr(), verify_post_install,
+            (&mut check as *mut PostInstallCheck<'_>).cast(), &mut installer_result) };
+        println!("MRDESK_WORKER_TRANSACTION_STATUS={status}");
+        println!("MRDESK_WORKER_MSI_RESULT={installer_result}");
+        if status != 0 || installer_result != 0 {
+            if let Some(error) = check.error { eprintln!("MRDESK_WORKER_POSTCHECK_ERROR: {error}"); }
+            return Err(anyhow!("installation not confirmed ({status}); preserve recovery evidence"));
+        }
+        check.verified.take().ok_or_else(|| anyhow!("missing post-install evidence"))
+    }
+}
+
+enum Outcome { HandoffStarted, DiagnosticComplete, LabInstalled, LabRecovered }
+
 
 fn run() -> ResultType<Outcome> {
     // Explicit compile-time homologation gates, no runtime trust toggle.
@@ -566,6 +635,19 @@ fn run() -> ResultType<Outcome> {
         return Err(anyhow!("worker disabled"));
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Explicit internal recovery entry point: no version argument is
+    // needed even when the interrupted MSI already installed this release.
+    // This is not wired to UAC/UI yet.
+    if args.len() == 1 && args[0] == "--mrdesk-recover" {
+        if unsafe { mrdesk_worker_transaction_lab() } != 1 {
+            return Err(anyhow!("recovery mutation restricted to homologation VM"));
+        }
+        let key = trusted_key()?.ok_or_else(|| anyhow!("missing update key"))?;
+        let evidence = inspect_pending(&key)?
+            .ok_or_else(|| anyhow!("recovery target not confirmed"))?;
+        evidence.finish()?;
+        return Ok(Outcome::LabRecovered);
+    }
     let runtime = match args.as_slice() {
         [mode, _] if mode == "--mrdesk-update-version" => false,
         [mode, _, _] if mode == "--mrdesk-runtime-version" => true,
@@ -661,12 +743,25 @@ fn run() -> ResultType<Outcome> {
     }
     let catalog = read_payload_catalog(prepared.stage)?;
     println!("MRDESK_WORKER_AUTHENTICATED_PAYLOAD_ENTRIES={}", catalog.len());
-    // The inventory is a trusted expectation, not evidence about the installed
-    // files. A protected post-install file verifier is still required.
-    // An empty audit does not validate the old cached MSI or establish that
-    // the running worker can be replaced. Do not activate installation.
-    println!("MRDESK_WORKER_INSTALL_ALLOWED=FALSE");
-    Ok(Outcome::DiagnosticComplete)
+    // The existing homologation/profile gates apply to all entry points.
+    // Native code independently checks the same Block 1 VM boundary.
+    if unsafe { mrdesk_worker_transaction_lab() } != 1 {
+        println!("MRDESK_WORKER_INSTALL_ALLOWED=FALSE");
+        return Ok(Outcome::DiagnosticComplete);
+    }
+    let verified = prepared.execute_lab(&catalog)?;
+    println!("MRDESK_WORKER_INSTALLED_PAYLOAD_MATCH_COUNT={}", verified.count);
+    let Stage { file, _dir, _root, path: _ } = stage;
+    let cleanup = unsafe { mrdesk_cleanup_verified_stage(
+        _gate._root.as_raw_handle(), _gate._dir.as_raw_handle(),
+        _root.as_raw_handle(), _dir.into_raw_handle(), file.into_raw_handle()) };
+    println!("MRDESK_WORKER_STAGE_CLEANUP_STATUS={cleanup}");
+    // This process is the old runtime. Never attempt self-deletion.
+    println!("MRDESK_WORKER_RUNTIME_CLEANUP_DEFERRED");
+    if cleanup != 0 { println!("MRDESK_WORKER_HOUSEKEEPING_REVIEW_REQUIRED"); }
+    drop(verified);
+    drop(_root);
+    Ok(Outcome::LabInstalled)
 }
 
 fn main() {
@@ -678,6 +773,14 @@ fn main() {
         Ok(Outcome::HandoffStarted) => {
             println!("MRDESK_WORKER_HANDOFF_STARTED");
             std::process::exit(21);
+        }
+        Ok(Outcome::LabInstalled) => {
+            println!("MRDESK_WORKER_LAB_INSTALL_CONFIRMED");
+            std::process::exit(0);
+        }
+        Ok(Outcome::LabRecovered) => {
+            println!("MRDESK_WORKER_LAB_RECOVERY_CONFIRMED");
+            std::process::exit(0);
         }
         Ok(Outcome::DiagnosticComplete) => {
             println!("MRDESK_WORKER_INSTALL_NOT_IMPLEMENTED");
