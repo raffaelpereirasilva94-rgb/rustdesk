@@ -1,67 +1,70 @@
-# Internal worker compiler; called from the existing x64 MSVC environment.
-# No publication, signing, installation or CI trigger. Preflight worker only.
+# Build the actual Rust/C++ update worker in the existing prepared x64
+# environment. No toolchain installation, signing, publication or CI trigger.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Output,
     [switch]$Homologation
 )
 $ErrorActionPreference = 'Stop'
+if (-not $Homologation) { throw 'Production worker is not authorized.' }
 if (-not $env:VSCMD_VER -or $env:VSCMD_ARG_TGT_ARCH -ne 'x64') {
     throw 'Run within the existing x64 MSVC developer environment.'
 }
-$Compiler = (Get-Command cl.exe -CommandType Application -ErrorAction Stop).Source
 $Repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
-$Source = Join-Path $Repo 'src\mrdesk_update'
 $Version = (Get-Content -LiteralPath (Join-Path $Repo 'res\mrdesk\technician-version.txt') -Raw).Trim()
 if ($Version -notmatch '^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,4})$') {
     throw 'Invalid technician version.'
 }
 $Parts = $Version.Split('.')
 if ([int]$Parts[0] -gt 255 -or [int]$Parts[1] -gt 255 -or
-    [int]$Parts[2] -gt 65535 -or $Version -eq '0.0.0') {
-    throw 'Invalid MSI version range.'
-}
+    [int]$Parts[2] -gt 65535 -or $Version -eq '0.0.0') { throw 'Invalid MSI version range.' }
 $Destination = [IO.Path]::GetFullPath($Output)
-if ([IO.Path]::GetExtension($Destination) -ne '.exe') {
-    throw 'Output must be an executable path.'
-}
-if (Test-Path -LiteralPath $Destination) {
-    throw 'Refusing to overwrite existing worker.'
-}
+if ([IO.Path]::GetFileName($Destination) -cne 'MRDesk-UpdateWorker.exe' -or
+    (Test-Path -LiteralPath $Destination)) { throw 'Expected a new MRDesk-UpdateWorker.exe output.' }
 $Parent = Split-Path $Destination -Parent
-if (-not (Test-Path -LiteralPath $Parent -PathType Container)) {
-    throw 'Output directory must already exist.'
+if (-not (Test-Path -LiteralPath $Parent -PathType Container)) { throw 'Output directory must exist.' }
+$Cargo = (Get-Command cargo.exe -CommandType Application -ErrorAction Stop).Source
+$Rust = & rustc.exe --version
+if ($LASTEXITCODE -ne 0 -or $Rust -notmatch '^rustc 1\.75\.0 ') { throw 'Existing Rust 1.75.0 toolchain required.' }
+if ($env:MRDESK_RELEASE_PROFILE -cne 'technician' -or
+    $env:MRDESK_UPDATE_PUBLIC_KEY -cne 'NcRbruV6U2gDmb+aghJ2iT28gduJ6AQWbNw2uWU3h58=') {
+    throw 'Load existing technician release inputs before building.'
+}
+if ($env:CARGO_ENCODED_RUSTFLAGS) { throw 'Unexpected encoded Rust flags; review the build environment.' }
+$Source = Join-Path $Repo 'src\mrdesk_update'
+foreach ($File in @('worker_main.rs','update_worker.cc','elevation.cc','session_lock.cc',
+    'authenticode.cc','staging.cc','install_state.h','release_contract.rs','file_verify.rs',
+    'authenticode.rs','payload_catalog.rs','recovery_record.rs')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $Source $File) -PathType Leaf)) { throw "Missing source: $File" }
 }
 $Build = Join-Path $Parent ('worker-build-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $Build | Out-Null
-$Header = Join-Path $Build 'worker-version.h'
-$Definitions = @('#pragma once', ('#define MRDESK_WORKER_VERSION L"' + $Version + '"'))
-if ($Homologation) {
-    $Definitions += '#define MRDESK_UPDATE_WORKER_HOMOLOGATION 1'
+$Saved = @{}
+foreach ($Name in @('RUSTFLAGS','CARGO_TARGET_DIR','MRDESK_UPDATE_HOMOLOGATION','MRDESK_UPDATE_SESSION_GATE')) {
+    $Saved[$Name] = [Environment]::GetEnvironmentVariable($Name,'Process')
 }
-[IO.File]::WriteAllLines($Header, [string[]]$Definitions, [Text.Encoding]::ASCII)
-$Files = @('update_worker.cc','elevation.cc','session_lock.cc','authenticode.cc','staging.cc') |
-    ForEach-Object { Join-Path $Source $_ }
-foreach ($File in $Files) {
-    if (-not (Test-Path -LiteralPath $File -PathType Leaf)) { throw "Missing source: $File" }
-}
-Push-Location $Build
+Push-Location $Repo
 try {
-    $CompilerArgs = @('/nologo','/EHsc','/W4','/O2','/MT','/std:c++17',"/FI$Header") +
-        @($Files) + @('/Fe:MRDesk-UpdateWorker.exe','/link',
-        '/DEPENDENTLOADFLAG:0x800','/DYNAMICBASE','/NXCOMPAT',
-        'Advapi32.lib','Shell32.lib','Wintrust.lib','Crypt32.lib','Msi.lib')
-    & $Compiler @CompilerArgs
-    if ($LASTEXITCODE -ne 0) { throw 'Worker build failed.' }
-    $Built = Join-Path $Build 'MRDesk-UpdateWorker.exe'
+    $env:MRDESK_UPDATE_HOMOLOGATION = '1'
+    $env:MRDESK_UPDATE_SESSION_GATE = '1'
+    $env:CARGO_TARGET_DIR = $Build
+    $env:RUSTFLAGS = (($Saved['RUSTFLAGS'] + ' -C target-feature=+crt-static').Trim())
+    & $Cargo build --locked --release --target x86_64-pc-windows-msvc --no-default-features --features mrdesk-update-worker --bin mrdesk-update-worker
+    if ($LASTEXITCODE -ne 0) { throw 'Rust/C++ Worker build failed. No candidate delivered.' }
+    $Built = Join-Path $Build 'x86_64-pc-windows-msvc\release\mrdesk-update-worker.exe'
     if (-not (Test-Path -LiteralPath $Built -PathType Leaf)) { throw 'Worker missing.' }
+    $Profile = (& python -c "import subprocess,sys; r=subprocess.run([sys.argv[1],'--mrdesk-worker-build-profile'],capture_output=True,text=True,timeout=30,check=True); print(r.stdout.strip())" $Built | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $Profile -cne "MRDESK_WORKER_PROFILE=technician;VERSION=$Version;ARCH=x86_64;CHANNEL=homologation;GATE=true") {
+        throw 'Worker compiled profile mismatch.'
+    }
     [IO.File]::Copy($Built, $Destination, $false)
 } finally {
     Pop-Location
+    foreach ($Name in $Saved.Keys) { [Environment]::SetEnvironmentVariable($Name,$Saved[$Name],'Process') }
 }
 Write-Host "WORKER_VERSION=$Version"
-Write-Host "HOMOLOGATION=$($Homologation.IsPresent)"
-Write-Host 'WORKER_INSTALL_ENABLED=FALSE'
+Write-Host 'HOMOLOGATION=True'
+Write-Host 'WORKER_SIGNATURE_STATUS=unsigned_candidate'
 Write-Host "WORKER_PATH=$Destination"
 Get-FileHash -LiteralPath $Destination -Algorithm SHA256 | Format-List
 Write-Host 'MRDESK_UPDATE_WORKER_BUILD_OK'
