@@ -124,6 +124,16 @@ pub fn core_main() -> Option<CoreMainAction> {
         }
     }
     #[cfg(all(windows, feature = "flutter"))]
+    if args.len() == 1 && args[0] == "--mrdesk-updater-build-profile" {
+        if !crate::mrdesk_update::homologation_build_ready() {
+            return Some(CoreMainAction::ExitFailure(
+                hbb_common::anyhow::anyhow!("MRDesk updater homologation flags not compiled")));
+        }
+        println!("MRDESK_UPDATER_PROFILE=technician;VERSION={};ARCH=x86_64;CHANNEL=homologation;GATE=true",
+            crate::mrdesk_update::product_version());
+        return None;
+    }
+    #[cfg(all(windows, feature = "flutter"))]
     crate::mrdesk_update::session_lock::start_participant();
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     if args.is_empty() {
