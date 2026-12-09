@@ -451,6 +451,76 @@ bool read_pending(HANDLE gate_root, HANDLE gate_dir, unsigned char* output,
     return true;
 }
 
+#ifdef MRDESK_WORKER_RUST_BRIDGE
+namespace {
+bool marker_matches(HANDLE file, const std::string& expected,
+    const BY_HANDLE_FILE_INFORMATION& identity) {
+    BY_HANDLE_FILE_INFORMATION actual = {};
+    LARGE_INTEGER size = {}, zero = {};
+    if (!info(file, false, actual) || !same_id(actual, identity) ||
+        !trusted_acl(file) || !GetFileSizeEx(file, &size) ||
+        size.QuadPart != static_cast<LONGLONG>(expected.size()) ||
+        !SetFilePointerEx(file, zero, nullptr, FILE_BEGIN)) return false;
+    std::vector<char> bytes(expected.size());
+    DWORD count = 0;
+    return ReadFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &count, nullptr) &&
+        count == bytes.size() && std::memcmp(bytes.data(), expected.data(), count) == 0;
+}
+
+bool marker_named(const std::wstring& path,
+    const BY_HANDLE_FILE_INFORMATION& expected) {
+    Handle named;
+    named.value = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    BY_HANDLE_FILE_INFORMATION actual = {};
+    return info(named.value, false, actual) && same_id(actual, expected);
+}
+}
+
+bool clear_verified_pending(HANDLE gate_root, HANDLE gate_dir, HANDLE observed,
+    const InstallRecord& verified) {
+    // Ownership is explicit even on rejection. No fallback DeleteFileW,
+    // ACL repair, recursive cleanup, or adoption of a substituted pathname.
+    Handle reader;
+    reader.value = observed;
+    std::wstring path;
+    std::string expected;
+    BY_HANDLE_FILE_INFORMATION identity = {}, directory = {}, anchored = {};
+    if (!administrator() || !pending_path(gate_root, gate_dir, path) ||
+        !record_payload(verified, expected) || !info(reader.value, false, identity) ||
+        !info(gate_dir, true, directory) ||
+        identity.dwVolumeSerialNumber != directory.dwVolumeSerialNumber ||
+        !marker_matches(reader.value, expected, identity) ||
+        !marker_named(path, identity)) return false;
+
+    Handle anchor;
+    anchor.value = ReOpenFile(reader.value, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
+    if (!info(anchor.value, false, anchored) || !same_id(identity, anchored))
+        return false;
+    CloseHandle(reader.release());
+
+    Handle removal;
+    removal.value = ReOpenFile(anchor.value, GENERIC_READ | DELETE, 0, 0);
+    std::wstring final_path;
+    if (!pending_path(gate_root, gate_dir, final_path) || final_path != path ||
+        !marker_matches(removal.value, expected, identity) ||
+        !marker_named(path, identity)) return false;
+
+    FILE_DISPOSITION_INFO disposition = {};
+    disposition.DeleteFile = TRUE;
+    if (!SetFileInformationByHandle(removal.value, FileDispositionInfo,
+            &disposition, sizeof(disposition))) return false;
+    CloseHandle(removal.release());
+    CloseHandle(anchor.release());
+
+    // The same exclusive Gate remains held by the caller. An unknown
+    // result is not success; never clear an object that replaced this one.
+    return pending_status(gate_root, gate_dir) == PendingStatus::absent;
+}
+#endif
+
 bool InstallPending::create(HANDLE gate_root, HANDLE gate_dir, const InstallRecord& record) {
     if (marker_ != INVALID_HANDLE_VALUE || flushed_ || !path_.empty() ||
         !administrator() || !record_payload(record, payload_) ||
