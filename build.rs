@@ -24,6 +24,28 @@ fn build_windows() {
         println!("cargo:rustc-link-lib=crypt32");
         println!("cargo:rerun-if-changed={}", auth);
     }
+    if cfg!(feature = "mrdesk-update-worker") {
+        assert_eq!(std::env::var("CARGO_CFG_TARGET_ARCH").as_deref(), Ok("x86_64"));
+        let features = std::env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+        assert!(features.split(',').any(|f| f == "crt-static"),
+            "MRDesk worker requires a static CRT");
+        let sources = ["update_worker.cc", "elevation.cc", "session_lock.cc",
+            "authenticode.cc", "staging.cc"];
+        let mut worker = cc::Build::new();
+        worker.cpp(true).std("c++17").static_crt(true)
+            .define("MRDESK_WORKER_RUST_BRIDGE", None).cargo_metadata(false);
+        for source in sources {
+            let path = format!("src/mrdesk_update/{source}");
+            worker.file(&path);
+            println!("cargo:rerun-if-changed={path}");
+        }
+        worker.compile("mrdesk_worker_native");
+        println!("cargo:rustc-link-search=native={}", std::env::var("OUT_DIR").unwrap());
+        println!("cargo:rerun-if-changed=src/mrdesk_update/install_state.h");
+        println!("cargo:rustc-link-arg-bin=mrdesk-update-worker=/DEPENDENTLOADFLAG:0x800");
+        println!("cargo:rustc-link-arg-bin=mrdesk-update-worker=/DYNAMICBASE");
+        println!("cargo:rustc-link-arg-bin=mrdesk-update-worker=/NXCOMPAT");
+    }
     println!("cargo:rustc-link-lib=WtsApi32");
     println!("cargo:rerun-if-changed={}", file);
     println!("cargo:rerun-if-changed={}", file2);
