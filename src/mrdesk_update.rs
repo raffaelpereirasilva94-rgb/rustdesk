@@ -1,6 +1,7 @@
 //! MRDesk-only signed release discovery and verified download. No installer execution.
 mod download;
 mod release_contract;
+mod file_verify;
 use release_contract::*;
 // Internal staging handoff remains inactive until privileged entry is wired.
 #[allow(dead_code)]
