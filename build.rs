@@ -16,6 +16,7 @@ fn build_windows() {
         cc::Build::new().cpp(true).file(auth).file(gate).file(staging).file(elevation).compile("mrdesk_authenticode");
         println!("cargo:rerun-if-changed={}", elevation);
         println!("cargo:rerun-if-changed={}", staging);
+        println!("cargo:rerun-if-changed=src/mrdesk_update/install_state.h");
         println!("cargo:rustc-link-lib=shell32");
         println!("cargo:rustc-link-lib=advapi32");
         println!("cargo:rerun-if-changed={}", gate);
