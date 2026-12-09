@@ -472,3 +472,97 @@ extern "C" int mrdesk_open_installed_payload(const wchar_t* relative,
 extern "C" void mrdesk_close_installed_payload(void* guard) {
     delete static_cast<PayloadReadGuard*>(guard);
 }
+
+
+namespace {
+struct PayloadTreeGuard {
+    std::vector<std::unique_ptr<Handle>> objects;
+};
+struct FindGuard {
+    HANDLE h = INVALID_HANDLE_VALUE;
+    ~FindGuard() { if (h != INVALID_HANDLE_VALUE) FindClose(h); }
+};
+
+bool tree_pin(PayloadTreeGuard& guard, const std::wstring& path,
+    bool directory, DWORD& volume) {
+    if (guard.objects.size() >= 16386) return false;
+    auto h = std::make_unique<Handle>();
+    if (!open_protected(path, directory, *h, volume)) return false;
+    guard.objects.push_back(std::move(h));
+    return true;
+}
+
+bool scan_payload_tree(const std::wstring& path, const std::wstring& relative,
+    unsigned depth, DWORD volume, PayloadTreeGuard& guard,
+    std::wstring& listing, unsigned capacity, unsigned& files) {
+    if (depth > 17 || path.size() + 2 >= MAX_PATH) return false;
+    WIN32_FIND_DATAW data = {};
+    FindGuard search;
+    search.h = FindFirstFileW((path + L"\\*").c_str(), &data);
+    if (search.h == INVALID_HANDLE_VALUE)
+        return GetLastError() == ERROR_FILE_NOT_FOUND;
+    do {
+        const std::wstring leaf(data.cFileName);
+        if (leaf == L"." || leaf == L"..") continue;
+        if (!safe_payload_part(leaf) ||
+            (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+        const bool directory = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        const std::wstring child = path + L"\\" + leaf;
+        const std::wstring rel = relative.empty() ? leaf : relative + L"/" + leaf;
+        if (rel.size() > 220 || child.size() >= MAX_PATH ||
+            (!directory && ++files > 8192) ||
+            !tree_pin(guard, child, directory, volume) ||
+            !exact_leaf(child, leaf)) return false;
+        // Newline is impossible in safe_payload_part. Trailing slash denotes
+        // directories, including empty directories. Reject unknown nodes.
+        const size_t need = rel.size() + (directory ? 2 : 1);
+        if (listing.size() + need > capacity) return false;
+        listing += rel;
+        if (directory) listing += L'/';
+        listing += L'\n';
+        if (directory && !scan_payload_tree(child, rel, depth + 1, volume,
+                guard, listing, capacity, files)) return false;
+    } while (FindNextFileW(search.h, &data));
+    return GetLastError() == ERROR_NO_MORE_FILES;
+}
+}
+
+// Read-only inventory under the fixed installation root. The caller owns
+// the returned guard until the integrity decision is complete. This denies
+// ordinary write/delete access to opened files; it is not a filesystem
+// snapshot or protection against a privileged administrator adding files.
+extern "C" int mrdesk_scan_installed_payload(wchar_t* output, unsigned capacity,
+    unsigned* written, void** guard_out) {
+    if (!written || !guard_out) return 1;
+    *written = 0;
+    *guard_out = nullptr;
+    if (!output || !capacity || capacity > 4u * 1024u * 1024u) return 1;
+    wchar_t buffer[MAX_PATH] = {};
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_PROGRAM_FILES, nullptr,
+            SHGFP_TYPE_CURRENT, buffer))) return 2;
+    std::wstring root(buffer);
+    if (root.size() < 4 || root[1] != L':' || root[2] != L'\\' ||
+        root.find_first_of(L"\\/", 3) != std::wstring::npos) return 2;
+    const std::wstring drive = root.substr(0, 3);
+    wchar_t fs[MAX_PATH] = {};
+    if (GetDriveTypeW(drive.c_str()) != DRIVE_FIXED ||
+        !GetVolumeInformationW(drive.c_str(), nullptr, 0, nullptr, nullptr,
+            nullptr, fs, MAX_PATH) || _wcsicmp(fs, L"NTFS") != 0) return 2;
+    auto guard = std::make_unique<PayloadTreeGuard>();
+    DWORD volume = 0;
+    const std::wstring app = root + L"\\MRDesk";
+    if (!tree_pin(*guard, root, true, volume) ||
+        !tree_pin(*guard, app, true, volume) || !exact_leaf(app, L"MRDesk")) return 2;
+    std::wstring listing;
+    unsigned files = 0;
+    if (!scan_payload_tree(app, L"", 0, volume, *guard, listing, capacity, files) ||
+        !files || listing.empty()) return 3;
+    for (size_t i = 0; i < listing.size(); ++i) output[i] = listing[i];
+    *written = static_cast<unsigned>(listing.size());
+    *guard_out = guard.release();
+    return 0;
+}
+
+extern "C" void mrdesk_close_payload_tree(void* guard) {
+    delete static_cast<PayloadTreeGuard*>(guard);
+}
