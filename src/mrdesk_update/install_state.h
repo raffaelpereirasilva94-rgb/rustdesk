@@ -33,6 +33,8 @@ public:
     // Only after successful MSI result AND independent post-install checks.
     // This is not a recovery method and cannot adopt an existing marker.
     bool complete_live_success();
+    // Verify the live, flushed record without changing or removing it.
+    bool durable() const;
 private:
     HANDLE marker_ = INVALID_HANDLE_VALUE;
     std::wstring path_;
