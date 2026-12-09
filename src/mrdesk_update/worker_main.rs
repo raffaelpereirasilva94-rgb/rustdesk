@@ -576,7 +576,7 @@ struct PostInstallCheck<'a> {
 extern "C" fn verify_post_install(context: Raw) -> i32 {
     if context.is_null() { return 1; }
     let check = unsafe { &mut *(context as *mut PostInstallCheck<'_>) };
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> ResultType<()> {
         if check.verified.is_some() { return Err(anyhow!("unexpected repeated post-install callback")); }
         file_verify::verify_bytes(&mut check.stage.file, check.manifest.size,
             &check.manifest.sha256, || Ok(()))?;
@@ -587,7 +587,7 @@ extern "C" fn verify_post_install(context: Raw) -> i32 {
             return Err(anyhow!("authenticated payload catalog changed"));
         }
         check.verified = Some(verify_installed_payload(&entries)?);
-        Ok::<(), hbb_common::anyhow::Error>(())
+        Ok(())
     }));
     match result {
         Ok(Ok(())) => 0,
@@ -722,8 +722,8 @@ fn run() -> ResultType<Outcome> {
         return Err(anyhow!("signed size mismatch"));
     }
     let mut stage = download_stage(&manifest, response)?;
-    // The stage and gate remain live until this diagnostic exits. Existing
-    // staging is never reused or recursively deleted. Installation is disabled.
+    // The stage and gate remain live throughout the diagnostic or laboratory
+    // transaction. Existing staging is never reused or recursively deleted.
     println!("MRDESK_WORKER_SIGNED_STAGE_VERIFIED");
     let package = inspect_msi(&stage, &manifest.version)?;
     println!("MRDESK_WORKER_OLD_PRODUCT={}", package.old_product);
@@ -734,8 +734,7 @@ fn run() -> ResultType<Outcome> {
     service_preflight()?;
     println!("MRDESK_WORKER_SERVICE_READY");
     let prepared = PreparedInstall::new(&_gate, &mut stage, &manifest, package)?;
-    // At present no call to the mutation coordinator exists. No marker,
-    // service stop or MSI action is performed by this diagnostic build.
+    // Audit both packages before the laboratory-only mutation coordinator.
     cached_package_preflight()?;
     println!("MRDESK_WORKER_TRANSACTION_PREPARED");
     println!("MRDESK_WORKER_TRANSACTION_SIZE={}", prepared.manifest.size);
