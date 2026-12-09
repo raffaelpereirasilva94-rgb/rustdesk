@@ -37,6 +37,9 @@ extern "C" {
     fn mrdesk_worker_recovery_identity(held: Raw, old_code: *const u16,
         new_code: *const u16, old_version: *const u16,
         new_version: *const u16, state: *mut u32) -> i32;
+    fn mrdesk_cleanup_verified_stage(gate_root: Raw, gate_dir: Raw,
+        root: Raw, dir: Raw, file: Raw) -> i32;
+    fn mrdesk_worker_cleanup_runtime(gate_root: Raw, gate_dir: Raw) -> i32;
     fn mrdesk_worker_finish_recovery(gate_root: Raw, gate_dir: Raw,
         observed: Raw, held_stage: Raw, old_product: *const u16,
         new_product: *const u16, old_version: *const u16, new_version: *const u16,
@@ -196,13 +199,27 @@ impl VerifiedRecovery {
             _gate._dir.as_raw_handle(), _marker.into_raw_handle(), stage.file.as_raw_handle(),
             old.as_ptr(), new.as_ptr(), before.as_ptr(), after.as_ptr(),
             manifest.size, hash.as_ptr()) };
-        // Keep the protected tree and stage live through the last native
-        // observation. Explicit destruction preserves Gate-last ordering.
-        drop(_payload);
-        drop(stage);
-        drop(_gate);
         if status != 0 {
             return Err(anyhow!("recovery finalization rejected or unconfirmed ({status})"));
+        }
+        // The marker is confirmed absent. Housekeeping is not part of
+        // the installation success decision. Never recreate a cleared
+        // marker or retry the MSI because housekeeping fails.
+        let Stage { file, _dir, _root, path: _ } = stage;
+        let stage_cleanup = unsafe { mrdesk_cleanup_verified_stage(
+            _gate._root.as_raw_handle(), _gate._dir.as_raw_handle(),
+            _root.as_raw_handle(), _dir.into_raw_handle(), file.into_raw_handle()) };
+        let runtime_cleanup = unsafe { mrdesk_worker_cleanup_runtime(
+            _gate._root.as_raw_handle(), _gate._dir.as_raw_handle()) };
+        println!("MRDESK_WORKER_STAGE_CLEANUP_STATUS={stage_cleanup}");
+        println!("MRDESK_WORKER_RUNTIME_CLEANUP_STATUS={runtime_cleanup}");
+        // The gate stays exclusive through housekeeping. A partial removal
+        // or busy runtime is reported separately and requires later review.
+        drop(_root);
+        drop(_payload);
+        drop(_gate);
+        if stage_cleanup != 0 || runtime_cleanup != 0 {
+            println!("MRDESK_WORKER_HOUSEKEEPING_REVIEW_REQUIRED");
         }
         Ok(())
     }
