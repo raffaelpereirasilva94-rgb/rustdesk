@@ -5,6 +5,8 @@
 #include <windows.h>
 #include <msi.h>
 #include <msiquery.h>
+#include <shlobj.h>
+#include <tlhelp32.h>
 #include <array>
 #include <string>
 #include <cwchar>
@@ -90,6 +92,105 @@ bool machine_product(Version& installed, std::wstring& product) {
     product = code;
     return true;
 }
+
+#ifdef MRDESK_WORKER_RUST_BRIDGE
+struct MsiHandle {
+    MSIHANDLE h = 0;
+    ~MsiHandle() { if (h) MsiCloseHandle(h); }
+};
+
+bool guid(const std::wstring& value) {
+    if (value.size() != 38 || value.front() != L'{' || value.back() != L'}') return false;
+    for (size_t i = 1; i < 37; ++i) {
+        const wchar_t ch = value[i];
+        if (i == 9 || i == 14 || i == 19 || i == 24) {
+            if (ch != L'-') return false;
+        } else if (!((ch >= L'0' && ch <= L'9') ||
+            (ch >= L'a' && ch <= L'f') || (ch >= L'A' && ch <= L'F'))) return false;
+    }
+    return true;
+}
+
+bool record_string(MSIHANDLE record, UINT field, std::wstring& value) {
+    wchar_t buffer[512] = {};
+    DWORD length = static_cast<DWORD>(_countof(buffer));
+    if (MsiRecordGetStringW(record, field, buffer, &length) != ERROR_SUCCESS ||
+        length >= _countof(buffer)) return false;
+    value.assign(buffer, length);
+    return true;
+}
+
+bool property(MSIHANDLE db, const wchar_t* name, std::wstring& value) {
+    // All names are internal constants, still use a parameterized query.
+    MsiHandle view, args, row, extra;
+    if (MsiDatabaseOpenViewW(db,
+            L"SELECT `Value` FROM `Property` WHERE `Property` = ?", &view.h) != ERROR_SUCCESS)
+        return false;
+    args.h = MsiCreateRecord(1);
+    return args.h && MsiRecordSetStringW(args.h, 1, name) == ERROR_SUCCESS &&
+        MsiViewExecute(view.h, args.h) == ERROR_SUCCESS &&
+        MsiViewFetch(view.h, &row.h) == ERROR_SUCCESS && record_string(row.h, 1, value) &&
+        MsiViewFetch(view.h, &extra.h) == ERROR_NO_MORE_ITEMS;
+}
+
+bool embedded_media(MSIHANDLE db) {
+    MsiHandle view;
+    if (MsiDatabaseOpenViewW(db, L"SELECT `Cabinet` FROM `Media`", &view.h) != ERROR_SUCCESS ||
+        MsiViewExecute(view.h, 0) != ERROR_SUCCESS) return false;
+    unsigned count = 0;
+    for (;;) {
+        MsiHandle row;
+        const UINT status = MsiViewFetch(view.h, &row.h);
+        if (status == ERROR_NO_MORE_ITEMS) break;
+        std::wstring cabinet;
+        if (status != ERROR_SUCCESS || !record_string(row.h, 1, cabinet) ||
+            cabinet.size() < 2 || cabinet.front() != L'#' || ++count > 64) return false;
+    }
+    return count != 0;
+}
+
+bool x64_compressed(MSIHANDLE db) {
+    MsiHandle summary;
+    if (MsiGetSummaryInformationW(db, nullptr, 0, &summary.h) != ERROR_SUCCESS) return false;
+    wchar_t buffer[128] = {};
+    DWORD length = static_cast<DWORD>(_countof(buffer));
+    UINT type = 0;
+    INT value = 0;
+    // PID_TEMPLATE (7) specifies platform and language; PID_WORDCOUNT (15)
+    // bit 1 describes the default compressed source image.
+    if (MsiSummaryInfoGetPropertyW(summary.h, 7, &type, &value, nullptr,
+        buffer, &length) != ERROR_SUCCESS || type != VT_LPSTR ||
+        std::wstring(buffer).compare(0, 4, L"x64;") != 0) return false;
+    length = 0;
+    if (MsiSummaryInfoGetPropertyW(summary.h, 15, &type, &value, nullptr,
+        nullptr, &length) != ERROR_SUCCESS || type != VT_I4 || !(value & 2)) return false;
+    // Reject explicitly uncompressed files despite the compressed default.
+    MsiHandle view;
+    if (MsiDatabaseOpenViewW(db, L"SELECT `Attributes` FROM `File`", &view.h) != ERROR_SUCCESS ||
+        MsiViewExecute(view.h, 0) != ERROR_SUCCESS) return false;
+    unsigned count = 0;
+    for (;;) {
+        MsiHandle row;
+        const UINT status = MsiViewFetch(view.h, &row.h);
+        if (status == ERROR_NO_MORE_ITEMS) break;
+        if (status != ERROR_SUCCESS || ++count > 100000) return false;
+        const int attributes = MsiRecordGetInteger(row.h, 1);
+        if (attributes != MSI_NULL_INTEGER && (attributes & 8192)) return false;
+    }
+    return count != 0;
+}
+
+bool same_regular_file(HANDLE a, HANDLE b) {
+    BY_HANDLE_FILE_INFORMATION x = {}, y = {};
+    return GetFileType(a) == FILE_TYPE_DISK && GetFileType(b) == FILE_TYPE_DISK &&
+        GetFileInformationByHandle(a, &x) && GetFileInformationByHandle(b, &y) &&
+        !(x.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
+        !(y.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
+        x.nNumberOfLinks == 1 && y.nNumberOfLinks == 1 &&
+        x.dwVolumeSerialNumber == y.dwVolumeSerialNumber &&
+        x.nFileIndexHigh == y.nFileIndexHigh && x.nFileIndexLow == y.nFileIndexLow;
+}
+#endif
 #endif
 }
 
@@ -175,4 +276,66 @@ extern "C" int mrdesk_worker_preflight(const wchar_t* requested_arg,
     gate.held = false;
     return 0;
 }
+
+extern "C" int mrdesk_staging_open(HANDLE*, HANDLE*, HANDLE*);
+
+// Read-only inspection of the exact held, previously verified staged MSI.
+// Does not call custom actions, stop processes, create a marker or install.
+extern "C" int mrdesk_worker_inspect_msi(HANDLE held, const wchar_t* requested_arg,
+    const wchar_t* compiled_arg, wchar_t* old_code, wchar_t* new_code) {
+    if (!old_code || !new_code || old_code == new_code) return 1;
+    old_code[0] = new_code[0] = 0;
+    Version requested = {}, compiled = {}, installed = {}, package_version = {};
+    if (!elevated() || !parse_version(requested_arg, false, requested) ||
+        !parse_version(compiled_arg, false, compiled) || requested <= compiled) return 1;
+    std::wstring old_product;
+    if (!machine_product(installed, old_product) || installed != compiled ||
+        !guid(old_product)) return 2;
+    Handle root, dir, file;
+    if (mrdesk_staging_open(&root.h, &dir.h, &file.h) != 0 ||
+        !same_regular_file(held, file.h)) return 3;
+    wchar_t buffer[MAX_PATH] = {};
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_COMMON_APPDATA, nullptr,
+        SHGFP_TYPE_CURRENT, buffer))) return 3;
+    const std::wstring path = std::wstring(buffer) + L"\\MRDesk-UpdateStaging\\MRDesk-Tecnico.msi";
+    MsiHandle db;
+    if (MsiOpenDatabaseW(path.c_str(), MSIDBOPEN_READONLY, &db.h) != ERROR_SUCCESS) return 4;
+    std::wstring name, upgrade, product, version, scope;
+    if (!property(db.h, L"ProductName", name) || name != L"MRDesk" ||
+        !property(db.h, L"UpgradeCode", upgrade) || _wcsicmp(upgrade.c_str(), upgrade_code) != 0 ||
+        !property(db.h, L"ProductCode", product) || !guid(product) ||
+        _wcsicmp(product.c_str(), old_product.c_str()) == 0 ||
+        MsiQueryProductStateW(product.c_str()) != INSTALLSTATE_UNKNOWN ||
+        !property(db.h, L"ProductVersion", version) ||
+        !parse_version(version.c_str(), true, package_version) || package_version != requested ||
+        !property(db.h, L"ALLUSERS", scope) || scope != L"1" ||
+        !x64_compressed(db.h) || !embedded_media(db.h)) return 5;
+    // Fixed ABI: caller supplies exactly two buffers of at least 39 wchar_t.
+    wcscpy_s(old_code, 39, old_product.c_str());
+    wcscpy_s(new_code, 39, product.c_str());
+    return 0;
+}
+
+// Conservative diagnostics only, not an installation permit. Never terminates
+// a process. Include older, portable and unknown named instances.
+extern "C" int mrdesk_worker_processes(unsigned* count) {
+    if (!count || !elevated()) return 1;
+    *count = 0;
+    Handle snapshot;
+    snapshot.h = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot.h == INVALID_HANDLE_VALUE) return 1;
+    PROCESSENTRY32W entry = {};
+    entry.dwSize = sizeof(entry);
+    if (!Process32FirstW(snapshot.h, &entry)) return 1;
+    do {
+        if (entry.th32ProcessID == GetCurrentProcessId()) continue;
+        const auto name = entry.szExeFile;
+        const size_t length = wcslen(name);
+        if (length > 4 && _wcsicmp(name + length - 4, L".exe") == 0 &&
+            (_wcsnicmp(name, L"MRDesk", 6) == 0 || _wcsnicmp(name, L"RustDesk", 8) == 0))
+            ++*count;
+    } while (Process32NextW(snapshot.h, &entry));
+    return GetLastError() == ERROR_NO_MORE_FILES ? 0 : 1;
+}
+
 #endif
