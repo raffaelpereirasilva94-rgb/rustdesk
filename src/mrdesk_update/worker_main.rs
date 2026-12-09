@@ -133,6 +133,7 @@ fn download_stage(manifest: &Manifest, mut response: impl Read) -> ResultType<St
 }
 
 // Internal read-only identity; never accepts a caller-provided MSI path.
+#[derive(Debug, PartialEq, Eq)]
 struct PackageIdentity { old_product: String, new_product: String }
 fn inspect_msi(stage: &Stage, requested: &str) -> ResultType<PackageIdentity> {
     let (mut old_code, mut new_code) = ([0u16; 39], [0u16; 39]);
@@ -173,6 +174,64 @@ fn service_preflight() -> ResultType<()> {
     }
 }
 
+// A prepared transaction is not an installation permit. It owns the verified
+// manifest identity and borrowed stage/gate for a future single transaction.
+// The native coordinator must independently inspect the package once more
+// immediately before any marker creation or service stop.
+struct PreparedInstall<'a> {
+    _gate: &'a Gate,
+    stage: &'a mut Stage,
+    manifest: &'a Manifest,
+    package: PackageIdentity,
+    digest: [u8; 32],
+}
+
+fn digest_bytes(hex: &str) -> ResultType<[u8; 32]> {
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(anyhow!("invalid signed SHA-256"));
+    }
+    let mut bytes = [0u8; 32];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)?;
+    }
+    Ok(bytes)
+}
+
+impl<'a> PreparedInstall<'a> {
+    fn new(gate: &'a Gate, stage: &'a mut Stage,
+        manifest: &'a Manifest, package: PackageIdentity) -> ResultType<Self> {
+        let digest = digest_bytes(&manifest.sha256)?;
+        let mut prepared = Self { _gate: gate, stage, manifest, package, digest };
+        prepared.revalidate()?;
+        Ok(prepared)
+    }
+
+    fn revalidate(&mut self) -> ResultType<()> {
+        // Check the exact held stage, not a caller-selected path.
+        let (mut r, mut d, mut f) =
+            (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+        if unsafe { mrdesk_staging_open(&mut r, &mut d, &mut f) } != 0 {
+            return Err(anyhow!("protected stage no longer valid"));
+        }
+        let (file, dir, root) = handles(r, d, f)?;
+        if identity(&file, false)? != identity(&self.stage.file, false)?
+            || identity(&dir, true)? != identity(&self.stage._dir, true)?
+            || identity(&root, true)? != identity(&self.stage._root, true)? {
+            return Err(anyhow!("protected stage identity changed"));
+        }
+        file_verify::verify_bytes(&mut self.stage.file, self.manifest.size,
+            &self.manifest.sha256, || Ok(()))?;
+        self.stage.file.seek(SeekFrom::Start(0))?;
+        authenticode::verify(&self.stage.path, &self.stage.file)?;
+        if inspect_msi(self.stage, &self.manifest.version)? != self.package {
+            return Err(anyhow!("MSI transaction identity changed"));
+        }
+        process_candidates()?;
+        service_preflight()?;
+        Ok(())
+    }
+}
+
 fn run() -> ResultType<()> {
     // Explicit compile-time homologation gates, no runtime trust toggle.
     if !authenticode::homologation()
@@ -206,7 +265,7 @@ fn run() -> ResultType<()> {
     if response.content_length().is_some_and(|n| n != manifest.size) {
         return Err(anyhow!("signed size mismatch"));
     }
-    let stage = download_stage(&manifest, response)?;
+    let mut stage = download_stage(&manifest, response)?;
     // The stage and gate remain live until this diagnostic exits. Existing
     // staging is never reused or recursively deleted. Installation is disabled.
     println!("MRDESK_WORKER_SIGNED_STAGE_VERIFIED");
@@ -218,9 +277,12 @@ fn run() -> ResultType<()> {
     println!("MRDESK_WORKER_PROCESS_CANDIDATES={candidates}");
     service_preflight()?;
     println!("MRDESK_WORKER_SERVICE_READY");
-    // Do not kill other processes or treat a zero snapshot as authorization.
-    // A continuously enforced compatible-session/shutdown protocol and safe
-    // worker replacement must be completed before invoking Windows Installer.
+    let prepared = PreparedInstall::new(&_gate, &mut stage, &manifest, package)?;
+    // At present no call to the mutation coordinator exists. No marker,
+    // service stop or MSI action is performed by this diagnostic build.
+    println!("MRDESK_WORKER_TRANSACTION_PREPARED");
+    println!("MRDESK_WORKER_TRANSACTION_SIZE={}", prepared.manifest.size);
+    println!("MRDESK_WORKER_TRANSACTION_DIGEST_BYTES={}", prepared.digest.len());
     println!("MRDESK_WORKER_INSTALL_ALLOWED=FALSE");
     Ok(())
 }
