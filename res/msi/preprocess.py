@@ -587,6 +587,10 @@ if __name__ == "__main__":
     if not gen_auto_component(app_name, dist_dir, args.template):
         sys.exit(-1)
 
+    if args.mrdesk_cooperative_msi:
+        from mrdesk_payload import embed_catalog
+        embed_catalog(Path(sys.argv[0]).parent, dist_dir)
+
     if not gen_custom_dialog_bitmaps():
         sys.exit(-1)
 
