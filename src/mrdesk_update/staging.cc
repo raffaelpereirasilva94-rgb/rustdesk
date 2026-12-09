@@ -689,6 +689,19 @@ extern "C" int mrdesk_cleanup_verified_stage(HANDLE gate_root, HANDLE gate_dir,
         L"MRDesk-UpdateStaging", L"MRDesk-Tecnico.msi");
 }
 
+// Distinguish true absence from an unsafe/inaccessible runtime object.
+// No directory is created or repaired. The caller retains its Gate.
+extern "C" int mrdesk_runtime_directory_absent(HANDLE gate_root, HANDLE gate_dir) {
+    std::wstring root;
+    Handle pinned;
+    BY_HANDLE_FILE_INFORMATION actual = {}, gate = {};
+    if (!administrator() || !common_root(root) ||
+        mrdesk::pending_status(gate_root, gate_dir) != mrdesk::PendingStatus::absent ||
+        !open_dir(root, FILE_READ_ATTRIBUTES, pinned, actual) ||
+        !info(gate_root, true, gate) || !same_id(actual, gate)) return 0;
+    return absent_object(root + L"\\MRDesk-UpdateWorkerRun") ? 1 : 0;
+}
+
 extern "C" int mrdesk_cleanup_verified_runtime(HANDLE gate_root, HANDLE gate_dir,
     HANDLE root, HANDLE dir, HANDLE file) {
     return cleanup_artifact(gate_root, gate_dir, root, dir, file,
