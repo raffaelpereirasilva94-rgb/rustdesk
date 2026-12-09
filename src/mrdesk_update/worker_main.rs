@@ -797,6 +797,19 @@ fn main() {
     if unsafe { SetDefaultDllDirectories(0x800) } == 0 {
         std::process::exit(1);
     }
+    // Non-mutating packaging probe. No UAC, network, Gate or MSI.
+    // A profile reply is not a signature or proof of functional approval.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.len() == 1 && args[0] == "--mrdesk-worker-build-profile" {
+        if !authenticode::homologation()
+            || option_env!("MRDESK_UPDATE_SESSION_GATE") != Some("1")
+            || option_env!("MRDESK_RELEASE_PROFILE") != Some("technician")
+            || !matches!(trusted_key(), Ok(Some(_))) {
+            std::process::exit(1);
+        }
+        println!("MRDESK_WORKER_PROFILE=technician;VERSION={};ARCH=x86_64;CHANNEL=homologation;GATE=true", version());
+        return;
+    }
     let interactive = std::env::args().nth(1).is_some_and(|mode|
         mode == "--mrdesk-ui-version" || mode == "--mrdesk-runtime-ui-version");
     match run() {
