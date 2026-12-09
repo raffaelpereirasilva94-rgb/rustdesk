@@ -9,6 +9,9 @@
 #include <tlhelp32.h>
 #include <propidl.h>
 #include <array>
+#include <vector>
+#include <algorithm>
+#include <memory>
 #include <string>
 #include <cwchar>
 #include <cstdio>
@@ -18,6 +21,7 @@ extern "C" int mrdesk_validate_worker_self(const unsigned char*);
 extern "C" int mrdesk_gate_open(HANDLE*, HANDLE*, HANDLE*);
 extern "C" int mrdesk_gate_try_admission(HANDLE, int);
 extern "C" void mrdesk_gate_unlock(HANDLE);
+extern "C" int mrdesk_gate_query_participant(DWORD);
 
 namespace {
 struct Handle {
@@ -317,26 +321,61 @@ extern "C" int mrdesk_worker_inspect_msi(HANDLE held, const wchar_t* requested_a
     return 0;
 }
 
-// Conservative diagnostics only, not an installation permit. Never terminates
-// a process. Include older, portable and unknown named instances.
-extern "C" int mrdesk_worker_processes(unsigned* count) {
-    if (!count || !elevated()) return 1;
-    *count = 0;
+namespace {
+bool candidate_pids(std::vector<DWORD>& pids) {
     Handle snapshot;
     snapshot.h = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snapshot.h == INVALID_HANDLE_VALUE) return 1;
+    if (snapshot.h == INVALID_HANDLE_VALUE) return false;
     PROCESSENTRY32W entry = {};
     entry.dwSize = sizeof(entry);
-    if (!Process32FirstW(snapshot.h, &entry)) return 1;
+    if (!Process32FirstW(snapshot.h, &entry)) return false;
     do {
         if (entry.th32ProcessID == GetCurrentProcessId()) continue;
         const auto name = entry.szExeFile;
         const size_t length = wcslen(name);
         if (length > 4 && _wcsicmp(name + length - 4, L".exe") == 0 &&
-            (_wcsnicmp(name, L"MRDesk", 6) == 0 || _wcsnicmp(name, L"RustDesk", 8) == 0))
-            ++*count;
+            (_wcsnicmp(name, L"MRDesk", 6) == 0 || _wcsnicmp(name, L"RustDesk", 8) == 0)) {
+            pids.push_back(entry.th32ProcessID);
+            if (pids.size() > 16) return false;
+        }
     } while (Process32NextW(snapshot.h, &entry));
-    return GetLastError() == ERROR_NO_MORE_FILES ? 0 : 1;
+    if (GetLastError() != ERROR_NO_MORE_FILES) return false;
+    std::sort(pids.begin(), pids.end());
+    return true;
+}
+}
+
+// Conservative compatibility observation under the caller's exclusive gate.
+// Never terminates a process. A matching path is not enough: each candidate
+// must respond to the existing PID-bound Gate V3 protocol. A changing or
+// incomplete inventory fails closed. Not a shutdown or installation permit.
+extern "C" int mrdesk_worker_processes(unsigned* count) {
+    if (!count || !elevated()) return 1;
+    *count = 0;
+    wchar_t root[MAX_PATH] = {};
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_PROGRAM_FILES, nullptr,
+            SHGFP_TYPE_CURRENT, root))) return 1;
+    const std::wstring installed = std::wstring(root) + L"\\MRDesk\\MRDesk.exe";
+    std::vector<DWORD> initial, final;
+    if (!candidate_pids(initial)) return 1;
+    *count = static_cast<unsigned>(initial.size());
+    std::vector<std::unique_ptr<Handle>> pinned;
+    for (const DWORD pid : initial) {
+        auto process = std::make_unique<Handle>();
+        process->h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!process->h || WaitForSingleObject(process->h, 0) != WAIT_TIMEOUT) return 1;
+        wchar_t image[32768] = {};
+        DWORD length = static_cast<DWORD>(_countof(image));
+        if (!QueryFullProcessImageNameW(process->h, 0, image, &length) ||
+            !length || length >= _countof(image)) return 1;
+        if (_wcsicmp(image, installed.c_str()) != 0) return 2;
+        if (mrdesk_gate_query_participant(pid) != 0) return 3;
+        pinned.push_back(std::move(process));
+    }
+    if (!candidate_pids(final) || initial != final) return 1;
+    for (const auto& process : pinned)
+        if (WaitForSingleObject(process->h, 0) != WAIT_TIMEOUT) return 1;
+    return 0;
 }
 
 #endif
