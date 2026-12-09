@@ -4,8 +4,31 @@ use super::*;
 use std::{ffi::c_void, os::windows::io::{FromRawHandle, OwnedHandle}};
 
 extern "C" {
+    fn mrdesk_worker_ui_probe(signer: *const u8) -> i32;
     fn mrdesk_elevate_worker(version: *const u16, signer: *const u8,
         process: *mut *mut c_void) -> i32;
+}
+
+// This is deliberately independent of the transient session snapshot.
+// A signed Worker is not proof that the full installation can be launched.
+pub(super) fn ui_readiness() -> Value {
+    let state = if !installed_technician() {
+        "unsupported"
+    } else if !session_lock::enabled() || !matches!(trusted_key(), Ok(Some(_))) {
+        "unconfigured"
+    } else if let Some(signer) = authenticode::approved_signer() {
+        match unsafe { mrdesk_worker_ui_probe(signer.as_ptr()) } {
+            0 => "worker_verified",
+            2 => "outside_lab",
+            _ => "worker_unavailable",
+        }
+    } else {
+        "unconfigured"
+    };
+    // Do not activate request() until cooperative desktop shutdown and
+    // authenticated final result reporting have been integrated.
+    json!({"worker": state, "install_allowed": false,
+        "handoff": "not_enabled"})
 }
 
 pub(super) enum Launch {
