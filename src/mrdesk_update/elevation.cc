@@ -139,6 +139,19 @@ bool open_signed_worker(const unsigned char* expected_signer, WorkerFiles& files
 
 }
 
+// Read-only UI readiness observation. No UAC, process creation, gate
+// admission or installation authorization. Use the existing publisher
+// check and fixed installed path, never accept a UI-provided file name.
+extern "C" int mrdesk_worker_ui_probe(const unsigned char* expected_signer) {
+    if (!expected_signer) return 1;
+    wchar_t machine[MAX_COMPUTERNAME_LENGTH + 1] = {};
+    DWORD count = MAX_COMPUTERNAME_LENGTH + 1;
+    if (!GetComputerNameW(machine, &count) ||
+        _wcsicmp(machine, L"DESKTOP-2LPU914") != 0) return 2;
+    WorkerFiles files;
+    return open_signed_worker(expected_signer, files) ? 0 : 3;
+}
+
 // Returns zero and a real process handle only on successful UAC launch.
 // The caller must keep the handle for the worker result; no process-name lookup.
 // 2 = cancelled, 1 = refused/unknown. No installation permission is conveyed.
