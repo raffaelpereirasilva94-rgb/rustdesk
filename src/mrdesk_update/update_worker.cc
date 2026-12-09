@@ -9,6 +9,7 @@
 #include <string>
 #include <cwchar>
 #include <cstdio>
+#include "install_state.h"
 
 extern "C" int mrdesk_validate_worker_self(const unsigned char*);
 extern "C" int mrdesk_gate_open(HANDLE*, HANDLE*, HANDLE*);
@@ -121,6 +122,15 @@ int wmain(int argc, wchar_t** argv) {
     const int admission = mrdesk_gate_try_admission(gate.file.h, 1);
     if (admission != 0) {
         std::wprintf(L"MRDESK_WORKER_GATE_REJECTED=%d\n", admission);
+        if (admission == 3) {
+            // No raw lock or marker deletion from the ordinary install path.
+            // The admission function has already released its reservation.
+            const auto pending = mrdesk::pending_status(gate.root.h, gate.dir.h);
+            if (pending == mrdesk::PendingStatus::present)
+                std::wprintf(L"MRDESK_WORKER_RECOVERY_REQUIRED\n");
+            else
+                std::wprintf(L"MRDESK_WORKER_RECOVERY_STATE_UNKNOWN\n");
+        }
         return 5;
     }
     gate.held = true;
