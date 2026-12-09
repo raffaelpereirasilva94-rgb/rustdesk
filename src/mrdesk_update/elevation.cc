@@ -178,3 +178,46 @@ extern "C" int mrdesk_validate_worker_self(const unsigned char* expected_signer)
         _wcsicmp(module, files.exe.c_str()) != 0) return 1;
     return 0;
 }
+
+
+// Read-only diagnostic guard for the Windows Installer cache. A registered
+// LocalPackage value is not inherently trusted: allow only the fixed system
+// Windows\Installer directory and a hexadecimal MSI leaf. No repair, copying,
+// execution or ACL modification. A cached MSI is not an approved release.
+extern "C" int mrdesk_open_cached_package(const wchar_t* registered,
+    HANDLE* windows_out, HANDLE* dir_out, HANDLE* file_out) {
+    if (!registered || !windows_out || !dir_out || !file_out ||
+        windows_out == dir_out || windows_out == file_out || dir_out == file_out)
+        return 1;
+    *windows_out = *dir_out = *file_out = INVALID_HANDLE_VALUE;
+    wchar_t buffer[MAX_PATH] = {};
+    const UINT len = GetSystemWindowsDirectoryW(buffer, MAX_PATH);
+    if (!len || len >= MAX_PATH) return 1;
+    const std::wstring root(buffer), path(registered);
+    if (root.size() < 4 || root[1] != L':' || root[2] != L'\\' ||
+        root.find_first_of(L"\\/", 3) != std::wstring::npos) return 1;
+    const std::wstring drive = root.substr(0, 3);
+    wchar_t fs[MAX_PATH] = {};
+    if (GetDriveTypeW(drive.c_str()) != DRIVE_FIXED ||
+        !GetVolumeInformationW(drive.c_str(), nullptr, 0, nullptr, nullptr,
+            nullptr, fs, MAX_PATH) || _wcsicmp(fs, L"NTFS") != 0) return 1;
+    const std::wstring dir = root + L"\\Installer", prefix = dir + L"\\";
+    if (path.size() <= prefix.size() || path.size() >= MAX_PATH ||
+        _wcsnicmp(path.c_str(), prefix.c_str(), prefix.size()) != 0) return 1;
+    const std::wstring leaf = path.substr(prefix.size());
+    if (leaf.size() < 5 || leaf.size() > 36 ||
+        leaf.find_first_not_of(L"0123456789abcdefABCDEF") != leaf.size() - 4 ||
+        _wcsicmp(leaf.c_str() + leaf.size() - 4, L".msi") != 0) return 1;
+    Handle windows, installer, file;
+    DWORD volume = 0;
+    if (!open_protected(root, true, windows, volume) ||
+        !open_protected(dir, true, installer, volume) ||
+        !open_protected(prefix + leaf, false, file, volume)) return 2;
+    LARGE_INTEGER size = {};
+    if (!GetFileSizeEx(file.h, &size) || size.QuadPart <= 0 ||
+        size.QuadPart > 500LL * 1024 * 1024) return 2;
+    *windows_out = windows.h; windows.h = INVALID_HANDLE_VALUE;
+    *dir_out = installer.h; installer.h = INVALID_HANDLE_VALUE;
+    *file_out = file.h; file.h = INVALID_HANDLE_VALUE;
+    return 0;
+}
