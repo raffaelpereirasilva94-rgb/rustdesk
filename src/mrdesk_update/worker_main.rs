@@ -33,6 +33,7 @@ extern "C" {
     fn mrdesk_worker_inspect_msi(held: *mut c_void, requested: *const u16,
         compiled: *const u16, old_code: *mut u16, new_code: *mut u16) -> i32;
     fn mrdesk_worker_processes(count: *mut u32) -> i32;
+    fn mrdesk_worker_legacy_actions(held: *mut c_void, flags: *mut u32) -> i32;
     fn mrdesk_worker_service_ready() -> i32;
     fn mrdesk_worker_installer_idle() -> i32;
     fn mrdesk_staging_begin(root: *mut *mut c_void, dir: *mut *mut c_void,
@@ -283,6 +284,19 @@ fn run() -> ResultType<()> {
     println!("MRDESK_WORKER_TRANSACTION_PREPARED");
     println!("MRDESK_WORKER_TRANSACTION_SIZE={}", prepared.manifest.size);
     println!("MRDESK_WORKER_TRANSACTION_DIGEST_BYTES={}", prepared.digest.len());
+    let mut legacy = 0u32;
+    let audit = unsafe { mrdesk_worker_legacy_actions(
+        prepared.stage.file.as_raw_handle(), &mut legacy) };
+    if audit != 0 {
+        return Err(anyhow!("MSI legacy action audit unavailable ({audit})"));
+    }
+    println!("MRDESK_WORKER_LEGACY_ACTIONS={legacy}");
+    if legacy != 0 {
+        println!("MRDESK_WORKER_INSTALL_ALLOWED=FALSE");
+        return Err(anyhow!("legacy MSI shutdown actions require migration review"));
+    }
+    // An empty audit does not validate the old cached MSI or establish that
+    // the running worker can be replaced. Do not activate installation.
     println!("MRDESK_WORKER_INSTALL_ALLOWED=FALSE");
     Ok(())
 }
