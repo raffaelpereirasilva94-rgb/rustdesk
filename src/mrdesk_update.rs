@@ -1,5 +1,8 @@
 //! MRDesk-only signed release discovery and verified download. No installer execution.
 mod download;
+// Internal staging handoff remains inactive until privileged entry is wired.
+#[allow(dead_code)]
+mod staging;
 mod authenticode;
 pub(crate) mod session_gate;
 pub(crate) mod session_lock;
