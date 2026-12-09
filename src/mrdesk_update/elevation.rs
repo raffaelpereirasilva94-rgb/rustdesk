@@ -25,10 +25,9 @@ pub(super) fn ui_readiness() -> Value {
     } else {
         "unconfigured"
     };
-    // Do not activate request() until cooperative desktop shutdown and
-    // authenticated final result reporting have been integrated.
+    // Availability of an interactive handoff is NOT permission to install.
     json!({"worker": state, "install_allowed": false,
-        "handoff": "not_enabled"})
+        "handoff": if state == "worker_verified" { "available" } else { "not_enabled" }})
 }
 
 pub(super) enum Launch {
@@ -62,6 +61,40 @@ pub(super) fn request(requested: &str) -> ResultType<Launch> {
             Ok(Launch::Started(unsafe { OwnedHandle::from_raw_handle(process) })),
         2 => Ok(Launch::Cancelled),
         _ => Err(anyhow!("protected update worker unavailable or elevation rejected")),
+    }
+}
+
+// Local Flutter request only. Serialize UAC prompts in this process; the
+// Worker independently enforces the cross-process Gate and VM restriction.
+static UI_LAUNCH: Mutex<()> = Mutex::new(());
+
+pub(super) fn request_from_ui(requested: &str) -> Value {
+    let Ok(_launch) = UI_LAUNCH.try_lock() else {
+        return json!({"status":"busy"});
+    };
+    if ui_readiness()["handoff"].as_str() != Some("available") ||
+        requested_version(requested, version()).is_err() {
+        return json!({"status":"unavailable"});
+    }
+    let snapshot: Value = match serde_json::from_str(&session_gate::snapshot()) {
+        Ok(value) => value,
+        Err(_) => return json!({"status":"blocked"}),
+    };
+    if snapshot["status"].as_str() != Some("idle_observed") ||
+        snapshot["gate"].as_str() != Some("exclusive_probe_ok") ||
+        session_gate::local_busy() {
+        return json!({"status":"blocked"});
+    }
+    match request(requested) {
+        Ok(Launch::Started(process)) => {
+            // This handle identifies only the elevated bootstrap. Its
+            // exit is not the runtime's installation result. The detached
+            // authenticated runtime owns its final feedback.
+            drop(process);
+            json!({"status":"handoff_started"})
+        }
+        Ok(Launch::Cancelled) => json!({"status":"cancelled"}),
+        Err(_) => json!({"status":"error"}),
     }
 }
 
