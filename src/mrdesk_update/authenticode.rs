@@ -13,6 +13,17 @@ pub(super) fn publisher_configured() -> bool {
     homologation()
 }
 
+// Reuse the exact same publisher pin for the dedicated worker. No
+// alternate signer or runtime-configurable trust source.
+pub(super) fn approved_signer() -> Option<[u8; 32]> {
+    if !publisher_configured() { return None; }
+    let mut bytes = [0u8; 32];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&HOMOLOGATION_SIGNER_SHA256[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(bytes)
+}
+
 pub(super) fn channel() -> &'static str {
     if homologation() { "homologation" } else { "stable" }
 }
