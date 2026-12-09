@@ -49,4 +49,13 @@ PendingStatus pending_status(HANDLE gate_root, HANDLE gate_dir);
 // Caller owns marker_out on success; no DELETE or write access is granted.
 bool read_pending(HANDLE gate_root, HANDLE gate_dir, unsigned char* output,
     unsigned capacity, unsigned* written, HANDLE* marker_out);
+
+#ifdef MRDESK_WORKER_RUST_BRIDGE
+// Internal finalization primitive, not a recovery decision. Caller must
+// retain the exclusive raw Gate and independent signed-release, installed
+// payload and transaction completion evidence. Consumes the observed
+// read-only marker handle on all returns. No CLI or arbitrary path.
+bool clear_verified_pending(HANDLE gate_root, HANDLE gate_dir, HANDLE observed,
+    const InstallRecord& verified);
+#endif
 }
