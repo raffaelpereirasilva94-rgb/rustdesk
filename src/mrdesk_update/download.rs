@@ -4,9 +4,19 @@ use super::*;
 use std::{
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
-    os::windows::fs::OpenOptionsExt,
+    os::windows::{fs::OpenOptionsExt, io::{AsRawHandle, FromRawHandle}},
+    path::Path,
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
+};
+
+use winapi::um::{
+    fileapi::{GetFileInformationByHandle, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_DISPOSITION_INFO},
+    handleapi::INVALID_HANDLE_VALUE,
+    minwinbase::FileDispositionInfo,
+    winbase::{ReOpenFile, FILE_FLAG_OPEN_REPARSE_POINT},
+    winnt::{DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GENERIC_READ, GENERIC_WRITE},
 };
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -90,21 +100,136 @@ fn update(id: u64, phase: &'static str, received: u64, total: u64) -> ResultType
     Ok(())
 }
 
-fn temporary_file() -> ResultType<(File, PathBuf)> {
-    // CREATE_NEW + no sharing. FILE_FLAG_DELETE_ON_CLOSE means Windows
-    // removes the temporary file even when the process terminates.
-    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x04000000;
+fn reopen(file: &File, access: u32, sharing: u32) -> ResultType<File> {
+    let handle = unsafe { ReOpenFile(file.as_raw_handle().cast(), access, sharing, 0) };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(unsafe { File::from_raw_handle(handle.cast()) })
+}
+
+fn identity(file: &File) -> ResultType<(u32, u32, u32)> {
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(anyhow!("invalid temporary MSI file type"));
+    }
+    Ok((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+}
+
+fn mark_delete(file: &File) -> ResultType<()> {
+    let mut disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    if unsafe { SetFileInformationByHandle(file.as_raw_handle().cast(), FileDispositionInfo,
+        (&mut disposition as *mut FILE_DISPOSITION_INFO).cast(),
+        std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+struct TemporaryDownload {
+    active: Option<File>,
+    anchor: Option<File>,
+    path: PathBuf,
+}
+
+impl TemporaryDownload {
+    fn file(&mut self) -> ResultType<&mut File> {
+        self.active.as_mut().ok_or_else(|| anyhow!("missing temporary MSI handle"))
+    }
+
+    fn protect_for_read(&mut self) -> ResultType<()> {
+        let writer = self.file()?;
+        writer.sync_all()?;
+        let expected = identity(writer)?;
+        // Attribute-only access does not require data sharing. Keep the object
+        // identified while closing the exclusive writer, then reopen by handle.
+        let anchor = reopen(writer, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)?;
+        if identity(&anchor)? != expected {
+            return Err(anyhow!("temporary MSI identity changed"));
+        }
+        self.anchor = Some(anchor);
+        drop(self.active.take());
+        let anchor = self.anchor.as_ref().ok_or_else(|| anyhow!("missing MSI identity handle"))?;
+        let reader = reopen(anchor, GENERIC_READ, FILE_SHARE_READ)?;
+        if identity(&reader)? != expected {
+            return Err(anyhow!("temporary MSI identity changed after reopen"));
+        }
+        self.active = Some(reader);
+        // The trust provider also receives a path. Refuse a substituted path.
+        self.verify_path_identity(&self.path)
+    }
+
+    fn verify_path_identity(&self, path: &Path) -> ResultType<()> {
+        let reader = self.active.as_ref().ok_or_else(|| anyhow!("missing MSI read guard"))?;
+        let named = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+        if identity(&named)? != identity(reader)? {
+            return Err(anyhow!("temporary MSI path identity mismatch"));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for TemporaryDownload {
+    fn drop(&mut self) {
+        // Never delete by a path that might have been replaced. DELETE_ON_CLOSE
+        // on the writer would prevent the later read-only sharing contract.
+        let result = if let Some(anchor) = self.anchor.as_ref() {
+            drop(self.active.take());
+            reopen(anchor, DELETE, 0).and_then(|file| mark_delete(&file))
+        } else if let Some(file) = self.active.as_ref() {
+            mark_delete(file)
+        } else {
+            Ok(())
+        };
+        if let Err(err) = result {
+            hbb_common::log::warn!("MRDesk temporary MSI cleanup failed: {}", err);
+        }
+    }
+}
+
+fn temporary_file() -> ResultType<TemporaryDownload> {
     for _ in 0..16 {
         let path = std::env::temp_dir().join(format!(
             "mrdesk-verify-{:016x}.msi", hbb_common::rand::random::<u64>()));
         match OpenOptions::new().read(true).write(true).create_new(true)
-            .share_mode(0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE).open(&path) {
-            Ok(file) => return Ok((file, path)),
+            .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
+            .share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&path) {
+            Ok(file) => return Ok(TemporaryDownload { active: Some(file), anchor: None, path }),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e.into()),
         }
     }
     Err(anyhow!("cannot create temporary download file"))
+}
+
+fn verify_bytes<F: Read + Seek>(
+    file: &mut F, expected_size: u64, expected_hash: &str,
+    mut progress: impl FnMut() -> ResultType<()>,
+) -> ResultType<()> {
+    use sha2::{Digest, Sha256};
+    file.seek(SeekFrom::Start(0))?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        progress()?;
+        let n = file.read(&mut buffer)?;
+        if n == 0 { break; }
+        total += n as u64;
+        if total > expected_size { return Err(anyhow!("MSI exceeds signed size")); }
+        digest.update(&buffer[..n]);
+    }
+    if total != expected_size { return Err(anyhow!("MSI size mismatch")); }
+    if !format!("{:x}", digest.finalize()).eq_ignore_ascii_case(expected_hash) {
+        return Err(anyhow!("download SHA-256 mismatch"));
+    }
+    progress()?;
+    Ok(())
 }
 
 fn copy_verified<R: Read, F: Read + Write + Seek>(
@@ -126,23 +251,7 @@ fn copy_verified<R: Read, F: Read + Write + Seek>(
     }
     if total != expected_size { return Err(anyhow!("truncated download")); }
     file.flush()?;
-    progress(total, true)?;
-    file.seek(SeekFrom::Start(0))?;
-    // Hash the downloaded file itself, not just the network stream. Check
-    // cancellation throughout the verification as well.
-    use sha2::{Digest, Sha256};
-    let mut digest = Sha256::new();
-    loop {
-        progress(total, true)?;
-        let n = file.read(&mut buffer)?;
-        if n == 0 { break; }
-        digest.update(&buffer[..n]);
-    }
-    if !format!("{:x}", digest.finalize()).eq_ignore_ascii_case(expected_hash) {
-        return Err(anyhow!("download SHA-256 mismatch"));
-    }
-    progress(total, true)?;
-    Ok(())
+    verify_bytes(file, expected_size, expected_hash, || progress(total, true))
 }
 
 fn run(id: u64, requested: &str) -> ResultType<()> {
@@ -167,16 +276,23 @@ fn run(id: u64, requested: &str) -> ResultType<()> {
     if response.content_length().is_some_and(|len| len != manifest.size) {
         return Err(anyhow!("download content length mismatch"));
     }
-    let (mut file, path) = temporary_file()?;
-    copy_verified(&mut response, &mut file, manifest.size, &manifest.sha256,
+    let mut temporary = temporary_file()?;
+    copy_verified(&mut response, temporary.file()?, manifest.size, &manifest.sha256,
         |bytes, verifying| update(id, if verifying {"verifying"} else {"downloading"},
             bytes, manifest.size))?;
+    temporary.protect_for_read()?;
+    // Mandatory second verification: a writer could have intervened during
+    // the transition, before the final read-only guard was acquired.
+    verify_bytes(temporary.file()?, manifest.size, &manifest.sha256,
+        || update(id, "verifying", manifest.size, manifest.size))?;
     update(id, "authenticode", manifest.size, manifest.size)?;
-    file.seek(SeekFrom::Start(0))?;
-    authenticode::verify(&path, &file)?;
+    temporary.file()?.seek(SeekFrom::Start(0))?;
+    temporary.verify_path_identity(&temporary.path)?;
+    authenticode::verify(&temporary.path, temporary.active.as_ref()
+        .ok_or_else(|| anyhow!("missing MSI read guard"))?)?;
+    temporary.verify_path_identity(&temporary.path)?;
     update(id, "authenticode", manifest.size, manifest.size)?;
-    // Intentional: no installation path exists yet. Delete the checked
-    // temporary payload upon return, including on failure or cancellation.
+    // No installation path yet. Cleanup on normal return, failure or cancellation.
     Ok(())
 }
 
@@ -202,6 +318,34 @@ mod tests {
             assert!(copy_verified(&mut Cursor::new(data), &mut Cursor::new(Vec::new()),
                 3, HASH, |_,_| Ok(())).is_err());
         }
+    }
+
+    #[test]
+    fn read_guard_preserves_identity_and_denies_writes_and_deletion() {
+        let mut temporary = temporary_file().unwrap();
+        let path = temporary.path.clone();
+        temporary.file().unwrap().write_all(b"abc").unwrap();
+        let original = identity(temporary.file().unwrap()).unwrap();
+        temporary.protect_for_read().unwrap();
+        assert_eq!(identity(temporary.file().unwrap()).unwrap(), original);
+        verify_bytes(temporary.file().unwrap(), 3, HASH, || Ok(())).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"abc");
+        for result in [OpenOptions::new().write(true).open(&path),
+                       OpenOptions::new().append(true).open(&path)] {
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(32));
+        }
+        assert_eq!(std::fs::remove_file(&path).unwrap_err().raw_os_error(), Some(32));
+        drop(temporary);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn final_verification_rejects_changed_hash_or_size() {
+        let mut temporary = temporary_file().unwrap();
+        temporary.file().unwrap().write_all(b"abd").unwrap();
+        temporary.protect_for_read().unwrap();
+        assert!(verify_bytes(temporary.file().unwrap(), 3, HASH, || Ok(())).is_err());
+        assert!(verify_bytes(temporary.file().unwrap(), 2, HASH, || Ok(())).is_err());
     }
 
     #[test]
