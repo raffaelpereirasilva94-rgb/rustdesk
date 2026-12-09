@@ -72,6 +72,40 @@ pub(super) fn parse(bytes: &[u8]) -> ResultType<Vec<Entry>> {
     Ok(entries)
 }
 
+// Native inventory contains one exact relative path per line. A trailing
+// slash identifies a directory. Derive the expected directories exclusively
+// from the signed MSI's file catalog; no arbitrary exceptions or deletion.
+pub(super) fn compare_tree(entries: &[Entry], listing: &str) -> ResultType<()> {
+    if listing.len() > 4 * 1024 * 1024 || !listing.is_ascii() ||
+        !listing.ends_with('\n') {
+        return Err(anyhow!("invalid installed tree inventory"));
+    }
+    let mut expected = BTreeSet::new();
+    for entry in entries {
+        let key = entry.path.to_ascii_lowercase();
+        for (i, _) in key.match_indices('/') {
+            expected.insert(key[..=i].to_owned());
+        }
+        expected.insert(key);
+    }
+    let mut found = BTreeSet::new();
+    for line in listing.lines() {
+        let path = line.strip_suffix('/').unwrap_or(line);
+        if path.len() > 220 || path.split('/').count() > 17 ||
+            !path.split('/').all(safe_part) || found.len() >= 16384 ||
+            !found.insert(line.to_ascii_lowercase()) {
+            return Err(anyhow!("invalid or duplicate installed tree entry"));
+        }
+    }
+    if let Some(extra) = found.difference(&expected).next() {
+        return Err(anyhow!("unexpected installed payload entry: {extra}"));
+    }
+    if let Some(missing) = expected.difference(&found).next() {
+        return Err(anyhow!("missing installed payload entry: {missing}"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -91,6 +125,17 @@ mod tests {
             let s = format!("{}{}\t1\t{}\n", fixture(), "a".repeat(64), path);
             assert!(parse(s.as_bytes()).is_err(), "{path}");
         }
+    }
+    #[test]
+    fn tree_requires_exact_files_and_directories() {
+        let entries = parse(fixture().as_bytes()).unwrap();
+        let listing = "MRDesk.exe\nlibrustdesk.dll\nflutter_windows.dll\ndata/\ndata/app.so\nUpdater/\nUpdater/MRDesk-UpdateWorker.exe\n";
+        assert!(compare_tree(&entries, listing).is_ok());
+        for extra in ["extra.dll\n", "data/extra.dat\n", "empty/\n", "MRDESK.EXE\n", "../evil.dll\n"] {
+            assert!(compare_tree(&entries, &format!("{listing}{extra}")).is_err());
+        }
+        assert!(compare_tree(&entries, &listing.replace("data/app.so\n", "")).is_err());
+        assert!(compare_tree(&entries, &listing.replace("data/\n", "")).is_err());
     }
     #[test]
     fn rejects_missing_required_and_bad_hash() {
