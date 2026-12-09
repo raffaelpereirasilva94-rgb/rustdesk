@@ -1,0 +1,156 @@
+// Internal UAC launcher for the dedicated MRDesk update worker.
+// No caller-controlled executable, directory, command, URL or MSI path.
+// The worker is not packaged yet. Never invoke an unsigned/untrusted worker.
+#include <windows.h>
+#include <shlobj.h>
+#include <shellapi.h>
+#include <aclapi.h>
+#include <sddl.h>
+#include <string>
+#include <cwchar>
+#include <cstring>
+
+extern "C" int mrdesk_verify_authenticode(const wchar_t*, HANDLE, unsigned char*);
+
+namespace {
+struct Handle {
+    HANDLE h = INVALID_HANDLE_VALUE;
+    ~Handle() { if (h != INVALID_HANDLE_VALUE && h != nullptr) CloseHandle(h); }
+};
+struct LocalMemory {
+    HLOCAL p = nullptr;
+    ~LocalMemory() { if (p) LocalFree(p); }
+};
+
+bool trusted_sid(PSID sid, PSID installer) {
+    return sid && IsValidSid(sid) &&
+        (IsWellKnownSid(sid, WinLocalSystemSid) ||
+         IsWellKnownSid(sid, WinBuiltinAdministratorsSid) ||
+         EqualSid(sid, installer));
+}
+
+// Accept ordinary inherited Program Files read/execute permissions. Reject
+// unknown ACE types and any effective write/delete/ACL control for other SIDs.
+// Inherit-only ACEs are not effective on the object being checked; each actual
+// ancestor and the executable is independently checked.
+bool protected_acl(HANDLE h) {
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    PSID owner = nullptr, installer = nullptr;
+    PACL acl = nullptr;
+    LocalMemory memory, sid_memory;
+    if (!ConvertStringSidToSidW(
+        L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+        &installer)) return false;
+    sid_memory.p = installer;
+    if (GetSecurityInfo(h, SE_FILE_OBJECT,
+        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+        &owner, nullptr, &acl, nullptr, &sd) != ERROR_SUCCESS) return false;
+    memory.p = sd;
+    if (!trusted_sid(owner, installer) || !acl || !IsValidAcl(acl)) return false;
+    GENERIC_MAPPING mapping = { FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+        FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS };
+    constexpr DWORD readonly = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | SYNCHRONIZE;
+    for (DWORD i = 0; i < acl->AceCount; ++i) {
+        void* raw = nullptr;
+        if (!GetAce(acl, i, &raw)) return false;
+        const auto* ace = static_cast<ACCESS_ALLOWED_ACE*>(raw);
+        if (ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE &&
+            ace->Header.AceType != ACCESS_DENIED_ACE_TYPE) return false;
+        if (ace->Header.AceFlags & INHERIT_ONLY_ACE) continue;
+        PSID sid = const_cast<DWORD*>(&ace->SidStart);
+        if (!IsValidSid(sid)) return false;
+        if (ace->Header.AceType == ACCESS_DENIED_ACE_TYPE) continue;
+        DWORD mask = ace->Mask;
+        MapGenericMask(&mask, &mapping);
+        if (!trusted_sid(sid, installer) && (mask & ~readonly)) return false;
+    }
+    return true;
+}
+
+bool open_protected(const std::wstring& path, bool dir, Handle& out,
+                    DWORD& volume) {
+    out.h = CreateFileW(path.c_str(),
+        dir ? (FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL) : GENERIC_READ,
+        dir ? FILE_SHARE_READ | FILE_SHARE_WRITE : FILE_SHARE_READ,
+        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT |
+            (dir ? FILE_FLAG_BACKUP_SEMANTICS : 0), nullptr);
+    BY_HANDLE_FILE_INFORMATION i = {};
+    if (out.h == INVALID_HANDLE_VALUE || GetFileType(out.h) != FILE_TYPE_DISK ||
+        !GetFileInformationByHandle(out.h, &i) ||
+        (i.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+        ((i.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) != dir ||
+        (!dir && i.nNumberOfLinks != 1) ||
+        (volume != 0 && i.dwVolumeSerialNumber != volume) ||
+        !protected_acl(out.h)) return false;
+    volume = i.dwVolumeSerialNumber;
+    return true;
+}
+
+bool version_arg(const wchar_t* value) {
+    if (!value) return false;
+    const wchar_t* p = value;
+    for (int part = 0; part < 3; ++part) {
+        if (*p < L'0' || *p > L'9' ||
+            (*p == L'0' && p[1] >= L'0' && p[1] <= L'9')) return false;
+        unsigned n = 0;
+        while (*p >= L'0' && *p <= L'9') {
+            n = n * 10 + static_cast<unsigned>(*p++ - L'0');
+            if (n > (part == 2 ? 65535u : 255u)) return false;
+        }
+        if (part < 2) { if (*p++ != L'.') return false; }
+        else if (*p != 0) return false;
+    }
+    return wcscmp(value, L"0.0.0") != 0;
+}
+}
+
+// Returns zero and a real process handle only on successful UAC launch.
+// The caller must keep the handle for the worker result; no process-name lookup.
+// 2 = cancelled, 1 = refused/unknown. No installation permission is conveyed.
+extern "C" int mrdesk_elevate_worker(const wchar_t* version,
+    const unsigned char* expected_signer, HANDLE* process) {
+    if (!process) return 1;
+    *process = nullptr;
+    if (!version_arg(version) || !expected_signer) return 1;
+    wchar_t buffer[MAX_PATH] = {};
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_PROGRAM_FILES, nullptr,
+                               SHGFP_TYPE_CURRENT, buffer))) return 1;
+    const std::wstring root(buffer);
+    if (root.size() < 4 || root[1] != L':' || root[2] != L'\\' ||
+        root.find_first_of(L"\\/", 3) != std::wstring::npos ||
+        root.substr(3) == L"." || root.substr(3) == L"..") return 1;
+    const std::wstring drive = root.substr(0, 3);
+    wchar_t fs[MAX_PATH] = {};
+    if (GetDriveTypeW(drive.c_str()) != DRIVE_FIXED ||
+        !GetVolumeInformationW(drive.c_str(), nullptr, 0, nullptr, nullptr,
+                               nullptr, fs, MAX_PATH) || _wcsicmp(fs, L"NTFS") != 0)
+        return 1;
+    const std::wstring app = root + L"\\MRDesk";
+    const std::wstring dir = app + L"\\Updater";
+    const std::wstring exe = dir + L"\\MRDesk-UpdateWorker.exe";
+    Handle root_h, app_h, dir_h, exe_h;
+    DWORD volume = 0;
+    if (!open_protected(root, true, root_h, volume) ||
+        !open_protected(app, true, app_h, volume) ||
+        !open_protected(dir, true, dir_h, volume) ||
+        !open_protected(exe, false, exe_h, volume)) return 1;
+    unsigned char actual[32] = {};
+    if (mrdesk_verify_authenticode(exe.c_str(), exe_h.h, actual) != 0 ||
+        std::memcmp(actual, expected_signer, sizeof(actual)) != 0) return 1;
+    // Only a canonical numeric version crosses the privilege boundary.
+    // The eventual worker must independently fetch/verify the signed release.
+    const std::wstring args = std::wstring(L"--mrdesk-update-version ") + version;
+    SHELLEXECUTEINFOW launch = {};
+    launch.cbSize = sizeof(launch);
+    launch.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+    launch.lpVerb = L"runas";
+    launch.lpFile = exe.c_str();
+    launch.lpParameters = args.c_str();
+    launch.lpDirectory = dir.c_str();
+    launch.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&launch))
+        return GetLastError() == ERROR_CANCELLED ? 2 : 1;
+    if (!launch.hProcess) return 1;
+    *process = launch.hProcess;
+    return 0;
+}
