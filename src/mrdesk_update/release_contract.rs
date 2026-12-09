@@ -105,8 +105,19 @@ pub(super) fn fetch(client: &reqwest::blocking::Client, url: &str, max: u64) -> 
 }
 
 pub(super) fn http_client(timeout: Duration) -> ResultType<reqwest::blocking::Client> {
-    Ok(reqwest::blocking::Client::builder()
-        .use_rustls_tls()
+    build_http_client(timeout, false)
+}
+
+#[allow(dead_code)]
+pub(super) fn privileged_http_client(timeout: Duration) -> ResultType<reqwest::blocking::Client> {
+    build_http_client(timeout, true)
+}
+
+fn build_http_client(timeout: Duration, privileged: bool) -> ResultType<reqwest::blocking::Client> {
+    let builder = reqwest::blocking::Client::builder();
+    // The elevated worker does not inherit user-selected proxy endpoints.
+    let builder = if privileged { builder.no_proxy().no_gzip().no_zstd() } else { builder };
+    Ok(builder.use_rustls_tls()
         .https_only(true)
         .connect_timeout(Duration::from_secs(15))
         .timeout(timeout)
