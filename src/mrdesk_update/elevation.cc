@@ -102,6 +102,39 @@ bool version_arg(const wchar_t* value) {
     }
     return wcscmp(value, L"0.0.0") != 0;
 }
+struct WorkerFiles {
+    std::wstring dir, exe;
+    Handle root_h, app_h, dir_h, exe_h;
+};
+
+bool open_signed_worker(const unsigned char* expected_signer, WorkerFiles& files) {
+    wchar_t buffer[MAX_PATH] = {};
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_PROGRAM_FILES, nullptr,
+                               SHGFP_TYPE_CURRENT, buffer))) return false;
+    const std::wstring root(buffer);
+    if (root.size() < 4 || root[1] != L':' || root[2] != L'\\' ||
+        root.find_first_of(L"\\/", 3) != std::wstring::npos ||
+        root.substr(3) == L"." || root.substr(3) == L"..") return false;
+    const std::wstring drive = root.substr(0, 3);
+    wchar_t fs[MAX_PATH] = {};
+    if (GetDriveTypeW(drive.c_str()) != DRIVE_FIXED ||
+        !GetVolumeInformationW(drive.c_str(), nullptr, 0, nullptr, nullptr,
+                               nullptr, fs, MAX_PATH) || _wcsicmp(fs, L"NTFS") != 0)
+        return false;
+    const std::wstring app = root + L"\\MRDesk";
+    files.dir = app + L"\\Updater";
+    files.exe = files.dir + L"\\MRDesk-UpdateWorker.exe";
+    DWORD volume = 0;
+    if (!open_protected(root, true, files.root_h, volume) ||
+        !open_protected(app, true, files.app_h, volume) ||
+        !open_protected(files.dir, true, files.dir_h, volume) ||
+        !open_protected(files.exe, false, files.exe_h, volume)) return false;
+    unsigned char actual[32] = {};
+    if (mrdesk_verify_authenticode(files.exe.c_str(), files.exe_h.h, actual) != 0 ||
+        std::memcmp(actual, expected_signer, sizeof(actual)) != 0) return false;
+    return true;
+}
+
 }
 
 // Returns zero and a real process handle only on successful UAC launch.
@@ -112,31 +145,8 @@ extern "C" int mrdesk_elevate_worker(const wchar_t* version,
     if (!process) return 1;
     *process = nullptr;
     if (!version_arg(version) || !expected_signer) return 1;
-    wchar_t buffer[MAX_PATH] = {};
-    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_PROGRAM_FILES, nullptr,
-                               SHGFP_TYPE_CURRENT, buffer))) return 1;
-    const std::wstring root(buffer);
-    if (root.size() < 4 || root[1] != L':' || root[2] != L'\\' ||
-        root.find_first_of(L"\\/", 3) != std::wstring::npos ||
-        root.substr(3) == L"." || root.substr(3) == L"..") return 1;
-    const std::wstring drive = root.substr(0, 3);
-    wchar_t fs[MAX_PATH] = {};
-    if (GetDriveTypeW(drive.c_str()) != DRIVE_FIXED ||
-        !GetVolumeInformationW(drive.c_str(), nullptr, 0, nullptr, nullptr,
-                               nullptr, fs, MAX_PATH) || _wcsicmp(fs, L"NTFS") != 0)
-        return 1;
-    const std::wstring app = root + L"\\MRDesk";
-    const std::wstring dir = app + L"\\Updater";
-    const std::wstring exe = dir + L"\\MRDesk-UpdateWorker.exe";
-    Handle root_h, app_h, dir_h, exe_h;
-    DWORD volume = 0;
-    if (!open_protected(root, true, root_h, volume) ||
-        !open_protected(app, true, app_h, volume) ||
-        !open_protected(dir, true, dir_h, volume) ||
-        !open_protected(exe, false, exe_h, volume)) return 1;
-    unsigned char actual[32] = {};
-    if (mrdesk_verify_authenticode(exe.c_str(), exe_h.h, actual) != 0 ||
-        std::memcmp(actual, expected_signer, sizeof(actual)) != 0) return 1;
+    WorkerFiles files;
+    if (!open_signed_worker(expected_signer, files)) return 1;
     // Only a canonical numeric version crosses the privilege boundary.
     // The eventual worker must independently fetch/verify the signed release.
     const std::wstring args = std::wstring(L"--mrdesk-update-version ") + version;
@@ -144,13 +154,27 @@ extern "C" int mrdesk_elevate_worker(const wchar_t* version,
     launch.cbSize = sizeof(launch);
     launch.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
     launch.lpVerb = L"runas";
-    launch.lpFile = exe.c_str();
+    launch.lpFile = files.exe.c_str();
     launch.lpParameters = args.c_str();
-    launch.lpDirectory = dir.c_str();
+    launch.lpDirectory = files.dir.c_str();
     launch.nShow = SW_SHOWNORMAL;
     if (!ShellExecuteExW(&launch))
         return GetLastError() == ERROR_CANCELLED ? 2 : 1;
     if (!launch.hProcess) return 1;
     *process = launch.hProcess;
+    return 0;
+}
+
+// Additional worker-side check. The launcher's held file signature check
+// precedes process creation; this verifies the worker's own protected path
+// and current on-disk publisher again, not arbitrary caller-supplied paths.
+extern "C" int mrdesk_validate_worker_self(const unsigned char* expected_signer) {
+    if (!expected_signer) return 1;
+    WorkerFiles files;
+    if (!open_signed_worker(expected_signer, files)) return 1;
+    wchar_t module[MAX_PATH] = {};
+    const DWORD length = GetModuleFileNameW(nullptr, module, MAX_PATH);
+    if (!length || length >= MAX_PATH ||
+        _wcsicmp(module, files.exe.c_str()) != 0) return 1;
     return 0;
 }
