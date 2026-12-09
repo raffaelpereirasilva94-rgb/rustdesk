@@ -1,0 +1,181 @@
+//! Independent Windows worker. Not wired to UI or package distribution.
+//! Privileged network retrieval never consumes a user-selected local file.
+//! Stop at verified staging; no MSI execution or marker removal yet.
+#![cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+compile_error!("MRDesk update worker requires Windows x64");
+
+use hbb_common::{
+    anyhow::{anyhow, Context},
+    base64::{engine::general_purpose::STANDARD, Engine as _},
+    sodiumoxide::{self, crypto::sign::{verify_detached, PublicKey, Signature}},
+    ResultType,
+};
+use serde_derive::Deserialize;
+use std::{
+    ffi::{c_void, OsString},
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    os::windows::{ffi::{OsStringExt, OsStrExt}, io::{AsRawHandle, FromRawHandle}},
+    path::PathBuf,
+    time::Duration,
+};
+mod release_contract;
+use release_contract::*;
+mod authenticode;
+mod file_verify;
+
+#[link(name = "mrdesk_worker_native", kind = "static")]
+extern "C" {
+    fn mrdesk_worker_preflight(requested: *const u16, compiled: *const u16,
+        root: *mut *mut c_void, dir: *mut *mut c_void, file: *mut *mut c_void) -> i32;
+    fn mrdesk_gate_unlock(file: *mut c_void);
+    fn mrdesk_staging_begin(root: *mut *mut c_void, dir: *mut *mut c_void,
+        file: *mut *mut c_void, path: *mut u16, capacity: u32) -> i32;
+    fn mrdesk_staging_open(root: *mut *mut c_void, dir: *mut *mut c_void,
+        file: *mut *mut c_void) -> i32;
+}
+#[link(name = "shell32")]
+#[link(name = "advapi32")]
+#[link(name = "wintrust")]
+#[link(name = "crypt32")]
+#[link(name = "msi")]
+extern "system" {}
+#[link(name = "kernel32")]
+extern "system" {
+    fn SetDefaultDllDirectories(flags: u32) -> i32;
+}
+
+type Raw = *mut c_void;
+fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() }
+fn valid_handle(h: Raw) -> bool { !h.is_null() && h as isize != -1 }
+
+// Native routines promise three distinct valid owned handles on success.
+fn handles(root: Raw, dir: Raw, file: Raw) -> ResultType<(File, File, File)> {
+    if !valid_handle(root) || !valid_handle(dir) || !valid_handle(file)
+        || root == dir || root == file || dir == file {
+        return Err(anyhow!("invalid native handle contract"));
+    }
+    Ok(unsafe { (File::from_raw_handle(file), File::from_raw_handle(dir),
+        File::from_raw_handle(root)) })
+}
+
+struct Gate { file: File, _dir: File, _root: File }
+impl Drop for Gate {
+    fn drop(&mut self) { unsafe { mrdesk_gate_unlock(self.file.as_raw_handle()) } }
+}
+fn gate(requested: &str) -> ResultType<Gate> {
+    let (mut root, mut dir, mut file) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+    let code = unsafe { mrdesk_worker_preflight(wide(requested).as_ptr(),
+        wide(version()).as_ptr(), &mut root, &mut dir, &mut file) };
+    if code != 0 { return Err(anyhow!("worker preflight rejected ({code})")); }
+    let (file, _dir, _root) = handles(root, dir, file)?;
+    Ok(Gate { file, _dir, _root })
+}
+
+fn identity(file: &File, directory: bool) -> ResultType<(u32, u32, u32)> {
+    use winapi::um::{fileapi::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION},
+        winnt::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_DIRECTORY}};
+    let mut i: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &mut i) } == 0
+        || i.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || (i.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != directory
+        || (!directory && i.nNumberOfLinks != 1) {
+        return Err(anyhow!("invalid staging identity"));
+    }
+    Ok((i.dwVolumeSerialNumber, i.nFileIndexHigh, i.nFileIndexLow))
+}
+
+struct Stage { file: File, _dir: File, _root: File, path: PathBuf }
+fn download_stage(manifest: &Manifest, mut response: impl Read) -> ResultType<Stage> {
+    let (mut root, mut dir, mut file) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+    let mut path = [0u16; 260];
+    let code = unsafe { mrdesk_staging_begin(&mut root, &mut dir, &mut file,
+        path.as_mut_ptr(), path.len() as u32) };
+    if code != 0 { return Err(anyhow!("protected staging creation rejected ({code})")); }
+    let (mut writer, dir_guard, root_guard) = handles(root, dir, file)?;
+    let end = path.iter().position(|&c| c == 0).filter(|&n| n != 0)
+        .ok_or_else(|| anyhow!("invalid staging path"))?;
+    let path = PathBuf::from(OsString::from_wide(&path[..end]));
+    file_verify::copy_verified(&mut response, &mut writer, manifest.size, &manifest.sha256,
+        |_, _| Ok(()))?;
+    writer.sync_all()?;
+    let ids = (identity(&writer, false)?, identity(&dir_guard, true)?, identity(&root_guard, true)?);
+    drop(writer);
+    // Keep both original parents pinned throughout reopening.
+    let (mut root, mut dir, mut file) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+    if unsafe { mrdesk_staging_open(&mut root, &mut dir, &mut file) } != 0 {
+        return Err(anyhow!("protected staging reopen failed"));
+    }
+    let (mut file, dir, root) = handles(root, dir, file)?;
+    if (identity(&file, false)?, identity(&dir, true)?, identity(&root, true)?) != ids {
+        return Err(anyhow!("protected staging identity changed"));
+    }
+    file_verify::verify_bytes(&mut file, manifest.size, &manifest.sha256, || Ok(()))?;
+    file.seek(SeekFrom::Start(0))?;
+    authenticode::verify(&path, &file)?;
+    // Native open validates named path, owner, ACL and hardlink count. Repeat
+    // against the still-pinned file after Authenticode.
+    let (mut r, mut d, mut f) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+    if unsafe { mrdesk_staging_open(&mut r, &mut d, &mut f) } != 0 {
+        return Err(anyhow!("final staging path check failed"));
+    }
+    let (named, named_dir, named_root) = handles(r, d, f)?;
+    if (identity(&named, false)?, identity(&named_dir, true)?, identity(&named_root, true)?) != ids {
+        return Err(anyhow!("final staging identity changed"));
+    }
+    Ok(Stage { file, _dir: dir, _root: root, path })
+}
+
+fn run() -> ResultType<()> {
+    // Explicit compile-time homologation gates, no runtime trust toggle.
+    if !authenticode::homologation()
+        || option_env!("MRDESK_UPDATE_SESSION_GATE") != Some("1")
+        || option_env!("MRDESK_RELEASE_PROFILE") != Some("technician") {
+        return Err(anyhow!("worker disabled"));
+    }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.len() != 2 || args[0] != "--mrdesk-update-version"
+        || parse_version(&args[1])? <= parse_version(version())? {
+        return Err(anyhow!("invalid requested version"));
+    }
+    let key = trusted_key()?.ok_or_else(|| anyhow!("missing update key"))?;
+    // Preflight owns the only exclusive gate. No UI snapshot can substitute.
+    let _gate = gate(&args[1])?;
+    let manifest_url = format!("{RELEASE_BASE}download/{}/{MANIFEST}", authenticode::release_tag(&args[1]));
+    let client = privileged_http_client(Duration::from_secs(30))?;
+    let raw = fetch(&client, &manifest_url, MAX_METADATA)?.ok_or_else(|| anyhow!("missing manifest"))?;
+    let sig = fetch(&client, &format!("{manifest_url}.sig"), 256)?.ok_or_else(|| anyhow!("missing signature"))?;
+    let manifest = verify_manifest(&raw, &sig, &key)?;
+    if manifest.version != args[1] || parse_version(&manifest.version)? <= parse_version(version())? {
+        return Err(anyhow!("signed version mismatch"));
+    }
+    let client = privileged_http_client(Duration::from_secs(1800))?;
+    let response = client.get(&manifest.url).send()?.error_for_status()?;
+    if response.content_length().is_some_and(|n| n != manifest.size) {
+        return Err(anyhow!("signed size mismatch"));
+    }
+    let stage = download_stage(&manifest, response)?;
+    // The stage and gate remain live until this diagnostic exits. Existing
+    // staging is never reused or recursively deleted. Installation is disabled.
+    let _ = (&stage.file, &stage.path);
+    println!("MRDESK_WORKER_SIGNED_STAGE_VERIFIED");
+    Ok(())
+}
+
+fn main() {
+    // Linker import restriction is also required before main.
+    if unsafe { SetDefaultDllDirectories(0x800) } == 0 {
+        std::process::exit(1);
+    }
+    match run() {
+        Ok(()) => {
+            println!("MRDESK_WORKER_INSTALL_NOT_IMPLEMENTED");
+            std::process::exit(20);
+        }
+        Err(err) => {
+            eprintln!("MRDESK_WORKER_REJECTED: {err}");
+            std::process::exit(1);
+        }
+    }
+}
