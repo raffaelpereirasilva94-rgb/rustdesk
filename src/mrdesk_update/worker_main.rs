@@ -27,9 +27,11 @@ mod file_verify;
 
 #[link(name = "mrdesk_worker_native", kind = "static")]
 extern "C" {
-    fn mrdesk_worker_preflight(requested: *const u16, compiled: *const u16,
+    fn mrdesk_worker_preflight(requested: *const u16, compiled: *const u16, runtime: i32,
         root: *mut *mut c_void, dir: *mut *mut c_void, file: *mut *mut c_void) -> i32;
     fn mrdesk_gate_unlock(file: *mut c_void);
+    fn mrdesk_worker_handoff(requested: *const u16) -> i32;
+    fn mrdesk_worker_wait_origin(parent: usize) -> i32;
     fn mrdesk_worker_inspect_msi(held: *mut c_void, requested: *const u16,
         compiled: *const u16, old_code: *mut u16, new_code: *mut u16) -> i32;
     fn mrdesk_worker_processes(count: *mut u32) -> i32;
@@ -71,10 +73,10 @@ struct Gate { file: File, _dir: File, _root: File }
 impl Drop for Gate {
     fn drop(&mut self) { unsafe { mrdesk_gate_unlock(self.file.as_raw_handle()) } }
 }
-fn gate(requested: &str) -> ResultType<Gate> {
+fn gate(requested: &str, runtime: bool) -> ResultType<Gate> {
     let (mut root, mut dir, mut file) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
     let code = unsafe { mrdesk_worker_preflight(wide(requested).as_ptr(),
-        wide(version()).as_ptr(), &mut root, &mut dir, &mut file) };
+        wide(version()).as_ptr(), i32::from(runtime), &mut root, &mut dir, &mut file) };
     if code != 0 { return Err(anyhow!("worker preflight rejected ({code})")); }
     let (file, _dir, _root) = handles(root, dir, file)?;
     Ok(Gate { file, _dir, _root })
@@ -247,7 +249,9 @@ impl<'a> PreparedInstall<'a> {
     }
 }
 
-fn run() -> ResultType<()> {
+enum Outcome { HandoffStarted, DiagnosticComplete }
+
+fn run() -> ResultType<Outcome> {
     // Explicit compile-time homologation gates, no runtime trust toggle.
     if !authenticode::homologation()
         || option_env!("MRDESK_UPDATE_SESSION_GATE") != Some("1")
@@ -255,13 +259,31 @@ fn run() -> ResultType<()> {
         return Err(anyhow!("worker disabled"));
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.len() != 2 || args[0] != "--mrdesk-update-version"
-        || parse_version(&args[1])? <= parse_version(version())? {
+    let runtime = match args.as_slice() {
+        [mode, _] if mode == "--mrdesk-update-version" => false,
+        [mode, _, _] if mode == "--mrdesk-runtime-version" => true,
+        _ => return Err(anyhow!("invalid worker invocation")),
+    };
+    if parse_version(&args[1])? <= parse_version(version())? {
         return Err(anyhow!("invalid requested version"));
     }
     let key = trusted_key()?.ok_or_else(|| anyhow!("missing update key"))?;
-    // Preflight owns the only exclusive gate. No UI snapshot can substitute.
-    let _gate = gate(&args[1])?;
+    if runtime {
+        // Only an inherited synchronization handle, never an authorization.
+        let text = &args[2];
+        if text.is_empty() || text.len() > 20 || !text.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(anyhow!("invalid origin handle"));
+        }
+        let parent: usize = text.parse()?;
+        if parent == 0 || parent.to_string() != *text ||
+            unsafe { mrdesk_worker_wait_origin(parent) } != 0 {
+            return Err(anyhow!("worker origin exit not confirmed"));
+        }
+        println!("MRDESK_WORKER_ORIGIN_EXIT_CONFIRMED");
+    }
+    // No lock inheritance: the runtime independently obtains the gate.
+    // A session admitted in the handoff interval blocks this fresh attempt.
+    let _gate = gate(&args[1], runtime)?;
     // Avoid downloading into staging when a known incompatible process is
     // already present. Observe again after network and package verification.
     println!("MRDESK_WORKER_INITIAL_PARTICIPANTS={}", process_candidates()?);
@@ -269,6 +291,12 @@ fn run() -> ResultType<()> {
     println!("MRDESK_WORKER_INITIAL_SERVICE_READY");
     // Old MSI can run during RemoveExistingProducts. Reject before any download.
     cached_package_preflight()?;
+    if !runtime {
+        let code = unsafe { mrdesk_worker_handoff(wide(&args[1]).as_ptr()) };
+        if code != 0 { return Err(anyhow!("protected worker handoff rejected ({code})")); }
+        return Ok(Outcome::HandoffStarted);
+    }
+    println!("MRDESK_WORKER_RUNTIME_ADMISSION_OK");
     let manifest_url = format!("{RELEASE_BASE}download/{}/{MANIFEST}", authenticode::release_tag(&args[1]));
     let client = privileged_http_client(Duration::from_secs(30))?;
     let raw = fetch(&client, &manifest_url, MAX_METADATA)?.ok_or_else(|| anyhow!("missing manifest"))?;
@@ -315,7 +343,7 @@ fn run() -> ResultType<()> {
     // An empty audit does not validate the old cached MSI or establish that
     // the running worker can be replaced. Do not activate installation.
     println!("MRDESK_WORKER_INSTALL_ALLOWED=FALSE");
-    Ok(())
+    Ok(Outcome::DiagnosticComplete)
 }
 
 fn main() {
@@ -324,7 +352,11 @@ fn main() {
         std::process::exit(1);
     }
     match run() {
-        Ok(()) => {
+        Ok(Outcome::HandoffStarted) => {
+            println!("MRDESK_WORKER_HANDOFF_STARTED");
+            std::process::exit(21);
+        }
+        Ok(Outcome::DiagnosticComplete) => {
             println!("MRDESK_WORKER_INSTALL_NOT_IMPLEMENTED");
             std::process::exit(20);
         }
