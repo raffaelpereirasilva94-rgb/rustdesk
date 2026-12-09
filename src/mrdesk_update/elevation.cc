@@ -221,3 +221,83 @@ extern "C" int mrdesk_open_cached_package(const wchar_t* registered,
     *file_out = file.h; file.h = INVALID_HANDLE_VALUE;
     return 0;
 }
+
+
+extern "C" int mrdesk_worker_copy_prepare(HANDLE, HANDLE*, HANDLE*, HANDLE*,
+    wchar_t*, unsigned int);
+extern "C" int mrdesk_worker_copy_open(HANDLE*, HANDLE*, HANDLE*, wchar_t*, unsigned int);
+
+namespace {
+bool same_bytes(HANDLE a, HANDLE b) {
+    LARGE_INTEGER x = {}, y = {}, zero = {};
+    if (!GetFileSizeEx(a, &x) || !GetFileSizeEx(b, &y) ||
+        x.QuadPart <= 0 || x.QuadPart != y.QuadPart ||
+        x.QuadPart > 500LL * 1024 * 1024 ||
+        !SetFilePointerEx(a, zero, nullptr, FILE_BEGIN) ||
+        !SetFilePointerEx(b, zero, nullptr, FILE_BEGIN)) return false;
+    unsigned char left[32768], right[32768];
+    LONGLONG remaining = x.QuadPart;
+    while (remaining > 0) {
+        const DWORD want = remaining < sizeof(left) ?
+            static_cast<DWORD>(remaining) : static_cast<DWORD>(sizeof(left));
+        DWORD n = 0, m = 0;
+        if (!ReadFile(a, left, want, &n, nullptr) || n != want ||
+            !ReadFile(b, right, want, &m, nullptr) || m != want ||
+            std::memcmp(left, right, want) != 0) return false;
+        remaining -= want;
+    }
+    return SetFilePointerEx(a, zero, nullptr, FILE_BEGIN) &&
+        SetFilePointerEx(b, zero, nullptr, FILE_BEGIN);
+}
+
+bool approved_copy(const wchar_t* path, HANDLE file, const unsigned char* signer) {
+    unsigned char actual[32] = {};
+    return signer && mrdesk_verify_authenticode(path, file, actual) == 0 &&
+        std::memcmp(actual, signer, sizeof(actual)) == 0;
+}
+}
+
+// Preparation only: no subprocess, gate transfer, MSI or deletion.
+// Caller must already own the exclusive Gate V3 lease and supply the
+// compile-time approved publisher. Never copy an arbitrary caller path.
+extern "C" int mrdesk_prepare_worker_runtime(const unsigned char* signer,
+    HANDLE* root_out, HANDLE* dir_out, HANDLE* file_out,
+    wchar_t* path_out, unsigned int capacity) {
+    if (!signer || !root_out || !dir_out || !file_out || !path_out || !capacity ||
+        root_out == dir_out || root_out == file_out || dir_out == file_out) return 1;
+    *root_out = *dir_out = *file_out = INVALID_HANDLE_VALUE;
+    path_out[0] = 0;
+    WorkerFiles installed;
+    if (!open_signed_worker(signer, installed)) return 1;
+    wchar_t module[MAX_PATH] = {};
+    const DWORD length = GetModuleFileNameW(nullptr, module, MAX_PATH);
+    if (!length || length >= MAX_PATH || _wcsicmp(module, installed.exe.c_str()) != 0)
+        return 1;
+    Handle root, dir, file;
+    wchar_t runtime[MAX_PATH] = {};
+    if (mrdesk_worker_copy_prepare(installed.exe_h.h, &root.h, &dir.h,
+        &file.h, runtime, MAX_PATH) != 0) return 2;
+    if (!same_bytes(installed.exe_h.h, file.h) ||
+        !approved_copy(runtime, file.h, signer)) return 3;
+    const size_t n = wcslen(runtime);
+    if (!n || n >= capacity) return 3;
+    for (size_t i = 0; i <= n; ++i) path_out[i] = runtime[i];
+    *root_out = root.h; root.h = INVALID_HANDLE_VALUE;
+    *dir_out = dir.h; dir.h = INVALID_HANDLE_VALUE;
+    *file_out = file.h; file.h = INVALID_HANDLE_VALUE;
+    return 0;
+}
+
+// Independent runtime identity diagnostic for a future handoff. Does not
+// authorize an installation and does not adopt a preexisting run directory.
+extern "C" int mrdesk_validate_runtime_worker_self(const unsigned char* signer) {
+    if (!signer) return 1;
+    Handle root, dir, file;
+    wchar_t runtime[MAX_PATH] = {}, module[MAX_PATH] = {};
+    if (mrdesk_worker_copy_open(&root.h, &dir.h, &file.h,
+            runtime, MAX_PATH) != 0) return 1;
+    const DWORD length = GetModuleFileNameW(nullptr, module, MAX_PATH);
+    if (!length || length >= MAX_PATH || _wcsicmp(module, runtime) != 0 ||
+        !approved_copy(runtime, file.h, signer)) return 1;
+    return 0;
+}
