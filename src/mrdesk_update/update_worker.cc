@@ -7,6 +7,7 @@
 #include <msiquery.h>
 #include <shlobj.h>
 #include <tlhelp32.h>
+#include <winsvc.h>
 #include <propidl.h>
 #include <array>
 #include <vector>
@@ -376,6 +377,103 @@ extern "C" int mrdesk_worker_processes(unsigned* count) {
     for (const auto& process : pinned)
         if (WaitForSingleObject(process->h, 0) != WAIT_TIMEOUT) return 1;
     return 0;
+}
+
+namespace {
+struct ServiceHandle {
+    SC_HANDLE h = nullptr;
+    ~ServiceHandle() { if (h) CloseServiceHandle(h); }
+};
+
+bool service_status(SC_HANDLE service, SERVICE_STATUS_PROCESS& status) {
+    DWORD needed = 0;
+    return QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO,
+        reinterpret_cast<BYTE*>(&status), sizeof(status), &needed) != FALSE;
+}
+
+bool expected_service(SC_HANDLE service, std::wstring& image) {
+    wchar_t root[MAX_PATH] = {};
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_PROGRAM_FILES, nullptr,
+            SHGFP_TYPE_CURRENT, root))) return false;
+    image = std::wstring(root) + L"\\MRDesk\\MRDesk.exe";
+    const std::wstring command = L"\"" + image + L"\" --service";
+    DWORD needed = 0;
+    if (QueryServiceConfigW(service, nullptr, 0, &needed) ||
+        GetLastError() != ERROR_INSUFFICIENT_BUFFER ||
+        needed < sizeof(QUERY_SERVICE_CONFIGW) || needed > 65536) return false;
+    std::vector<unsigned char> bytes(needed);
+    auto* config = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(bytes.data());
+    if (!QueryServiceConfigW(service, config, needed, &needed) ||
+        config->dwServiceType != SERVICE_WIN32_OWN_PROCESS ||
+        config->dwStartType != SERVICE_AUTO_START ||
+        !config->lpBinaryPathName || !config->lpServiceStartName ||
+        _wcsicmp(config->lpBinaryPathName, command.c_str()) != 0 ||
+        _wcsicmp(config->lpServiceStartName, L"LocalSystem") != 0) return false;
+    return true;
+}
+
+bool running_service_participant(const SERVICE_STATUS_PROCESS& status,
+                                 const std::wstring& image, Handle& process) {
+    if (status.dwCurrentState != SERVICE_RUNNING || !status.dwProcessId ||
+        !(status.dwControlsAccepted & SERVICE_ACCEPT_STOP)) return false;
+    process.h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+        FALSE, status.dwProcessId);
+    if (!process.h || WaitForSingleObject(process.h, 0) != WAIT_TIMEOUT) return false;
+    wchar_t path[32768] = {};
+    DWORD size = static_cast<DWORD>(_countof(path));
+    return QueryFullProcessImageNameW(process.h, 0, path, &size) &&
+        size && size < _countof(path) &&
+        _wcsicmp(path, image.c_str()) == 0 &&
+        mrdesk_gate_query_participant(status.dwProcessId) == 0 &&
+        WaitForSingleObject(process.h, 0) == WAIT_TIMEOUT;
+}
+}
+
+// Read-only service observation. The running automatic LocalSystem service
+// must identify itself as the installed image and a Gate V3 participant.
+// Unknown, paused, pending, altered or absent service states are rejected.
+extern "C" int mrdesk_worker_service_ready() {
+    if (!elevated()) return 1;
+    ServiceHandle scm, svc;
+    scm.h = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm.h) return 1;
+    svc.h = OpenServiceW(scm.h, L"MRDesk", SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS);
+    if (!svc.h) return 1;
+    std::wstring image;
+    SERVICE_STATUS_PROCESS before = {}, after = {};
+    Handle process;
+    if (!expected_service(svc.h, image) || !service_status(svc.h, before)) return 2;
+    if (!running_service_participant(before, image, process) ||
+        !service_status(svc.h, after) || after.dwCurrentState != SERVICE_RUNNING ||
+        after.dwProcessId != before.dwProcessId ||
+        WaitForSingleObject(process.h, 0) != WAIT_TIMEOUT) return 3;
+    return 0;
+}
+
+// Read-only Windows Installer observation. Not a global MSI reservation.
+// Never stop msiserver or terminate msiexec. Check again immediately before
+// a future transaction, and treat ERROR_INSTALL_ALREADY_RUNNING as failure.
+extern "C" int mrdesk_worker_installer_idle() {
+    if (!elevated()) return 1;
+    ServiceHandle scm, svc;
+    scm.h = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm.h) return 1;
+    svc.h = OpenServiceW(scm.h, L"msiserver", SERVICE_QUERY_STATUS);
+    SERVICE_STATUS_PROCESS status = {};
+    if (!svc.h || !service_status(svc.h, status)) return 1;
+    if (status.dwCurrentState != SERVICE_STOPPED) return 2;
+    Handle snapshot;
+    snapshot.h = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot.h == INVALID_HANDLE_VALUE) return 1;
+    PROCESSENTRY32W entry = {};
+    entry.dwSize = sizeof(entry);
+    if (!Process32FirstW(snapshot.h, &entry)) return 1;
+    do {
+        if (_wcsicmp(entry.szExeFile, L"msiexec.exe") == 0) return 2;
+    } while (Process32NextW(snapshot.h, &entry));
+    if (GetLastError() != ERROR_NO_MORE_FILES ||
+        !service_status(svc.h, status)) return 1;
+    return status.dwCurrentState == SERVICE_STOPPED ? 0 : 2;
 }
 
 #endif
