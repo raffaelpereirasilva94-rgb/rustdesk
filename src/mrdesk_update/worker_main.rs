@@ -40,6 +40,9 @@ extern "C" {
     fn mrdesk_worker_payload_catalog(held: *mut c_void, output: *mut u8,
         capacity: u32, written: *mut u32) -> i32;
     fn mrdesk_worker_cached_actions(compiled: *const u16, flags: *mut u32) -> i32;
+    fn mrdesk_open_installed_payload(relative: *const u16, file: *mut Raw,
+        guard: *mut Raw) -> i32;
+    fn mrdesk_close_installed_payload(guard: Raw);
     fn mrdesk_worker_service_ready() -> i32;
     fn mrdesk_worker_installer_idle() -> i32;
     fn mrdesk_staging_begin(root: *mut *mut c_void, dir: *mut *mut c_void,
@@ -171,6 +174,58 @@ fn read_payload_catalog(stage: &Stage) -> ResultType<Vec<payload_catalog::Entry>
     payload_catalog::parse(&bytes)
 }
 
+// A per-file guard keeps every validated directory and the native file
+// open while Rust hashes a duplicate of the exact read-only handle.
+struct InstalledFile {
+    file: File,
+    guard: InstalledFileGuard,
+}
+struct InstalledFileGuard(Raw);
+impl Drop for InstalledFileGuard {
+    fn drop(&mut self) { unsafe { mrdesk_close_installed_payload(self.0) } }
+}
+impl InstalledFile {
+    fn open(entry: &payload_catalog::Entry) -> ResultType<Self> {
+        let (mut raw, mut guard) = (std::ptr::null_mut(), std::ptr::null_mut());
+        let status = unsafe { mrdesk_open_installed_payload(
+            wide(&entry.path).as_ptr(), &mut raw, &mut guard) };
+        if status != 0 || !valid_handle(raw) || guard.is_null() {
+            // Native error returns no ownership. Defensively close an
+            // unexpected successful partial return.
+            if status == 0 {
+                if valid_handle(raw) { drop(unsafe { File::from_raw_handle(raw) }); }
+                if !guard.is_null() { drop(InstalledFileGuard(guard)); }
+            }
+            return Err(anyhow!("installed payload path rejected ({status}): {}", entry.path));
+        }
+        Ok(Self { file: unsafe { File::from_raw_handle(raw) },
+            guard: InstalledFileGuard(guard) })
+    }
+}
+
+// Read-only expected-file comparison. This verifies every catalog entry,
+// not the absence of unexpected executable files or an atomic tree snapshot.
+// Do not use the count alone to release the persistent marker.
+fn verify_installed_payload(entries: &[payload_catalog::Entry]) -> ResultType<usize> {
+    let mut identities = std::collections::BTreeSet::new();
+    for entry in entries {
+        let mut opened = InstalledFile::open(entry)?;
+        let before = identity(&opened.file, false)?;
+        if !identities.insert(before) {
+            return Err(anyhow!("installed payload aliases another file: {}", entry.path));
+        }
+        file_verify::verify_bytes(&mut opened.file, entry.size, &entry.sha256, || Ok(()))
+            .with_context(|| format!("installed payload integrity failed: {}", entry.path))?;
+        if identity(&opened.file, false)? != before {
+            return Err(anyhow!("installed payload identity changed: {}", entry.path));
+        }
+        // Keep the guard live through the last identity check. The file is
+        // dropped before its guard by field declaration order.
+        let _ = &opened.guard;
+    }
+    Ok(identities.len())
+}
+
 fn process_candidates() -> ResultType<u32> {
     let mut count = 0;
     match unsafe { mrdesk_worker_processes(&mut count) } {
@@ -236,6 +291,16 @@ impl<'a> PreparedInstall<'a> {
         let mut prepared = Self { _gate: gate, stage, manifest, package, digest };
         prepared.revalidate()?;
         Ok(prepared)
+    }
+
+    // Reserved for the post-MSI transaction, never compare the previous
+    // installed release with the new release's catalog in diagnostic mode.
+    // The caller must retain the gate and durable marker until all final
+    // integrity and recovery checks are implemented.
+    #[allow(dead_code)]
+    fn verify_installed_files(&self) -> ResultType<usize> {
+        let entries = read_payload_catalog(self.stage)?;
+        verify_installed_payload(&entries)
     }
 
     fn revalidate(&mut self) -> ResultType<()> {
