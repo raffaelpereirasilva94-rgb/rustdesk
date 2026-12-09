@@ -150,6 +150,45 @@ extern "C" int mrdesk_staging_open(HANDLE* root, HANDLE* dir, HANDLE* file) {
 // retain its exclusive gate lease. No pre-existing directory/file is adopted.
 // On failure leave any new protected object for explicit recovery, not a
 // pathname-based recursive cleanup. No marker or MSI invocation here.
+// Worker-side streaming: create the same fixed, protected directory and
+// exclusive file BEFORE reading network bytes. No privileged access to a
+// user-controlled TEMP path. The caller must retain the exclusive gate.
+extern "C" int mrdesk_staging_begin(HANDLE* root_out, HANDLE* dir_out,
+    HANDLE* writer_out, wchar_t* path_out, unsigned int capacity) {
+    if (!root_out || !dir_out || !writer_out || !path_out || !capacity ||
+        root_out == dir_out || root_out == writer_out || dir_out == writer_out) return 1;
+    *root_out = *dir_out = *writer_out = INVALID_HANDLE_VALUE;
+    path_out[0] = 0;
+    std::wstring root;
+    if (!administrator() || !common_root(root)) return 1;
+    const std::wstring dir = root + L"\\MRDesk-UpdateStaging";
+    const std::wstring path = dir + L"\\MRDesk-Tecnico.msi";
+    if (path.size() >= capacity || path.size() >= MAX_PATH) return 1;
+    Handle r, d, writer;
+    BY_HANDLE_FILE_INFORMATION ri = {}, di = {}, wi = {};
+    if (!open_dir(root, FILE_READ_ATTRIBUTES, r, ri)) return 1;
+    SecurityMemory sd;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)", SDDL_REVISION_1,
+        &sd.value, nullptr)) return 1;
+    SECURITY_ATTRIBUTES sa = {sizeof(SECURITY_ATTRIBUTES), sd.value, FALSE};
+    if (!CreateDirectoryW(dir.c_str(), &sa)) return 2;
+    if (!open_dir(dir, FILE_READ_ATTRIBUTES | READ_CONTROL, d, di) ||
+        di.dwVolumeSerialNumber != ri.dwVolumeSerialNumber ||
+        !trusted_acl(d.value)) return 3;
+    writer.value = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+        0, &sa, CREATE_NEW, FILE_FLAG_OPEN_REPARSE_POINT |
+        FILE_FLAG_WRITE_THROUGH, nullptr);
+    if (!info(writer.value, false, wi) ||
+        wi.dwVolumeSerialNumber != di.dwVolumeSerialNumber ||
+        !trusted_acl(writer.value)) return 3;
+    for (size_t i = 0; i <= path.size(); ++i) path_out[i] = path.c_str()[i];
+    *root_out = r.release();
+    *dir_out = d.release();
+    *writer_out = writer.release();
+    return 0;
+}
+
 extern "C" int mrdesk_staging_prepare(HANDLE source, unsigned long long size,
     HANDLE* root_out, HANDLE* dir_out, HANDLE* file_out,
     wchar_t* path_out, unsigned int path_capacity) {
