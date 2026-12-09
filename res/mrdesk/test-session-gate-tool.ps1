@@ -35,6 +35,7 @@ function Start-TestChild([string]$Name, [string]$Argument) {
     $stderr = Join-Path $work "$Name.stderr.txt"
     $child = Start-Process -FilePath $Tool -ArgumentList $Argument -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr -WindowStyle Hidden
     $children.Add($child)
+    $null = $child.Handle
     return $child
 }
 function Wait-Marker($Child, [string]$Name, [string]$Marker) {
@@ -72,7 +73,8 @@ try {
     Invoke-Expect 'New shared session blocked by exclusive' @('--shared-try') 3
     Invoke-Expect 'Second exclusive blocked' @('--exclusive-try') 3
     $exclusive.WaitForExit()
-    if ($exclusive.ExitCode -ne 0) { throw 'Exclusive lease did not release normally.' }
+    Write-Host "EXCLUSIVE_EXIT_CODE=$($exclusive.ExitCode)"
+    if ($null -eq $exclusive.ExitCode -or $exclusive.ExitCode -ne 0) { throw 'Exclusive lease did not release normally.' }
     Invoke-Expect 'Shared allowed after normal release' @('--shared-try') 0
     $server = Start-TestChild 'participant' '--participant-serve'
     $deadline = [DateTime]::UtcNow.AddSeconds(5)
