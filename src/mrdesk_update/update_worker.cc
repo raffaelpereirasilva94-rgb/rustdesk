@@ -7,6 +7,7 @@
 #include <msiquery.h>
 #include <shlobj.h>
 #include <tlhelp32.h>
+#include <propidl.h>
 #include <array>
 #include <string>
 #include <cwchar>
@@ -299,7 +300,7 @@ extern "C" int mrdesk_worker_inspect_msi(HANDLE held, const wchar_t* requested_a
         SHGFP_TYPE_CURRENT, buffer))) return 3;
     const std::wstring path = std::wstring(buffer) + L"\\MRDesk-UpdateStaging\\MRDesk-Tecnico.msi";
     MsiHandle db;
-    if (MsiOpenDatabaseW(path.c_str(), MSIDBOPEN_READONLY, &db.h) != ERROR_SUCCESS) return 4;
+    if (MsiOpenDatabaseW(path.c_str(), nullptr, &db.h) != ERROR_SUCCESS) return 4;
     std::wstring name, upgrade, product, version, scope;
     if (!property(db.h, L"ProductName", name) || name != L"MRDesk" ||
         !property(db.h, L"UpgradeCode", upgrade) || _wcsicmp(upgrade.c_str(), upgrade_code) != 0 ||
