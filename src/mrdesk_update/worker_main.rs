@@ -32,6 +32,11 @@ extern "C" {
     fn mrdesk_worker_preflight(requested: *const u16, compiled: *const u16, runtime: i32,
         root: *mut *mut c_void, dir: *mut *mut c_void, file: *mut *mut c_void) -> i32;
     fn mrdesk_gate_unlock(file: *mut c_void);
+    fn mrdesk_recovery_stage_open(root: *mut Raw, dir: *mut Raw,
+        file: *mut Raw, path: *mut u16, capacity: u32) -> i32;
+    fn mrdesk_worker_recovery_identity(held: Raw, old_code: *const u16,
+        new_code: *const u16, old_version: *const u16,
+        new_version: *const u16, state: *mut u32) -> i32;
     fn mrdesk_worker_observe_pending(root: *mut Raw, dir: *mut Raw,
         file: *mut Raw, marker: *mut Raw, output: *mut u8,
         capacity: u32, written: *mut u32) -> i32;
@@ -126,6 +131,34 @@ fn observe_pending() -> ResultType<RecoveryObservation> {
     Ok(RecoveryObservation { record, _marker: marker, _gate: gate })
 }
 
+// Never create or overwrite staging during recovery. Authenticate the
+// existing file against the signed manifest before interpreting its contents.
+fn recovery_stage(manifest: &Manifest) -> ResultType<Stage> {
+    let (mut root, mut dir, mut raw) =
+        (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+    let mut path = [0u16; 260];
+    let status = unsafe { mrdesk_recovery_stage_open(&mut root, &mut dir,
+        &mut raw, path.as_mut_ptr(), path.len() as u32) };
+    if status != 0 { return Err(anyhow!("recovery MSI unavailable ({status})")); }
+    let (mut file, _dir, _root) = handles(root, dir, raw)?;
+    let end = path.iter().position(|&c| c == 0).filter(|&n| n > 0)
+        .ok_or_else(|| anyhow!("invalid recovery staging path"))?;
+    let path = PathBuf::from(OsString::from_wide(&path[..end]));
+    file_verify::verify_bytes(&mut file, manifest.size, &manifest.sha256, || Ok(()))?;
+    file.seek(SeekFrom::Start(0))?;
+    authenticode::verify(&path, &file)?;
+    Ok(Stage { file, _dir, _root, path })
+}
+
+fn recovery_identity(stage: &Stage, record: &recovery_record::RecoveryRecord) -> ResultType<u32> {
+    let mut state = 0u32;
+    let status = unsafe { mrdesk_worker_recovery_identity(stage.file.as_raw_handle(),
+        wide(&record.old_product).as_ptr(), wide(&record.new_product).as_ptr(),
+        wide(&record.old_version).as_ptr(), wide(&record.new_version).as_ptr(), &mut state) };
+    if status != 0 { return Err(anyhow!("recovery MSI identity rejected ({status})")); }
+    Ok(state)
+}
+
 // An ordinary blocked update may diagnose its pending predecessor but must
 // never silently continue to installation or clear a pending marker.
 fn diagnose_pending(key: &PublicKey) -> ResultType<()> {
@@ -142,8 +175,35 @@ fn diagnose_pending(key: &PublicKey) -> ResultType<()> {
     record.match_manifest(&manifest)?;
     println!("MRDESK_WORKER_RECOVERY_MANIFEST_MATCH");
     println!("MRDESK_WORKER_RECOVERY_TARGET={}", record.new_version);
-    // GUIDs and installed state still need independent package inspection.
-    // Neither this observation nor the matching manifest permits deletion.
+    if unsafe { mrdesk_worker_installer_idle() } != 0 {
+        return Err(anyhow!("recovery deferred: Windows Installer busy or unknown"));
+    }
+    let stage = recovery_stage(&manifest)?;
+    println!("MRDESK_WORKER_RECOVERY_MSI_AUTHENTICATED");
+    match recovery_identity(&stage, record)? {
+        1 => println!("MRDESK_WORKER_RECOVERY_PREVIOUS_PRODUCT_PRESENT"),
+        2 => {
+            println!("MRDESK_WORKER_RECOVERY_TARGET_REGISTERED");
+            let entries = read_payload_catalog(&stage)?;
+            let payload = verify_installed_payload(&entries)?;
+            service_preflight()?;
+            process_candidates()?;
+            let mut flags = 0u32;
+            let status = unsafe { mrdesk_worker_cached_actions(
+                wide(&record.new_version).as_ptr(), &mut flags) };
+            if status != 0 || flags != 0 ||
+                recovery_identity(&stage, record)? != 2 ||
+                unsafe { mrdesk_worker_installer_idle() } != 0 {
+                return Err(anyhow!("recovery final observations inconclusive"));
+            }
+            println!("MRDESK_WORKER_RECOVERY_PAYLOAD_MATCH_COUNT={}", payload.count);
+            println!("MRDESK_WORKER_RECOVERY_TARGET_OBSERVED");
+            // Retain the tree guards through the last observation.
+            // Never report transaction success or clear the marker yet.
+            drop(payload);
+        }
+        _ => println!("MRDESK_WORKER_RECOVERY_PRODUCT_STATE_UNKNOWN"),
+    }
     println!("MRDESK_WORKER_RECOVERY_REQUIRED");
     Ok(())
 }
