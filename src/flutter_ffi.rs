@@ -2771,6 +2771,9 @@ pub fn main_get_common(key: String) -> String {
         if key == "mrdesk-update-check" {
             return crate::mrdesk_update::check();
         }
+        if let Some(requested) = key.strip_prefix("mrdesk-update-ui-start:") {
+            return crate::mrdesk_update::ui_start(requested);
+        }
         if key == "mrdesk-update-ui-status" {
             return crate::mrdesk_update::ui_status();
         }
@@ -2863,7 +2866,8 @@ pub fn main_get_common_sync(key: String) -> SyncReturn<String> {
     // Metadata verification performs blocking network requests. Keep this key on
     // the asynchronous FFI path to avoid blocking the calling Flutter isolate.
     if key.starts_with("verified-download-url-") || key == "mrdesk-update-check"
-        || key == "mrdesk-update-session-snapshot" || key == "mrdesk-update-ui-status" {
+        || key == "mrdesk-update-session-snapshot" || key == "mrdesk-update-ui-status"
+        || key.starts_with("mrdesk-update-ui-start:") {
         return SyncReturn("error:unsupported".to_owned());
     }
     SyncReturn(main_get_common(key))
