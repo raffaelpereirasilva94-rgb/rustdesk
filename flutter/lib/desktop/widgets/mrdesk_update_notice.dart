@@ -56,28 +56,122 @@ Future<MrDeskUpdateResult> checkMrDeskUpdate() {
 
 // Readiness is informational: the existing Worker probe does not obtain
 // an exclusive installation lease. Do not enable installation from it.
-Future<String> _workerReadiness() async {
+class _WorkerReadiness {
+  const _WorkerReadiness(this.message, {this.canRequest = false});
+  final String message;
+  final bool canRequest;
+}
+
+Future<_WorkerReadiness> _workerReadiness() async {
   try {
     final raw = await bind.mainGetCommon(key: 'mrdesk-update-ui-status')
         .timeout(const Duration(seconds: 20));
     final value = jsonDecode(raw) as Map<String, dynamic>;
     switch (value['worker']) {
       case 'worker_verified':
-        return 'Worker assinado verificado.';
+        return _WorkerReadiness('Worker assinado verificado.',
+            canRequest: value['handoff'] == 'available');
       case 'outside_lab':
-        return 'Instalação restrita ao ambiente de homologação.';
+        return const _WorkerReadiness('Instalação restrita ao ambiente de homologação.');
       case 'worker_unavailable':
-        return 'Worker ausente ou assinatura não confirmada.';
+        return const _WorkerReadiness('Worker ausente ou assinatura não confirmada.');
       case 'unconfigured':
-        return 'Canal de instalação ainda não configurado.';
+        return const _WorkerReadiness('Canal de instalação ainda não configurado.');
       case 'unsupported':
-        return 'Disponível somente para o Técnico instalado.';
+        return const _WorkerReadiness('Disponível somente para o Técnico instalado.');
       default:
-        return 'Não foi possível verificar o Worker.';
+        return const _WorkerReadiness('Não foi possível verificar o Worker.');
     }
   } catch (_) {
-    return 'Não foi possível verificar o Worker.';
+    return const _WorkerReadiness('Não foi possível verificar o Worker.');
   }
+}
+
+bool _requestingUpdate = false;
+
+Future<void> _confirmUpdateHandoff(BuildContext context, String version) async {
+  if (_requestingUpdate) return;
+  _requestingUpdate = true;
+  try {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Atualizar agora?'),
+        content: Text('MRDesk $version\n\n'
+            'Finalize os atendimentos antes de continuar. '
+            'Autorize a atualização no Windows e siga as instruções '
+            'da janela independente do atualizador.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('Cancelar')),
+          FilledButton(onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('Continuar')),
+        ],
+      ),
+    );
+    if (confirmed != true || !context.mounted) return;
+    final status = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => _UpdateHandoffDialog(version: version),
+    );
+    if (!context.mounted) return;
+    final message = switch (status) {
+      'handoff_started' => 'Solicitação iniciada. Siga as instruções do atualizador independente. Nenhuma instalação foi confirmada.',
+      'cancelled' => 'Autorização cancelada.',
+      'blocked' => 'Não foi possível confirmar que todos os atendimentos foram encerrados.',
+      'busy' => 'Já existe uma solicitação em andamento.',
+      'unavailable' => 'Atualização indisponível neste ambiente.',
+      _ => 'Não foi possível confirmar a solicitação. Verifique o atualizador antes de tentar novamente.',
+    };
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Atualização do MRDesk'),
+        content: Text(message),
+        actions: [TextButton(onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('Fechar'))],
+      ),
+    );
+  } finally {
+    _requestingUpdate = false;
+  }
+}
+
+class _UpdateHandoffDialog extends StatefulWidget {
+  const _UpdateHandoffDialog({required this.version});
+  final String version;
+  @override
+  State<_UpdateHandoffDialog> createState() => _UpdateHandoffDialogState();
+}
+
+class _UpdateHandoffDialogState extends State<_UpdateHandoffDialog> {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
+      String status = 'error';
+      try {
+        final raw = await bind.mainGetCommon(key: 'mrdesk-update-ui-start:' + widget.version);
+        final value = jsonDecode(raw) as Map<String, dynamic>;
+        status = value['status'] as String? ?? 'error';
+      } catch (_) {}
+      if (mounted) Navigator.of(context).pop(status);
+    });
+  }
+  @override
+  Widget build(BuildContext context) => const PopScope(
+    canPop: false,
+    child: AlertDialog(
+      title: Text('Preparando atualização'),
+      content: Column(mainAxisSize: MainAxisSize.min, children: [
+        LinearProgressIndicator(),
+        SizedBox(height: 16),
+        Text('Verificando atendimentos e autorização do Windows...'),
+      ]),
+    ),
+  );
 }
 
 Future<void> showMrDeskUpdateDetails(BuildContext context,
@@ -115,14 +209,19 @@ Future<void> showMrDeskUpdateDetails(BuildContext context,
                 const SizedBox(height: 6),
                 Text('Instalação', style: Theme.of(dialogContext).textTheme.titleSmall),
                 const SizedBox(height: 8),
-                FutureBuilder<String>(
+                FutureBuilder<_WorkerReadiness>(
                   future: readiness,
                   builder: (_, snapshot) => snapshot.hasData
-                      ? Text(snapshot.data!)
+                      ? Text(snapshot.data!.message)
                       : const LinearProgressIndicator(),
                 ),
                 const SizedBox(height: 8),
-                const Text('Instalação pela interface indisponível nesta versão.'),
+                FutureBuilder<_WorkerReadiness>(
+                  future: readiness,
+                  builder: (_, snapshot) => Text(snapshot.data?.canRequest == true
+                      ? 'Disponível para homologação.'
+                      : 'Instalação indisponível neste ambiente.'),
+                ),
               ],
             ],
           ),
@@ -135,8 +234,17 @@ Future<void> showMrDeskUpdateDetails(BuildContext context,
         ),
         TextButton(onPressed: () => Navigator.of(dialogContext).pop(),
             child: const Text('Fechar')),
+        if (readiness != null)
+          FutureBuilder<_WorkerReadiness>(
+            future: readiness,
+            builder: (_, snapshot) => FilledButton(
+              onPressed: snapshot.data?.canRequest == true
+                  ? () => _confirmUpdateHandoff(dialogContext, result.latest) : null,
+              child: const Text('Atualizar agora'),
+            ),
+          ),
         if (result.status == 'available' && !downloadVerified)
-          FilledButton(
+          OutlinedButton(
             onPressed: () {
               Navigator.of(dialogContext).pop();
               if (context.mounted) {
