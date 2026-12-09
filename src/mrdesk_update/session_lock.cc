@@ -212,6 +212,32 @@ extern "C" void mrdesk_gate_unlock(HANDLE file) {
     UnlockFileEx(file, 0, 1, 0, &offset);
 }
 
+// Admission callers must own the root, directory and file handles returned
+// by mrdesk_gate_open throughout this call and throughout the resulting lease.
+// Check the fixed marker only AFTER taking the range lock. An installer must
+// create its marker while holding the exclusive lease, before invoking MSI.
+// Unknown state fails closed. Raw try_lock remains for isolated fixture tests
+// and future explicitly elevated recovery (not an installation permit).
+extern "C" int mrdesk_gate_try_admission(HANDLE file, int exclusive) {
+    const int result = mrdesk_gate_try_lock(file, exclusive);
+    if (result != 0) return result;
+    std::wstring root, dir, lock_path;
+    if (paths(root, dir, lock_path)) {
+        const std::wstring pending = dir + L"\\install.pending";
+        Handle marker;
+        marker.value = CreateFileW(pending.c_str(), FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+            OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT |
+            FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (marker.value == INVALID_HANDLE_VALUE &&
+            GetLastError() == ERROR_FILE_NOT_FOUND) return 0;
+        // A present object (including a directory or reparse point), access
+        // denied, or any ambiguous result is never treated as absence.
+    }
+    mrdesk_gate_unlock(file);
+    return 3;
+}
+
 namespace {
 // Diagnostic protocol only. A local process may deny availability, but no
 // response grants an installation permit. Each reply contains the identity of
@@ -224,14 +250,14 @@ struct GateReply {
 };
 
 std::wstring participant_pipe(DWORD pid) {
-    return L"\\\\.\\pipe\\MRDesk-UpdateGate-v1-" + std::to_wstring(pid);
+    return L"\\\\.\\pipe\\MRDesk-UpdateGate-v2-" + std::to_wstring(pid);
 }
 
 bool gate_reply(Handle& root, Handle& dir, Handle& file, GateReply& reply) {
     if (mrdesk_gate_open(&root.value, &dir.value, &file.value) != 0) return false;
     BY_HANDLE_FILE_INFORMATION metadata = {};
     if (!GetFileInformationByHandle(file.value, &metadata)) return false;
-    reply = {1, metadata.dwVolumeSerialNumber, metadata.nFileIndexHigh,
+    reply = {2, metadata.dwVolumeSerialNumber, metadata.nFileIndexHigh,
         metadata.nFileIndexLow};
     return true;
 }
@@ -359,9 +385,13 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     }
     if (reserve || shared || exclusive_try || shared_try) {
-        const int result = mrdesk_gate_try_lock(file, reserve || exclusive_try ? 1 : 0);
+        const int result = mrdesk_gate_try_admission(file, reserve || exclusive_try ? 1 : 0);
         if (result != 0) {
             CloseHandle(file); CloseHandle(dir); CloseHandle(root);
+            if (result == 3) {
+                std::fwprintf(stderr, L"MRDESK_GATE_PENDING_BLOCKED\n");
+                return 4;
+            }
             std::fwprintf(stderr, L"MRDESK_GATE_RESERVATION_BLOCKED\n");
             return result == 1 ? 3 : 1;
         }
