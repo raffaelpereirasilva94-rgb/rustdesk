@@ -116,6 +116,21 @@ pub(crate) fn session_lease() -> ResultType<Option<Lease>> {
     }
 }
 
+// Internal exclusive lease for privileged staging/installation work.
+// A diagnostic probe never substitutes for this held reservation.
+pub(super) struct ExclusiveLease { _lease: Lease }
+
+pub(super) fn exclusive_lease() -> ResultType<ExclusiveLease> {
+    if !enabled() || !super::installed_technician() {
+        return Err(anyhow!("exclusive update gate not enabled"));
+    }
+    match try_gate(true)? {
+        Attempt::Acquired(lease) => Ok(ExclusiveLease { _lease: lease }),
+        Attempt::Busy => Err(anyhow!("active session or update reservation")),
+        Attempt::Pending => Err(anyhow!("update recovery pending")),
+    }
+}
+
 // Diagnostic probe only, deliberately releases immediately. Never authorize
 // installation from the result. A future elevated handoff must retain its
 // own exclusive lease across the entire installation and recovery.
