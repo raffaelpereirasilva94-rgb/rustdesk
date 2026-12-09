@@ -1,8 +1,9 @@
-// MRDesk: protected staging read guard. No creation, ACL repair, MSI launch
-// or installation authorization. The lab entry point is compiled separately.
+// MRDesk: protected staging read guard and exclusive new-file preparation.
+// No ACL repair, MSI launch or installation authorization.
 #include <windows.h>
 #include <shlobj.h>
 #include <aclapi.h>
+#include <sddl.h>
 #include <string>
 #include <cwchar>
 #include <cstdio>
@@ -138,6 +139,80 @@ extern "C" int mrdesk_staging_open(HANDLE* root, HANDLE* dir, HANDLE* file) {
     *root = r.release();
     *dir = d.release();
     *file = f.release();
+    return 0;
+}
+
+// Internal elevated preparation: accepts only a held source handle, never a
+// user-selected destination. The Rust caller must verify signed metadata and
+// retain its exclusive gate lease. No pre-existing directory/file is adopted.
+// On failure leave any new protected object for explicit recovery, not a
+// pathname-based recursive cleanup. No marker or MSI invocation here.
+extern "C" int mrdesk_staging_prepare(HANDLE source, unsigned long long size,
+    HANDLE* root_out, HANDLE* dir_out, HANDLE* file_out,
+    wchar_t* path_out, unsigned int path_capacity) {
+    if (!root_out || !dir_out || !file_out || !path_out || !path_capacity ||
+        root_out == dir_out || root_out == file_out || dir_out == file_out)
+        return 1;
+    *root_out = *dir_out = *file_out = INVALID_HANDLE_VALUE;
+    path_out[0] = 0;
+    std::wstring root;
+    BY_HANDLE_FILE_INFORMATION source_info = {};
+    LARGE_INTEGER length = {}, zero = {};
+    if (!administrator() || !common_root(root) ||
+        !size || size > 500ULL * 1024 * 1024 ||
+        !info(source, false, source_info) || !GetFileSizeEx(source, &length) ||
+        length.QuadPart < 0 || static_cast<unsigned long long>(length.QuadPart) != size ||
+        !SetFilePointerEx(source, zero, nullptr, FILE_BEGIN)) return 1;
+    const std::wstring dir = root + L"\\MRDesk-UpdateStaging";
+    const std::wstring path = dir + L"\\MRDesk-Tecnico.msi";
+    if (path.size() >= path_capacity || path.size() >= MAX_PATH) return 1;
+    Handle r, d, writer;
+    BY_HANDLE_FILE_INFORMATION ri = {}, di = {}, wi = {};
+    if (!open_dir(root, FILE_READ_ATTRIBUTES, r, ri)) return 1;
+    SecurityMemory sd;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)", SDDL_REVISION_1,
+        &sd.value, nullptr)) return 1;
+    SECURITY_ATTRIBUTES sa = {sizeof(SECURITY_ATTRIBUTES), sd.value, FALSE};
+    if (!CreateDirectoryW(dir.c_str(), &sa)) return 2;
+    if (!open_dir(dir, FILE_READ_ATTRIBUTES | READ_CONTROL, d, di) ||
+        di.dwVolumeSerialNumber != ri.dwVolumeSerialNumber ||
+        !trusted_acl(d.value)) return 3;
+    writer.value = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+        0, &sa, CREATE_NEW, FILE_FLAG_OPEN_REPARSE_POINT |
+        FILE_FLAG_WRITE_THROUGH, nullptr);
+    if (!info(writer.value, false, wi) ||
+        wi.dwVolumeSerialNumber != di.dwVolumeSerialNumber ||
+        !trusted_acl(writer.value)) return 3;
+    unsigned char buffer[64 * 1024];
+    unsigned long long remaining = size;
+    while (remaining) {
+        const DWORD want = remaining < sizeof(buffer) ?
+            static_cast<DWORD>(remaining) : static_cast<DWORD>(sizeof(buffer));
+        DWORD got = 0, written = 0;
+        if (!ReadFile(source, buffer, want, &got, nullptr) || !got || got > want ||
+            !WriteFile(writer.value, buffer, got, &written, nullptr) || written != got)
+            return 3;
+        remaining -= got;
+    }
+    DWORD extra = 0;
+    if (!ReadFile(source, buffer, 1, &extra, nullptr) || extra ||
+        !FlushFileBuffers(writer.value)) return 3;
+    CloseHandle(writer.release());
+    // Only SYSTEM/administrators can modify the pinned protected directory.
+    // Reopen read-only and reject a different identity before handing off.
+    Handle protected_root, protected_dir, protected_file;
+    BY_HANDLE_FILE_INFORMATION fi = {}, final_dir = {}, final_root = {};
+    if (!open_staging(L"MRDesk-UpdateStaging", L"MRDesk-Tecnico.msi",
+            protected_root, protected_dir, protected_file) ||
+        !info(protected_file.value, false, fi) || !same_id(wi, fi) ||
+        !info(protected_dir.value, true, final_dir) || !same_id(di, final_dir) ||
+        !info(protected_root.value, true, final_root) || !same_id(ri, final_root))
+        return 3;
+    for (size_t i = 0; i <= path.size(); ++i) path_out[i] = path.c_str()[i];
+    *root_out = protected_root.release();
+    *dir_out = protected_dir.release();
+    *file_out = protected_file.release();
     return 0;
 }
 
