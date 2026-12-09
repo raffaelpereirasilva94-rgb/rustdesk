@@ -693,6 +693,16 @@ fn run() -> ResultType<Outcome> {
     // Old MSI can run during RemoveExistingProducts. Reject before any download.
     cached_package_preflight()?;
     if !runtime {
+        // The prior successful runtime cannot remove its own executable.
+        // Under normal exclusive admission (no pending marker), the newly
+        // installed authenticated worker can remove the signed old copy.
+        if unsafe { mrdesk_worker_transaction_lab() } == 1 {
+            let cleanup = unsafe { mrdesk_worker_cleanup_runtime(
+                _gate._root.as_raw_handle(), _gate._dir.as_raw_handle()) };
+            if cleanup != 0 {
+                return Err(anyhow!("previous runtime housekeeping unresolved ({cleanup})"));
+            }
+        }
         let code = unsafe { mrdesk_worker_handoff(wide(&args[1]).as_ptr()) };
         if code != 0 { return Err(anyhow!("protected worker handoff rejected ({code})")); }
         return Ok(Outcome::HandoffStarted);
