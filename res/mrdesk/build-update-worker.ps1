@@ -40,18 +40,18 @@ if ($Homologation) {
     $Definitions += '#define MRDESK_UPDATE_WORKER_HOMOLOGATION 1'
 }
 [IO.File]::WriteAllLines($Header, [string[]]$Definitions, [Text.Encoding]::ASCII)
-$Files = @('update_worker.cc','elevation.cc','session_lock.cc','authenticode.cc') |
+$Files = @('update_worker.cc','elevation.cc','session_lock.cc','authenticode.cc','staging.cc') |
     ForEach-Object { Join-Path $Source $_ }
 foreach ($File in $Files) {
     if (-not (Test-Path -LiteralPath $File -PathType Leaf)) { throw "Missing source: $File" }
 }
 Push-Location $Build
 try {
-    $Args = @('/nologo','/EHsc','/W4','/O2','/MT','/std:c++17',"/FI$Header") +
+    $CompilerArgs = @('/nologo','/EHsc','/W4','/O2','/MT','/std:c++17',"/FI$Header") +
         @($Files) + @('/Fe:MRDesk-UpdateWorker.exe','/link',
         '/DEPENDENTLOADFLAG:0x800','/DYNAMICBASE','/NXCOMPAT',
         'Advapi32.lib','Shell32.lib','Wintrust.lib','Crypt32.lib','Msi.lib')
-    & $Compiler @Args
+    & $Compiler @CompilerArgs
     if ($LASTEXITCODE -ne 0) { throw 'Worker build failed.' }
     $Built = Join-Path $Build 'MRDesk-UpdateWorker.exe'
     if (-not (Test-Path -LiteralPath $Built -PathType Leaf)) { throw 'Worker missing.' }
