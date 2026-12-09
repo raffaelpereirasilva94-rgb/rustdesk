@@ -580,6 +580,122 @@ bool InstallPending::complete_live_success() {
 }
 }
 
+#ifdef MRDESK_WORKER_RUST_BRIDGE
+namespace {
+bool named_object(const std::wstring& path, bool directory,
+    const BY_HANDLE_FILE_INFORMATION& expected) {
+    Handle named;
+    named.value = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT |
+            (directory ? FILE_FLAG_BACKUP_SEMANTICS : 0), nullptr);
+    BY_HANDLE_FILE_INFORMATION current = {};
+    return info(named.value, directory, current) && same_id(current, expected);
+}
+
+bool only_expected_child(const std::wstring& dir, const wchar_t* leaf) {
+    WIN32_FIND_DATAW data = {};
+    HANDLE search = FindFirstFileW((dir + L"\\*").c_str(), &data);
+    if (search == INVALID_HANDLE_VALUE) return false;
+    unsigned count = 0;
+    bool valid = true;
+    do {
+        if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0)
+            continue;
+        if (_wcsicmp(data.cFileName, leaf) != 0 ||
+            (data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+            ++count != 1) { valid = false; break; }
+    } while (FindNextFileW(search, &data));
+    const DWORD end = GetLastError();
+    FindClose(search);
+    return valid && count == 1 && end == ERROR_NO_MORE_FILES;
+}
+
+bool absent_object(const std::wstring& path) {
+    Handle probe;
+    probe.value = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    return probe.value == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND;
+}
+
+bool delete_handle(HANDLE h) {
+    FILE_DISPOSITION_INFO disposition = {};
+    disposition.DeleteFile = TRUE;
+    return SetFileInformationByHandle(h, FileDispositionInfo,
+        &disposition, sizeof(disposition)) != FALSE;
+}
+
+// The caller retains the exclusive Gate, the independently authenticated
+// artifact and the ProgramData root. Only the two fixed wrappers below
+// select a directory/leaf. Consumes dir and file on every return.
+// 0 = file and directory absent; 1 = refused/no confirmed removal;
+// 2 = file removed, directory cleanup incomplete. No recursive deletion.
+int cleanup_artifact(HANDLE gate_root, HANDLE gate_dir, HANDLE held_root,
+    HANDLE owned_dir, HANDLE owned_file, const wchar_t* name, const wchar_t* leaf) {
+    Handle dir, file;
+    dir.value = owned_dir;
+    file.value = owned_file;
+    std::wstring root;
+    BY_HANDLE_FILE_INFORMATION ri = {}, di = {}, fi = {}, observed = {};
+    if (!administrator() || mrdesk::pending_status(gate_root, gate_dir) != mrdesk::PendingStatus::absent ||
+        !common_root(root) || !info(held_root, true, ri) || !info(dir.value, true, di) ||
+        !info(file.value, false, fi) || !info(gate_root, true, observed) ||
+        !same_id(ri, observed) || ri.dwVolumeSerialNumber != di.dwVolumeSerialNumber ||
+        di.dwVolumeSerialNumber != fi.dwVolumeSerialNumber ||
+        !trusted_acl(dir.value) || !trusted_acl(file.value)) return 1;
+    const std::wstring directory = root + L"\\" + name;
+    const std::wstring path = directory + L"\\" + leaf;
+    if (!named_object(directory, true, di) || !named_object(path, false, fi) ||
+        !only_expected_child(directory, leaf)) return 1;
+
+    Handle file_anchor, dir_anchor;
+    file_anchor.value = ReOpenFile(file.value, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
+    dir_anchor.value = ReOpenFile(dir.value, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_BACKUP_SEMANTICS);
+    if (!info(file_anchor.value, false, observed) || !same_id(fi, observed) ||
+        !info(dir_anchor.value, true, observed) || !same_id(di, observed)) return 1;
+    CloseHandle(file.release());
+    Handle removal;
+    removal.value = ReOpenFile(file_anchor.value, DELETE | READ_CONTROL, 0, 0);
+    if (!info(removal.value, false, observed) || !same_id(fi, observed) ||
+        !trusted_acl(removal.value) || !named_object(path, false, fi) ||
+        mrdesk::pending_status(gate_root, gate_dir) != mrdesk::PendingStatus::absent ||
+        !delete_handle(removal.value)) return 1;
+    CloseHandle(removal.release());
+    CloseHandle(file_anchor.release());
+    if (!absent_object(path)) return 1;
+
+    // No directory removal until the known file is absent. NTFS refuses
+    // deletion of a nonempty directory; never remove any remaining child.
+    CloseHandle(dir.release());
+    Handle remove_dir;
+    remove_dir.value = ReOpenFile(dir_anchor.value, DELETE | READ_CONTROL, 0,
+        FILE_FLAG_BACKUP_SEMANTICS);
+    if (!info(remove_dir.value, true, observed) || !same_id(di, observed) ||
+        !trusted_acl(remove_dir.value) || !named_object(directory, true, di) ||
+        mrdesk::pending_status(gate_root, gate_dir) != mrdesk::PendingStatus::absent ||
+        !delete_handle(remove_dir.value)) return 2;
+    CloseHandle(remove_dir.release());
+    CloseHandle(dir_anchor.release());
+    return absent_object(directory) ? 0 : 2;
+}
+}
+
+extern "C" int mrdesk_cleanup_verified_stage(HANDLE gate_root, HANDLE gate_dir,
+    HANDLE root, HANDLE dir, HANDLE file) {
+    return cleanup_artifact(gate_root, gate_dir, root, dir, file,
+        L"MRDesk-UpdateStaging", L"MRDesk-Tecnico.msi");
+}
+
+extern "C" int mrdesk_cleanup_verified_runtime(HANDLE gate_root, HANDLE gate_dir,
+    HANDLE root, HANDLE dir, HANDLE file) {
+    return cleanup_artifact(gate_root, gate_dir, root, dir, file,
+        L"MRDesk-UpdateWorkerRun", L"MRDesk-UpdateWorker.exe");
+}
+#endif
+
 #ifdef MRDESK_STAGING_TOOL
 int wmain(int argc, wchar_t** argv) {
     if (argc != 3 || wcscmp(argv[1], L"--check-lab") != 0 ||
