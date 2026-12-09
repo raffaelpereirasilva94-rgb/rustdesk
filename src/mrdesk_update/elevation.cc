@@ -164,7 +164,7 @@ extern "C" int mrdesk_elevate_worker(const wchar_t* version,
     if (!open_signed_worker(expected_signer, files)) return 1;
     // Only a canonical numeric version crosses the privilege boundary.
     // The eventual worker must independently fetch/verify the signed release.
-    const std::wstring args = std::wstring(L"--mrdesk-update-version ") + version;
+    const std::wstring args = std::wstring(L"--mrdesk-ui-version ") + version;
     SHELLEXECUTEINFOW launch = {};
     launch.cbSize = sizeof(launch);
     launch.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
@@ -354,7 +354,7 @@ extern "C" int mrdesk_cleanup_old_runtime(HANDLE gate_root, HANDLE gate_dir,
 // byte-range locks are not transferred to the child. No transaction marker,
 // service stop or installer action is permitted during this handoff.
 extern "C" int mrdesk_launch_worker_runtime(const wchar_t* requested,
-    const unsigned char* signer) {
+    const unsigned char* signer, int interactive) {
     if (!version_arg(requested) || !signer) return 1;
     Handle root, dir, file;
     wchar_t path[MAX_PATH] = {};
@@ -381,7 +381,8 @@ extern "C" int mrdesk_launch_worker_runtime(const wchar_t* requested,
     const auto slash = executable.find_last_of(L'\\');
     if (slash == std::wstring::npos) return 3;
     const std::wstring directory = executable.substr(0, slash);
-    std::wstring args = L"\"" + executable + L"\" --mrdesk-runtime-version " +
+    std::wstring args = L"\"" + executable + (interactive == 1 ?
+        L"\" --mrdesk-runtime-ui-version " : L"\" --mrdesk-runtime-version ") +
         requested + L" " + std::to_wstring(
             static_cast<unsigned long long>(reinterpret_cast<ULONG_PTR>(parent.h)));
     STARTUPINFOEXW startup = {};
