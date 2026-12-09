@@ -410,6 +410,36 @@ extern "C" int mrdesk_worker_legacy_actions(HANDLE held, unsigned* flags) {
     return 0;
 }
 
+// Read only the exact catalog stream from the already authenticated MSI.
+// Caller holds the verified stage and gate throughout. No extraction to disk,
+// custom action, installation or untrusted external catalog.
+extern "C" int mrdesk_worker_payload_catalog(HANDLE held, unsigned char* output,
+    unsigned capacity, unsigned* written) {
+    if (!output || !written || !capacity || capacity > 1024u * 1024u || !elevated())
+        return 1;
+    *written = 0;
+    Handle root, dir, file;
+    if (mrdesk_staging_open(&root.h, &dir.h, &file.h) != 0 ||
+        !same_regular_file(held, file.h)) return 2;
+    wchar_t buffer[MAX_PATH] = {};
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_COMMON_APPDATA, nullptr,
+        SHGFP_TYPE_CURRENT, buffer))) return 2;
+    const std::wstring path = std::wstring(buffer) + L"\\MRDesk-UpdateStaging\\MRDesk-Tecnico.msi";
+    MsiHandle db, view, row, extra;
+    if (MsiOpenDatabaseW(path.c_str(), nullptr, &db.h) != ERROR_SUCCESS ||
+        MsiDatabaseOpenViewW(db.h,
+            L"SELECT `Data` FROM `Binary` WHERE `Name` = 'MRDeskPayloadCatalog'",
+            &view.h) != ERROR_SUCCESS || MsiViewExecute(view.h, 0) != ERROR_SUCCESS ||
+        MsiViewFetch(view.h, &row.h) != ERROR_SUCCESS) return 3;
+    DWORD size = MsiRecordDataSize(row.h, 1);
+    if (!size || size > capacity) return 4;
+    DWORD count = size;
+    if (MsiRecordReadStream(row.h, 1, reinterpret_cast<char*>(output), &count) != ERROR_SUCCESS ||
+        count != size || MsiViewFetch(view.h, &extra.h) != ERROR_NO_MORE_ITEMS) return 4;
+    *written = count;
+    return 0;
+}
+
 extern "C" int mrdesk_open_cached_package(const wchar_t*, HANDLE*, HANDLE*, HANDLE*);
 
 // Inspect the *old* MSI registered by Windows Installer. MajorUpgrade can
