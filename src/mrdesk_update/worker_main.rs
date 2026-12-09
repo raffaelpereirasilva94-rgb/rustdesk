@@ -16,7 +16,7 @@ use std::{
     ffi::{c_void, OsString},
     fs::File,
     io::{Read, Seek, SeekFrom},
-    os::windows::{ffi::{OsStringExt, OsStrExt}, io::{AsRawHandle, FromRawHandle}},
+    os::windows::{ffi::{OsStringExt, OsStrExt}, io::{AsRawHandle, FromRawHandle, IntoRawHandle}},
     path::PathBuf,
     time::Duration,
 };
@@ -37,6 +37,10 @@ extern "C" {
     fn mrdesk_worker_recovery_identity(held: Raw, old_code: *const u16,
         new_code: *const u16, old_version: *const u16,
         new_version: *const u16, state: *mut u32) -> i32;
+    fn mrdesk_worker_finish_recovery(gate_root: Raw, gate_dir: Raw,
+        observed: Raw, held_stage: Raw, old_product: *const u16,
+        new_product: *const u16, old_version: *const u16, new_version: *const u16,
+        size: u64, hash: *const u8) -> i32;
     fn mrdesk_worker_observe_pending(root: *mut Raw, dir: *mut Raw,
         file: *mut Raw, marker: *mut Raw, output: *mut u8,
         capacity: u32, written: *mut u32) -> i32;
@@ -159,9 +163,54 @@ fn recovery_identity(stage: &Stage, record: &recovery_record::RecoveryRecord) ->
     Ok(state)
 }
 
+// Evidence must remain owned by a single transaction: the protected
+// installed tree and authenticated stage are dropped before the Gate.
+struct VerifiedRecovery {
+    _payload: VerifiedPayload,
+    stage: Stage,
+    manifest: Manifest,
+    observation: RecoveryObservation,
+}
+
+impl VerifiedRecovery {
+    // Not invoked by the diagnostic entry point. Before activation this
+    // boundary requires consolidated build and recovery homologation.
+    #[allow(dead_code)]
+    fn finish(self) -> ResultType<()> {
+        let Self { _payload, mut stage, manifest, observation } = self;
+        let RecoveryObservation { record, _marker, _gate } = observation;
+        record.match_manifest(&manifest)?;
+        let hash = digest_bytes(&manifest.sha256)?;
+        // Revalidate the held stage immediately before finalization.
+        file_verify::verify_bytes(&mut stage.file, manifest.size, &manifest.sha256, || Ok(()))?;
+        stage.file.seek(SeekFrom::Start(0))?;
+        authenticode::verify(&stage.path, &stage.file)?;
+        if recovery_identity(&stage, &record)? != 2 {
+            return Err(anyhow!("recovery target identity no longer matches"));
+        }
+        let (old, new, before, after) = (wide(&record.old_product), wide(&record.new_product),
+            wide(&record.old_version), wide(&record.new_version));
+        // Native code consumes this exact marker on every return. No
+        // raw path crosses the interface. Do not close it twice in Rust.
+        let status = unsafe { mrdesk_worker_finish_recovery(_gate._root.as_raw_handle(),
+            _gate._dir.as_raw_handle(), _marker.into_raw_handle(), stage.file.as_raw_handle(),
+            old.as_ptr(), new.as_ptr(), before.as_ptr(), after.as_ptr(),
+            manifest.size, hash.as_ptr()) };
+        // Keep the protected tree and stage live through the last native
+        // observation. Explicit destruction preserves Gate-last ordering.
+        drop(_payload);
+        drop(stage);
+        drop(_gate);
+        if status != 0 {
+            return Err(anyhow!("recovery finalization rejected or unconfirmed ({status})"));
+        }
+        Ok(())
+    }
+}
+
 // An ordinary blocked update may diagnose its pending predecessor but must
 // never silently continue to installation or clear a pending marker.
-fn diagnose_pending(key: &PublicKey) -> ResultType<()> {
+fn inspect_pending(key: &PublicKey) -> ResultType<Option<VerifiedRecovery>> {
     let observation = observe_pending()?;
     let record = &observation.record;
     let url = format!("{RELEASE_BASE}download/{}/{MANIFEST}",
@@ -198,12 +247,21 @@ fn diagnose_pending(key: &PublicKey) -> ResultType<()> {
             }
             println!("MRDESK_WORKER_RECOVERY_PAYLOAD_MATCH_COUNT={}", payload.count);
             println!("MRDESK_WORKER_RECOVERY_TARGET_OBSERVED");
-            // Retain the tree guards through the last observation.
-            // Never report transaction success or clear the marker yet.
-            drop(payload);
+            return Ok(Some(VerifiedRecovery { _payload: payload,
+                stage, manifest, observation }));
         }
         _ => println!("MRDESK_WORKER_RECOVERY_PRODUCT_STATE_UNKNOWN"),
     }
+    Ok(None)
+}
+
+fn diagnose_pending(key: &PublicKey) -> ResultType<()> {
+    // Diagnostic only: discard the evidence without calling finish.
+    let evidence = inspect_pending(key)?;
+    if evidence.is_some() {
+        println!("MRDESK_WORKER_RECOVERY_EVIDENCE_OBSERVED");
+    }
+    drop(evidence);
     println!("MRDESK_WORKER_RECOVERY_REQUIRED");
     Ok(())
 }
