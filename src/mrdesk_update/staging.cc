@@ -189,7 +189,9 @@ extern "C" int mrdesk_staging_begin(HANDLE* root_out, HANDLE* dir_out,
     return 0;
 }
 
-extern "C" int mrdesk_staging_prepare(HANDLE source, unsigned long long size,
+namespace {
+int prepare_protected_copy(const wchar_t* directory, const wchar_t* filename,
+    HANDLE source, unsigned long long size,
     HANDLE* root_out, HANDLE* dir_out, HANDLE* file_out,
     wchar_t* path_out, unsigned int path_capacity) {
     if (!root_out || !dir_out || !file_out || !path_out || !path_capacity ||
@@ -205,8 +207,8 @@ extern "C" int mrdesk_staging_prepare(HANDLE source, unsigned long long size,
         !info(source, false, source_info) || !GetFileSizeEx(source, &length) ||
         length.QuadPart < 0 || static_cast<unsigned long long>(length.QuadPart) != size ||
         !SetFilePointerEx(source, zero, nullptr, FILE_BEGIN)) return 1;
-    const std::wstring dir = root + L"\\MRDesk-UpdateStaging";
-    const std::wstring path = dir + L"\\MRDesk-Tecnico.msi";
+    const std::wstring dir = root + L"\\" + directory;
+    const std::wstring path = dir + L"\\" + filename;
     if (path.size() >= path_capacity || path.size() >= MAX_PATH) return 1;
     Handle r, d, writer;
     BY_HANDLE_FILE_INFORMATION ri = {}, di = {}, wi = {};
@@ -245,7 +247,7 @@ extern "C" int mrdesk_staging_prepare(HANDLE source, unsigned long long size,
     // Reopen read-only and reject a different identity before handing off.
     Handle protected_root, protected_dir, protected_file;
     BY_HANDLE_FILE_INFORMATION fi = {}, final_dir = {}, final_root = {};
-    if (!open_staging(L"MRDesk-UpdateStaging", L"MRDesk-Tecnico.msi",
+    if (!open_staging(directory, filename,
             protected_root, protected_dir, protected_file) ||
         !info(protected_file.value, false, fi) || !same_id(wi, fi) ||
         !info(protected_dir.value, true, final_dir) || !same_id(di, final_dir) ||
@@ -255,6 +257,49 @@ extern "C" int mrdesk_staging_prepare(HANDLE source, unsigned long long size,
     *root_out = protected_root.release();
     *dir_out = protected_dir.release();
     *file_out = protected_file.release();
+    return 0;
+}
+
+}
+
+extern "C" int mrdesk_staging_prepare(HANDLE source, unsigned long long size,
+    HANDLE* root_out, HANDLE* dir_out, HANDLE* file_out,
+    wchar_t* path_out, unsigned int path_capacity) {
+    return prepare_protected_copy(L"MRDesk-UpdateStaging", L"MRDesk-Tecnico.msi",
+        source, size, root_out, dir_out, file_out, path_out, path_capacity);
+}
+
+// Dedicated execution copy outside the MSI-managed installation directory.
+// Call only with an elevated, verified installed worker and an exclusive
+// gate lease. No caller-controlled path, overwrite, execution or cleanup.
+extern "C" int mrdesk_worker_copy_prepare(HANDLE source,
+    HANDLE* root_out, HANDLE* dir_out, HANDLE* file_out,
+    wchar_t* path_out, unsigned int path_capacity) {
+    LARGE_INTEGER size = {};
+    if (!GetFileSizeEx(source, &size) || size.QuadPart <= 0 ||
+        size.QuadPart > 500LL * 1024 * 1024) return 1;
+    return prepare_protected_copy(L"MRDesk-UpdateWorkerRun", L"MRDesk-UpdateWorker.exe",
+        source, static_cast<unsigned long long>(size.QuadPart),
+        root_out, dir_out, file_out, path_out, path_capacity);
+}
+
+extern "C" int mrdesk_worker_copy_open(HANDLE* root_out, HANDLE* dir_out,
+    HANDLE* file_out, wchar_t* path_out, unsigned int capacity) {
+    if (!root_out || !dir_out || !file_out || !path_out || !capacity ||
+        root_out == dir_out || root_out == file_out || dir_out == file_out) return 1;
+    *root_out = *dir_out = *file_out = INVALID_HANDLE_VALUE;
+    path_out[0] = 0;
+    std::wstring root;
+    if (!common_root(root)) return 1;
+    const std::wstring path = root + L"\\MRDesk-UpdateWorkerRun\\MRDesk-UpdateWorker.exe";
+    if (path.size() >= capacity || path.size() >= MAX_PATH) return 1;
+    Handle r, d, f;
+    if (!open_staging(L"MRDesk-UpdateWorkerRun", L"MRDesk-UpdateWorker.exe", r, d, f))
+        return 2;
+    for (size_t i = 0; i <= path.size(); ++i) path_out[i] = path.c_str()[i];
+    *root_out = r.release();
+    *dir_out = d.release();
+    *file_out = f.release();
     return 0;
 }
 
