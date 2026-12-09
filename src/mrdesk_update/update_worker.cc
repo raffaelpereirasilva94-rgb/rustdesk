@@ -364,6 +364,12 @@ bool legacy_action_flags(MSIHANDLE db, unsigned& flags) {
         if (action == L"TerminateProcesses") flags |= 1;
         if (action == L"TerminateBrokers") flags |= 2;
         if (action == L"TryStopDeleteService") flags |= 4;
+        // CreateStartService also has a legacy shell fallback that stops
+        // and deletes the service. Do not accept it in the automatic path.
+        if (action == L"CreateStartService") flags |= 8;
+        // The controlled worker must never rely on an MSI launching the
+        // desktop UI or tray while the administrative transaction is live.
+        if (action == L"LaunchApp" || action == L"LaunchAppTray") flags |= 16;
     }
     return rows != 0;
 }
