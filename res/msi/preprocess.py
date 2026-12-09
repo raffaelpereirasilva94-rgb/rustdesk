@@ -96,6 +96,12 @@ def make_parser():
         default="Purslane Tech Pte. Ltd.",
         help="The app manufacturer.",
     )
+    parser.add_argument(
+        "--mrdesk-cooperative-msi",
+        action="store_true",
+        default=False,
+        help="Internal MRDesk technician lab baseline with native service control; not a production package.",
+    )
     return parser
 
 
@@ -538,6 +544,15 @@ if __name__ == "__main__":
 
     app_name = args.app_name
     dist_dir = Path(sys.argv[0]).parent.joinpath(args.dist_dir).resolve()
+
+    if args.mrdesk_cooperative_msi:
+        if app_name != "MRDesk" or args.custom or args.template or args.conn_type:
+            parser.error("cooperative MSI is restricted to the MRDesk technician lab baseline")
+        # Run before auto-generated components are inserted, only in the
+        # existing disposable WiX packaging workspace. The default path
+        # does not import or execute this transformation.
+        from mrdesk_cooperative import prepare_workspace
+        prepare_workspace(Path(sys.argv[0]).parent)
 
     if not prepare_resources():
         sys.exit(-1)
