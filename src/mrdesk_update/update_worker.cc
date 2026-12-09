@@ -476,4 +476,78 @@ extern "C" int mrdesk_worker_installer_idle() {
     return status.dwCurrentState == SERVICE_STOPPED ? 0 : 2;
 }
 
+// Internal transaction helper, deliberately not callable from Rust/CLI yet.
+// Requires the live durable marker and the caller's exclusive Gate lease.
+// The final transaction must retain the same lease and marker on every error.
+// Do not use an automatic restart on failure: installer/product state may
+// be unknown. Recovery must establish the installed identity first.
+namespace {
+[[maybe_unused]] bool stop_service_cooperatively(const mrdesk::InstallPending& pending) {
+    if (!elevated() || !pending.durable() || mrdesk_worker_installer_idle() != 0)
+        return false;
+    unsigned candidates = 0;
+    if (mrdesk_worker_processes(&candidates) != 0) return false;
+    ServiceHandle scm, svc;
+    scm.h = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm.h) return false;
+    svc.h = OpenServiceW(scm.h, L"MRDesk",
+        SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | SERVICE_STOP);
+    if (!svc.h) return false;
+    std::wstring image;
+    SERVICE_STATUS_PROCESS before = {}, current = {};
+    Handle process;
+    if (!expected_service(svc.h, image) || !service_status(svc.h, before) ||
+        !running_service_participant(before, image, process) ||
+        !service_status(svc.h, current) ||
+        current.dwCurrentState != SERVICE_RUNNING ||
+        current.dwProcessId != before.dwProcessId ||
+        !pending.durable() || WaitForSingleObject(process.h, 0) != WAIT_TIMEOUT)
+        return false;
+
+    SERVICE_STATUS response = {};
+    if (!ControlService(svc.h, SERVICE_CONTROL_STOP, &response)) return false;
+    const ULONGLONG start = GetTickCount64();
+    while (GetTickCount64() - start < 30000ULL) {
+        if (!service_status(svc.h, current)) return false;
+        if (current.dwCurrentState == SERVICE_STOPPED &&
+            WaitForSingleObject(process.h, 0) == WAIT_OBJECT_0) break;
+        if (current.dwCurrentState != SERVICE_STOP_PENDING &&
+            current.dwCurrentState != SERVICE_STOPPED) return false;
+        Sleep(200);
+    }
+    if (!service_status(svc.h, current) ||
+        current.dwCurrentState != SERVICE_STOPPED ||
+        WaitForSingleObject(process.h, 0) != WAIT_OBJECT_0) return false;
+
+    // Existing service stop requests the server to close normally.
+    // UI/tray processes must also exit cooperatively, never be killed.
+    // RuntimeBroker_rustdesk.exe is an additional legacy MSI kill target.
+    // Its absence is checked separately from the Gate participant inventory.
+    const ULONGLONG drain = GetTickCount64();
+    while (GetTickCount64() - drain < 15000ULL) {
+        std::vector<DWORD> left;
+        if (!candidate_pids(left)) return false;
+        if (left.empty()) {
+            Handle snapshot;
+            snapshot.h = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if (snapshot.h == INVALID_HANDLE_VALUE) return false;
+            PROCESSENTRY32W entry = {};
+            entry.dwSize = sizeof(entry);
+            if (!Process32FirstW(snapshot.h, &entry)) return false;
+            do {
+                if (_wcsicmp(entry.szExeFile, L"RuntimeBroker_rustdesk.exe") == 0)
+                    return false;
+            } while (Process32NextW(snapshot.h, &entry));
+            if (GetLastError() != ERROR_NO_MORE_FILES) return false;
+            return pending.durable() && service_status(svc.h, current) &&
+                current.dwCurrentState == SERVICE_STOPPED &&
+                mrdesk_worker_installer_idle() == 0;
+        }
+        Sleep(200);
+    }
+    // Keep the marker. Do not force termination, delete or restart services.
+    return false;
+}
+}
+
 #endif
