@@ -398,6 +398,37 @@ PendingStatus pending_status(HANDLE gate_root, HANDLE gate_dir) {
     return error == ERROR_FILE_NOT_FOUND ? PendingStatus::absent : PendingStatus::unknown;
 }
 
+// Recovery observation is distinct from InstallPending::create. Hold the
+// existing marker read-only with no sharing, never adopt it for deletion.
+// Caller holds the raw exclusive Gate throughout (admission rejects pending).
+bool read_pending(HANDLE gate_root, HANDLE gate_dir, unsigned char* output,
+    unsigned capacity, unsigned* written, HANDLE* marker_out) {
+    if (!written || !marker_out) return false;
+    *written = 0;
+    *marker_out = INVALID_HANDLE_VALUE;
+    std::wstring path;
+    if (!administrator() || !output || !capacity || capacity > 1024 ||
+        !pending_path(gate_root, gate_dir, path)) return false;
+    Handle marker;
+    marker.value = CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr,
+        OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    BY_HANDLE_FILE_INFORMATION m = {}, d = {};
+    LARGE_INTEGER size = {};
+    if (!info(marker.value, false, m) || !info(gate_dir, true, d) ||
+        m.dwVolumeSerialNumber != d.dwVolumeSerialNumber ||
+        !trusted_acl(marker.value) || !GetFileSizeEx(marker.value, &size) ||
+        size.QuadPart <= 0 || size.QuadPart > capacity) return false;
+    DWORD count = 0, extra = 0;
+    unsigned char tail = 0;
+    if (!ReadFile(marker.value, output, static_cast<DWORD>(size.QuadPart), &count, nullptr) ||
+        count != size.QuadPart ||
+        !ReadFile(marker.value, &tail, 1, &extra, nullptr) || extra ||
+        !trusted_acl(marker.value)) return false;
+    *written = count;
+    *marker_out = marker.release();
+    return true;
+}
+
 bool InstallPending::create(HANDLE gate_root, HANDLE gate_dir, const InstallRecord& record) {
     if (marker_ != INVALID_HANDLE_VALUE || flushed_ || !path_.empty() ||
         !administrator() || !record_payload(record, payload_) ||
