@@ -909,4 +909,41 @@ bool verify_completed_registration(const mrdesk::InstallRecord& record,
 }
 }
 
+
+// Internal Rust bridge. Not exposed by the ordinary diagnostic CLI.
+// The Rust caller must already have authenticated the signed release and
+// retained the exclusive raw Gate and verified payload tree guards.
+// Consumes the marker handle on all returns.
+extern "C" int mrdesk_worker_finish_recovery(HANDLE gate_root, HANDLE gate_dir,
+    HANDLE observed, HANDLE held_stage, const wchar_t* old_product,
+    const wchar_t* new_product, const wchar_t* old_version, const wchar_t* new_version,
+    unsigned long long size, const unsigned char* hash) {
+    Handle marker;
+    marker.h = observed;
+    if (!old_product || !new_product || !old_version || !new_version || !hash ||
+        !elevated() || mrdesk_validate_worker_self(signer) != 0 ||
+        mrdesk_worker_installer_idle() != 0) return 1;
+    mrdesk::InstallRecord record;
+    record.old_product = old_product;
+    record.new_product = new_product;
+    record.old_version = old_version;
+    record.new_version = new_version;
+    record.size = size;
+    std::copy_n(hash, record.sha256.size(), record.sha256.begin());
+    unsigned state = 0, flags = 0, candidates = 0;
+    LARGE_INTEGER actual_size = {};
+    if (mrdesk_worker_recovery_identity(held_stage, old_product, new_product,
+            old_version, new_version, &state) != 0 || state != 2 ||
+        !GetFileSizeEx(held_stage, &actual_size) || actual_size.QuadPart <= 0 ||
+        static_cast<unsigned long long>(actual_size.QuadPart) != size ||
+        mrdesk_worker_cached_actions(new_version, &flags) != 0 || flags ||
+        mrdesk_worker_service_ready() != 0 ||
+        mrdesk_worker_processes(&candidates) != 0 ||
+        mrdesk_worker_installer_idle() != 0 ||
+        !installed_registration_matches(record)) return 2;
+    const HANDLE owned = marker.h;
+    marker.h = INVALID_HANDLE_VALUE;
+    return mrdesk::clear_verified_pending(gate_root, gate_dir, owned, record) ? 0 : 3;
+}
+
 #endif
