@@ -104,7 +104,8 @@ bool trusted_acl(HANDLE h, bool directory) {
 
 bool open_directory(const std::wstring& path, DWORD access, Handle& out,
                     BY_HANDLE_FILE_INFORMATION& metadata) {
-    out.value = CreateFileW(path.c_str(), access, kShare, nullptr, OPEN_EXISTING,
+    // Include directory data access so omitting FILE_SHARE_DELETE is effective.
+    out.value = CreateFileW(path.c_str(), access | FILE_LIST_DIRECTORY, kShare, nullptr, OPEN_EXISTING,
         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     return info(out.value, true, metadata);
 }
