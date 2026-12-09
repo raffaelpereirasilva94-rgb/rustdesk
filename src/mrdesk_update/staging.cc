@@ -90,7 +90,8 @@ bool trusted_acl(HANDLE h) {
 
 bool open_dir(const std::wstring& path, DWORD access, Handle& h,
               BY_HANDLE_FILE_INFORMATION& metadata) {
-    h.value = CreateFileW(path.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE,
+    // Attribute-only handles do not participate in read/write/delete sharing.
+    h.value = CreateFileW(path.c_str(), access | FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE,
         nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS |
         FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     return info(h.value, true, metadata);
