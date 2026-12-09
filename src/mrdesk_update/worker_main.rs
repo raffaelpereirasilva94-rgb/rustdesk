@@ -24,6 +24,7 @@ mod release_contract;
 use release_contract::*;
 mod authenticode;
 mod file_verify;
+mod payload_catalog;
 
 #[link(name = "mrdesk_worker_native", kind = "static")]
 extern "C" {
@@ -36,6 +37,8 @@ extern "C" {
         compiled: *const u16, old_code: *mut u16, new_code: *mut u16) -> i32;
     fn mrdesk_worker_processes(count: *mut u32) -> i32;
     fn mrdesk_worker_legacy_actions(held: *mut c_void, flags: *mut u32) -> i32;
+    fn mrdesk_worker_payload_catalog(held: *mut c_void, output: *mut u8,
+        capacity: u32, written: *mut u32) -> i32;
     fn mrdesk_worker_cached_actions(compiled: *const u16, flags: *mut u32) -> i32;
     fn mrdesk_worker_service_ready() -> i32;
     fn mrdesk_worker_installer_idle() -> i32;
@@ -154,6 +157,18 @@ fn inspect_msi(stage: &Stage, requested: &str) -> ResultType<PackageIdentity> {
         Ok(String::from_utf16(&code[..38])?)
     }
     Ok(PackageIdentity { old_product: decode(&old_code)?, new_product: decode(&new_code)? })
+}
+
+fn read_payload_catalog(stage: &Stage) -> ResultType<Vec<payload_catalog::Entry>> {
+    let mut bytes = vec![0u8; 1024 * 1024];
+    let mut written = 0u32;
+    let code = unsafe { mrdesk_worker_payload_catalog(stage.file.as_raw_handle(),
+        bytes.as_mut_ptr(), bytes.len() as u32, &mut written) };
+    if code != 0 || written == 0 || written as usize > bytes.len() {
+        return Err(anyhow!("authenticated MSI payload inventory unavailable ({code})"));
+    }
+    bytes.truncate(written as usize);
+    payload_catalog::parse(&bytes)
 }
 
 fn process_candidates() -> ResultType<u32> {
@@ -340,6 +355,10 @@ fn run() -> ResultType<Outcome> {
         println!("MRDESK_WORKER_INSTALL_ALLOWED=FALSE");
         return Err(anyhow!("legacy MSI shutdown actions require migration review"));
     }
+    let catalog = read_payload_catalog(prepared.stage)?;
+    println!("MRDESK_WORKER_AUTHENTICATED_PAYLOAD_ENTRIES={}", catalog.len());
+    // The inventory is a trusted expectation, not evidence about the installed
+    // files. A protected post-install file verifier is still required.
     // An empty audit does not validate the old cached MSI or establish that
     // the running worker can be replaced. Do not activate installation.
     println!("MRDESK_WORKER_INSTALL_ALLOWED=FALSE");
