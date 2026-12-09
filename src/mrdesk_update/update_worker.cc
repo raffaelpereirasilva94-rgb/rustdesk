@@ -331,6 +331,46 @@ extern "C" int mrdesk_worker_observe_pending(HANDLE* root, HANDLE* dir,
 
 extern "C" int mrdesk_staging_open(HANDLE*, HANDLE*, HANDLE*);
 
+// Recovery inspection deliberately does not require the old product to
+// remain installed. The Rust caller must authenticate the exact held MSI
+// before entry. Return 0 only for a matching target package; state is an
+// observation, not permission to clear the pending marker.
+extern "C" int mrdesk_worker_recovery_identity(HANDLE held,
+    const wchar_t* old_code, const wchar_t* new_code,
+    const wchar_t* old_version, const wchar_t* new_version, unsigned* state) {
+    if (!state) return 1;
+    *state = 0;
+    Version before = {}, after = {}, package_version = {}, current = {};
+    if (!elevated() || !old_code || !new_code || !guid(old_code) || !guid(new_code) ||
+        _wcsicmp(old_code, new_code) == 0 ||
+        !parse_version(old_version, false, before) ||
+        !parse_version(new_version, false, after) || after <= before) return 1;
+    Handle root, dir, file;
+    if (mrdesk_staging_open(&root.h, &dir.h, &file.h) != 0 ||
+        !same_regular_file(held, file.h)) return 2;
+    wchar_t buffer[MAX_PATH] = {};
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_COMMON_APPDATA, nullptr,
+        SHGFP_TYPE_CURRENT, buffer))) return 2;
+    const std::wstring path = std::wstring(buffer) + L"\\MRDesk-UpdateStaging\\MRDesk-Tecnico.msi";
+    MsiHandle db;
+    std::wstring name, upgrade, product, version, scope;
+    if (MsiOpenDatabaseW(path.c_str(), nullptr, &db.h) != ERROR_SUCCESS ||
+        !property(db.h, L"ProductName", name) || name != L"MRDesk" ||
+        !property(db.h, L"UpgradeCode", upgrade) || _wcsicmp(upgrade.c_str(), upgrade_code) != 0 ||
+        !property(db.h, L"ProductCode", product) || _wcsicmp(product.c_str(), new_code) != 0 ||
+        !property(db.h, L"ProductVersion", version) ||
+        !parse_version(version.c_str(), true, package_version) || package_version != after ||
+        !property(db.h, L"ALLUSERS", scope) || scope != L"1" ||
+        !x64_compressed(db.h) || !embedded_media(db.h)) return 3;
+    std::wstring installed;
+    if (!machine_product(current, installed)) return 0;
+    if (current == after && _wcsicmp(installed.c_str(), new_code) == 0 &&
+        MsiQueryProductStateW(old_code) == INSTALLSTATE_UNKNOWN) *state = 2;
+    else if (current == before && _wcsicmp(installed.c_str(), old_code) == 0 &&
+        MsiQueryProductStateW(new_code) == INSTALLSTATE_UNKNOWN) *state = 1;
+    return 0;
+}
+
 // Read-only inspection of the exact held, previously verified staged MSI.
 // Does not call custom actions, stop processes, create a marker or install.
 extern "C" int mrdesk_worker_inspect_msi(HANDLE held, const wchar_t* requested_arg,
