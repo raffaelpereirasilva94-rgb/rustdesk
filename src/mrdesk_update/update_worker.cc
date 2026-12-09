@@ -300,6 +300,35 @@ extern "C" int mrdesk_worker_preflight(const wchar_t* requested_arg,
     return 0;
 }
 
+extern "C" int mrdesk_gate_try_lock(HANDLE, int);
+
+// Recovery diagnostic only: authenticate the installed worker, reserve
+// the raw gate, and pin the existing marker. No MSI call or marker removal.
+// Raw locking is necessary here because normal admission rejects pending.
+extern "C" int mrdesk_worker_observe_pending(HANDLE* root, HANDLE* dir,
+    HANDLE* file, HANDLE* marker, unsigned char* output, unsigned capacity,
+    unsigned* written) {
+    if (!root || !dir || !file || !marker || !written ||
+        root == dir || root == file || root == marker || dir == file ||
+        dir == marker || file == marker) return 1;
+    *root = *dir = *file = *marker = INVALID_HANDLE_VALUE;
+    *written = 0;
+    if (!elevated() || mrdesk_validate_worker_self(signer) != 0) return 2;
+    Gate gate;
+    if (mrdesk_gate_open(&gate.root.h, &gate.dir.h, &gate.file.h) != 0 ||
+        mrdesk_gate_try_lock(gate.file.h, 1) != 0) return 3;
+    gate.held = true;
+    Handle pending;
+    if (!mrdesk::read_pending(gate.root.h, gate.dir.h, output, capacity,
+            written, &pending.h)) return 4;
+    *root = gate.root.h; gate.root.h = INVALID_HANDLE_VALUE;
+    *dir = gate.dir.h; gate.dir.h = INVALID_HANDLE_VALUE;
+    *file = gate.file.h; gate.file.h = INVALID_HANDLE_VALUE;
+    *marker = pending.h; pending.h = INVALID_HANDLE_VALUE;
+    gate.held = false;
+    return 0;
+}
+
 extern "C" int mrdesk_staging_open(HANDLE*, HANDLE*, HANDLE*);
 
 // Read-only inspection of the exact held, previously verified staged MSI.
