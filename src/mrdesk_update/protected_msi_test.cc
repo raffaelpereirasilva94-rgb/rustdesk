@@ -11,6 +11,9 @@
 #ifdef MRDESK_CONTROLLED_MSI_INSTALL_TEST
 #include <msi.h>
 #include <sddl.h>
+#ifdef MRDESK_MSI_INTERRUPT_TEST
+#include <msiquery.h>
+#endif
 #endif
 
 extern "C" int mrdesk_gate_open(HANDLE*, HANDLE*, HANDLE*);
@@ -143,6 +146,47 @@ bool marker_absent(const std::wstring& path) {
     return h.value == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND;
 }
 
+#ifdef MRDESK_MSI_INTERRUPT_TEST
+// Deliberate interruption mode for the pinned fixture in the test VM only.
+// ACTIONSTART reports an actual installer action, not just the outer call.
+// Stop at the beginning of InstallFiles/InstallFinalize, before completion;
+// this proves an in-flight transaction, not that a particular file was changed.
+struct InterruptContext {
+    volatile LONG reached = 0;
+};
+
+bool record_action_is(MSIHANDLE record, const wchar_t* action) {
+    if (!record) return false;
+    // The formatted ACTIONSTART message documents the action name in field 2.
+    // Also accept the unformatted record's exact action name in field 1.
+    for (DWORD field : {2UL, 1UL}) {
+        wchar_t value[128] = {};
+        DWORD length = static_cast<DWORD>(sizeof(value) / sizeof(value[0]));
+        if (MsiRecordGetStringW(record, field, value, &length) == ERROR_SUCCESS &&
+            wcscmp(value, action) == 0) return true;
+    }
+    return false;
+}
+
+INT CALLBACK interrupt_ui(LPVOID context, UINT type, MSIHANDLE record) {
+    if ((type & 0xff000000u) != INSTALLMESSAGE_ACTIONSTART || !context) return 0;
+    const wchar_t* action = record_action_is(record, L"InstallFiles") ? L"InstallFiles" :
+        (record_action_is(record, L"InstallFinalize") ? L"InstallFinalize" : nullptr);
+    if (!action) return 0;
+    auto* state = static_cast<InterruptContext*>(context);
+    if (InterlockedCompareExchange(&state->reached, 1, 0) != 0) return 0;
+    std::wprintf(L"MRDESK_MSI_INTERRUPT_ACTION=%ls\n", action);
+    std::wprintf(L"MRDESK_MSI_INTERRUPT_POINT_REACHED\n");
+    std::fflush(stdout);
+    // Give the supervising lab script a bounded window to terminate only this
+    // helper. If it does not, request normal cancellation, never kill msiserver.
+    Sleep(60000);
+    std::wprintf(L"MRDESK_MSI_INTERRUPT_WINDOW_EXPIRED\n");
+    std::fflush(stdout);
+    return IDCANCEL;
+}
+#endif
+
 bool installed_expected_product() {
     if (MsiQueryProductStateW(product_code) != INSTALLSTATE_DEFAULT) return false;
     wchar_t version[64] = {};
@@ -166,7 +210,12 @@ int wmain(int argc, wchar_t** argv) {
     if (argc != 3 || !valid_id(argv[2])) return 2;
     const bool verify_only = wcscmp(argv[1], L"--verify-lab") == 0;
 #ifdef MRDESK_CONTROLLED_MSI_INSTALL_TEST
-    const bool install_lab = wcscmp(argv[1], L"--install-lab") == 0;
+#ifdef MRDESK_MSI_INTERRUPT_TEST
+    const bool interrupt_lab = wcscmp(argv[1], L"--interrupt-lab") == 0;
+#else
+    const bool interrupt_lab = false;
+#endif
+    const bool install_lab = wcscmp(argv[1], L"--install-lab") == 0 || interrupt_lab;
     if (!verify_only && !install_lab) return 2;
     if (install_lab) {
         wchar_t machine[MAX_COMPUTERNAME_LENGTH + 1] = {};
@@ -237,11 +286,14 @@ int wmain(int argc, wchar_t** argv) {
         }
         const std::wstring pending = root + L"\\MRDesk-UpdateGate\\install.pending";
         const std::wstring id(argv[2]);
+        std::string ascii_id;
+        ascii_id.reserve(id.size());
+        for (const wchar_t ch : id) ascii_id.push_back(static_cast<char>(ch));
         const std::string payload = "MRDESK_MSI_LAB_V1\n"
             "product={B982D2BB-A19C-4523-9580-39D7A8691F47}\n"
             "version=0.2.1.0\n"
             "sha256=113AE93443F41B090073D70651C302161DA9380A19D3A742A5FA2D512945CD79\n"
-            "lab=" + std::string(id.begin(), id.end()) + "\n";
+            "lab=" + ascii_id + "\n";
         Handle marker;
         if (!create_install_marker(pending, payload, gate.dir.value, marker)) {
             std::wprintf(L"MRDESK_MSI_PENDING_CREATE_FAILED\n");
@@ -250,9 +302,24 @@ int wmain(int argc, wchar_t** argv) {
         std::wprintf(L"MRDESK_MSI_PENDING_MARKER_FLUSHED\n");
         std::fflush(stdout);
         const INSTALLUILEVEL prior = MsiSetInternalUI(INSTALLUILEVEL_NONE, nullptr);
+#ifdef MRDESK_MSI_INTERRUPT_TEST
+        InterruptContext interruption;
+        if (interrupt_lab) {
+            const UINT configured = MsiSetExternalUIRecord(interrupt_ui,
+                INSTALLLOGMODE_ACTIONSTART, &interruption, nullptr);
+            if (configured != ERROR_SUCCESS) {
+                MsiSetInternalUI(prior, nullptr);
+                std::wprintf(L"MRDESK_MSI_INTERRUPT_SETUP_FAILED=%u\n", configured);
+                return 14;
+            }
+        }
+#endif
         std::wprintf(L"MRDESK_MSI_INSTALL_BEGIN\n");
         std::fflush(stdout);
         const UINT result = MsiInstallProductW(path.c_str(), L"REBOOT=ReallySuppress");
+#ifdef MRDESK_MSI_INTERRUPT_TEST
+        if (interrupt_lab) MsiSetExternalUIRecord(nullptr, 0, nullptr, nullptr);
+#endif
         MsiSetInternalUI(prior, nullptr);
         std::wprintf(L"WINDOWS_INSTALLER_RESULT=%u\n", result);
         std::fflush(stdout);
@@ -264,6 +331,13 @@ int wmain(int argc, wchar_t** argv) {
             return 8;
         }
         std::wprintf(L"MRDESK_MSI_POST_INSTALL_IDENTITY_PRESERVED\n");
+        if (interrupt_lab) {
+            // In interruption mode a returned MSI call is not proof that the
+            // intended abrupt termination occurred. Retain the marker even
+            // if Windows Installer returned success. Never clear or retry.
+            std::wprintf(L"MRDESK_MSI_INTERRUPT_TEST_RETURNED_REVIEW_REQUIRED\n");
+            return 15;
+        }
         if (result == ERROR_SUCCESS) {
             if (!installed_expected_product()) {
                 std::wprintf(L"MRDESK_MSI_PRODUCT_REVIEW_REQUIRED\n");
