@@ -74,6 +74,7 @@ int wmain(int argc, wchar_t** argv) {
     ok = sharing_denied(L"FILE_DELETE", path, DELETE, false) && ok;
     ok = sharing_denied(L"STAGING_DIRECTORY_DELETE", dir, DELETE, true) && ok;
     ok = sharing_denied(L"PROGRAMDATA_DELETE", root, DELETE, true) && ok;
+    ok = sharing_denied(L"GATE_DIRECTORY_DELETE", root + L"\\MRDesk-UpdateGate", DELETE, true) && ok;
     if (!ok) {
         std::wprintf(L"MRDESK_STAGING_SHARE_REVIEW_REQUIRED\n");
         return 1;
