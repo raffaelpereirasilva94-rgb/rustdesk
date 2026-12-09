@@ -143,6 +143,10 @@ if ($Role -eq 'technician') {
             Assert-Exit 'WiX MSI build'
             $found = @(Get-ChildItem -Path 'Package\bin\*\Release\en-us\Package.msi' -File)
             if ($found.Count -ne 1) { throw 'Expected exactly one x64 MSI.' }
+            if ($HomologationWorker) {
+                & python verify_mrdesk_payload.py $found[0].FullName $packageApp $MsiVersion
+                Assert-Exit 'Cooperative MSI content validation'
+            }
             Copy-Item -LiteralPath $found[0].FullName -Destination $artifact
         } finally { Pop-Location }
     } finally { Remove-Item -LiteralPath $temp -Recurse -Force }
