@@ -763,12 +763,24 @@ namespace {
 // No public entry point. This is the transaction body for later integration
 // with the signed Rust manifest. Until the post-install identity/recovery
 // contract is finished, no caller is allowed to activate this function.
-enum class TransactionResult {
-    refused_before_marker,
-    pending_recovery,
-    installer_completed_pending_verification,
-    product_and_service_confirmed_pending_integrity
+enum class TransactionResult : int {
+    refused_before_marker = 1,
+    pending_recovery = 2,
+    installer_completed_pending_verification = 3,
+    product_and_service_confirmed_pending_integrity = 4,
+    completed = 0
 };
+
+using VerifyInstalled = int (*)(void* context);
+
+// Same isolated Windows VM boundary already used in Block 1.
+// The ordinary diagnostic path has no invocation of this bridge.
+bool transaction_lab_machine() {
+    wchar_t machine[MAX_COMPUTERNAME_LENGTH + 1] = {};
+    DWORD count = MAX_COMPUTERNAME_LENGTH + 1;
+    return GetComputerNameW(machine, &count) &&
+        _wcsicmp(machine, L"DESKTOP-2LPU914") == 0;
+}
 
 bool stopped_and_drained() {
     ServiceHandle scm, svc;
@@ -846,9 +858,11 @@ bool verify_completed_registration(const mrdesk::InstallRecord& record,
 // No path, options or arbitrary MSI properties cross the external CLI.
 [[maybe_unused]] TransactionResult execute_prepared_transaction(
     HANDLE gate_root, HANDLE gate_dir, HANDLE held_stage,
-    const mrdesk::InstallRecord& record, UINT& installer_result) {
+    const mrdesk::InstallRecord& record, UINT& installer_result,
+    VerifyInstalled verify_installed, void* context) {
     installer_result = ERROR_INSTALL_FAILURE;
-    if (!elevated() || mrdesk_validate_runtime_worker_self(signer) != 0 ||
+    if (!transaction_lab_machine() || !verify_installed || !context ||
+        !elevated() || mrdesk_validate_runtime_worker_self(signer) != 0 ||
         mrdesk_worker_installer_idle() != 0 || mrdesk_worker_service_ready() != 0)
         return TransactionResult::refused_before_marker;
 
@@ -902,11 +916,48 @@ bool verify_completed_registration(const mrdesk::InstallRecord& record,
         return TransactionResult::pending_recovery;
     if (!verify_completed_registration(record, pending, held_stage))
         return TransactionResult::installer_completed_pending_verification;
-    // Even with matching registration and a running service, installed
-    // payload integrity and general recovery are not established yet.
-    // Keep the marker in every branch; do not report update success.
-    return TransactionResult::product_and_service_confirmed_pending_integrity;
+    // The Rust verifier authenticates the held stage, compares its embedded
+    // catalog to the installed tree, and retains read guards in context.
+    // The temporary worker is still the old signed image; do NOT compare
+    // it with the newly installed worker after MSI replacement.
+    if (verify_installed(context) != 0 || !pending.durable() ||
+        !verify_completed_registration(record, pending, held_stage) ||
+        mrdesk_worker_installer_idle() != 0)
+        return TransactionResult::product_and_service_confirmed_pending_integrity;
+
+    // Release only the marker that this live transaction created, after
+    // all observations have passed. The Rust caller retains its tree and
+    // stage guards, and the original exclusive Gate until cleanup.
+    return pending.complete_live_success()
+        ? TransactionResult::completed
+        : TransactionResult::pending_recovery;
 }
+}
+
+// Internal laboratory bridge. No arbitrary paths or MSI properties.
+// The Rust caller must own the exclusive admission lease and verified
+// manifest/stage throughout. The callback is synchronous and never retained.
+extern "C" int mrdesk_worker_execute_transaction(HANDLE gate_root, HANDLE gate_dir,
+    HANDLE held_stage, const wchar_t* old_product, const wchar_t* new_product,
+    const wchar_t* old_version, const wchar_t* new_version, unsigned long long size,
+    const unsigned char* hash, VerifyInstalled verify_installed, void* context,
+    unsigned* installer_result) {
+    if (!installer_result) return 1;
+    *installer_result = ERROR_INSTALL_FAILURE;
+    if (!old_product || !new_product || !old_version || !new_version || !hash ||
+        !transaction_lab_machine() || !elevated()) return 1;
+    mrdesk::InstallRecord record;
+    record.old_product = old_product;
+    record.new_product = new_product;
+    record.old_version = old_version;
+    record.new_version = new_version;
+    record.size = size;
+    std::copy_n(hash, record.sha256.size(), record.sha256.begin());
+    UINT result = ERROR_INSTALL_FAILURE;
+    const auto status = execute_prepared_transaction(gate_root, gate_dir, held_stage,
+        record, result, verify_installed, context);
+    *installer_result = result;
+    return static_cast<int>(status);
 }
 
 
