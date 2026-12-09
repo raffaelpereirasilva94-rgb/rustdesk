@@ -33,6 +33,8 @@ extern "C" {
     fn mrdesk_worker_inspect_msi(held: *mut c_void, requested: *const u16,
         compiled: *const u16, old_code: *mut u16, new_code: *mut u16) -> i32;
     fn mrdesk_worker_processes(count: *mut u32) -> i32;
+    fn mrdesk_worker_service_ready() -> i32;
+    fn mrdesk_worker_installer_idle() -> i32;
     fn mrdesk_staging_begin(root: *mut *mut c_void, dir: *mut *mut c_void,
         file: *mut *mut c_void, path: *mut u16, capacity: u32) -> i32;
     fn mrdesk_staging_open(root: *mut *mut c_void, dir: *mut *mut c_void,
@@ -159,6 +161,18 @@ fn process_candidates() -> ResultType<u32> {
     }
 }
 
+fn service_preflight() -> ResultType<()> {
+    let code = unsafe { mrdesk_worker_service_ready() };
+    if code != 0 {
+        return Err(anyhow!("installed MRDesk service not confirmed ({code})"));
+    }
+    match unsafe { mrdesk_worker_installer_idle() } {
+        0 => Ok(()),
+        2 => Err(anyhow!("Windows Installer busy")),
+        _ => Err(anyhow!("Windows Installer state unknown")),
+    }
+}
+
 fn run() -> ResultType<()> {
     // Explicit compile-time homologation gates, no runtime trust toggle.
     if !authenticode::homologation()
@@ -177,6 +191,8 @@ fn run() -> ResultType<()> {
     // Avoid downloading into staging when a known incompatible process is
     // already present. Observe again after network and package verification.
     println!("MRDESK_WORKER_INITIAL_PARTICIPANTS={}", process_candidates()?);
+    service_preflight()?;
+    println!("MRDESK_WORKER_INITIAL_SERVICE_READY");
     let manifest_url = format!("{RELEASE_BASE}download/{}/{MANIFEST}", authenticode::release_tag(&args[1]));
     let client = privileged_http_client(Duration::from_secs(30))?;
     let raw = fetch(&client, &manifest_url, MAX_METADATA)?.ok_or_else(|| anyhow!("missing manifest"))?;
@@ -200,6 +216,8 @@ fn run() -> ResultType<()> {
     println!("MRDESK_WORKER_MSI_IDENTITY_VERIFIED");
     let candidates = process_candidates()?;
     println!("MRDESK_WORKER_PROCESS_CANDIDATES={candidates}");
+    service_preflight()?;
+    println!("MRDESK_WORKER_SERVICE_READY");
     // Do not kill other processes or treat a zero snapshot as authorization.
     // A continuously enforced compatible-session/shutdown protocol and safe
     // worker replacement must be completed before invoking Windows Installer.
