@@ -934,6 +934,11 @@ bool verify_completed_registration(const mrdesk::InstallRecord& record,
 }
 }
 
+// Native machine restriction is checked again inside both mutation bridges.
+extern "C" int mrdesk_worker_transaction_lab() {
+    return transaction_lab_machine() ? 1 : 0;
+}
+
 // Internal laboratory bridge. No arbitrary paths or MSI properties.
 // The Rust caller must own the exclusive admission lease and verified
 // manifest/stage throughout. The callback is synchronous and never retained.
@@ -972,7 +977,7 @@ extern "C" int mrdesk_worker_finish_recovery(HANDLE gate_root, HANDLE gate_dir,
     Handle marker;
     marker.h = observed;
     if (!old_product || !new_product || !old_version || !new_version || !hash ||
-        !elevated() || mrdesk_validate_worker_self(signer) != 0 ||
+        !transaction_lab_machine() || !elevated() || mrdesk_validate_worker_self(signer) != 0 ||
         mrdesk_worker_installer_idle() != 0) return 1;
     mrdesk::InstallRecord record;
     record.old_product = old_product;
