@@ -53,7 +53,10 @@ extern "C" {
     fn mrdesk_worker_observe_pending(root: *mut Raw, dir: *mut Raw,
         file: *mut Raw, marker: *mut Raw, output: *mut u8,
         capacity: u32, written: *mut u32) -> i32;
-    fn mrdesk_worker_handoff(requested: *const u16) -> i32;
+    fn mrdesk_worker_handoff(requested: *const u16, interactive: i32) -> i32;
+    fn mrdesk_worker_confirm_desktop_close() -> i32;
+    fn mrdesk_worker_desktop_closed() -> i32;
+    fn mrdesk_worker_show_ui_result(status: i32);
     fn mrdesk_worker_wait_origin(parent: usize) -> i32;
     fn mrdesk_worker_inspect_msi(held: *mut c_void, requested: *const u16,
         compiled: *const u16, old_code: *mut u16, new_code: *mut u16) -> i32;
@@ -624,7 +627,7 @@ impl PreparedInstall<'_> {
     }
 }
 
-enum Outcome { HandoffStarted, DiagnosticComplete, LabInstalled, LabRecovered }
+enum Outcome { HandoffStarted, DiagnosticComplete, LabInstalled, LabRecovered, Cancelled }
 
 
 fn run() -> ResultType<Outcome> {
@@ -648,11 +651,16 @@ fn run() -> ResultType<Outcome> {
         evidence.finish()?;
         return Ok(Outcome::LabRecovered);
     }
-    let runtime = match args.as_slice() {
-        [mode, _] if mode == "--mrdesk-update-version" => false,
-        [mode, _, _] if mode == "--mrdesk-runtime-version" => true,
+    let (runtime, interactive) = match args.as_slice() {
+        [mode, _] if mode == "--mrdesk-update-version" => (false, false),
+        [mode, _] if mode == "--mrdesk-ui-version" => (false, true),
+        [mode, _, _] if mode == "--mrdesk-runtime-version" => (true, false),
+        [mode, _, _] if mode == "--mrdesk-runtime-ui-version" => (true, true),
         _ => return Err(anyhow!("invalid worker invocation")),
     };
+    if interactive && unsafe { mrdesk_worker_transaction_lab() } != 1 {
+        return Err(anyhow!("interactive installation restricted to homologation VM"));
+    }
     if parse_version(&args[1])? <= parse_version(version())? {
         return Err(anyhow!("invalid requested version"));
     }
@@ -669,6 +677,13 @@ fn run() -> ResultType<Outcome> {
             return Err(anyhow!("worker origin exit not confirmed"));
         }
         println!("MRDESK_WORKER_ORIGIN_EXIT_CONFIRMED");
+        if interactive {
+            match unsafe { mrdesk_worker_confirm_desktop_close() } {
+                0 => (),
+                2 => return Ok(Outcome::Cancelled),
+                _ => return Err(anyhow!("desktop confirmation unavailable")),
+            }
+        }
     }
     // No lock inheritance: the runtime independently obtains the gate.
     // A session admitted in the handoff interval blocks this fresh attempt.
@@ -703,9 +718,13 @@ fn run() -> ResultType<Outcome> {
                 return Err(anyhow!("previous runtime housekeeping unresolved ({cleanup})"));
             }
         }
-        let code = unsafe { mrdesk_worker_handoff(wide(&args[1]).as_ptr()) };
+        let code = unsafe { mrdesk_worker_handoff(wide(&args[1]).as_ptr(), i32::from(interactive)) };
         if code != 0 { return Err(anyhow!("protected worker handoff rejected ({code})")); }
         return Ok(Outcome::HandoffStarted);
+    }
+    if unsafe { mrdesk_worker_transaction_lab() } == 1 &&
+        unsafe { mrdesk_worker_desktop_closed() } != 0 {
+        return Err(anyhow!("close desktop and tray normally before updating"));
     }
     println!("MRDESK_WORKER_RUNTIME_ADMISSION_OK");
     let manifest_url = format!("{RELEASE_BASE}download/{}/{MANIFEST}", authenticode::release_tag(&args[1]));
@@ -778,6 +797,8 @@ fn main() {
     if unsafe { SetDefaultDllDirectories(0x800) } == 0 {
         std::process::exit(1);
     }
+    let interactive = std::env::args().nth(1).is_some_and(|mode|
+        mode == "--mrdesk-ui-version" || mode == "--mrdesk-runtime-ui-version");
     match run() {
         Ok(Outcome::HandoffStarted) => {
             println!("MRDESK_WORKER_HANDOFF_STARTED");
@@ -785,11 +806,16 @@ fn main() {
         }
         Ok(Outcome::LabInstalled) => {
             println!("MRDESK_WORKER_LAB_INSTALL_CONFIRMED");
+            if interactive { unsafe { mrdesk_worker_show_ui_result(0) }; }
             std::process::exit(0);
         }
         Ok(Outcome::LabRecovered) => {
             println!("MRDESK_WORKER_LAB_RECOVERY_CONFIRMED");
             std::process::exit(0);
+        }
+        Ok(Outcome::Cancelled) => {
+            if interactive { unsafe { mrdesk_worker_show_ui_result(2) }; }
+            std::process::exit(2);
         }
         Ok(Outcome::DiagnosticComplete) => {
             println!("MRDESK_WORKER_INSTALL_NOT_IMPLEMENTED");
@@ -797,6 +823,7 @@ fn main() {
         }
         Err(err) => {
             eprintln!("MRDESK_WORKER_REJECTED: {err}");
+            if interactive { unsafe { mrdesk_worker_show_ui_result(1) }; }
             std::process::exit(1);
         }
     }
