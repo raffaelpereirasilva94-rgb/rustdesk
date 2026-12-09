@@ -30,6 +30,9 @@ extern "C" {
     fn mrdesk_worker_preflight(requested: *const u16, compiled: *const u16,
         root: *mut *mut c_void, dir: *mut *mut c_void, file: *mut *mut c_void) -> i32;
     fn mrdesk_gate_unlock(file: *mut c_void);
+    fn mrdesk_worker_inspect_msi(held: *mut c_void, requested: *const u16,
+        compiled: *const u16, old_code: *mut u16, new_code: *mut u16) -> i32;
+    fn mrdesk_worker_processes(count: *mut u32) -> i32;
     fn mrdesk_staging_begin(root: *mut *mut c_void, dir: *mut *mut c_void,
         file: *mut *mut c_void, path: *mut u16, capacity: u32) -> i32;
     fn mrdesk_staging_open(root: *mut *mut c_void, dir: *mut *mut c_void,
@@ -127,6 +130,33 @@ fn download_stage(manifest: &Manifest, mut response: impl Read) -> ResultType<St
     Ok(Stage { file, _dir: dir, _root: root, path })
 }
 
+// Internal read-only identity; never accepts a caller-provided MSI path.
+struct PackageIdentity { old_product: String, new_product: String }
+fn inspect_msi(stage: &Stage, requested: &str) -> ResultType<PackageIdentity> {
+    let (mut old_code, mut new_code) = ([0u16; 39], [0u16; 39]);
+    let result = unsafe { mrdesk_worker_inspect_msi(stage.file.as_raw_handle(),
+        wide(requested).as_ptr(), wide(version()).as_ptr(),
+        old_code.as_mut_ptr(), new_code.as_mut_ptr()) };
+    if result != 0 {
+        return Err(anyhow!("protected MSI metadata rejected ({result})"));
+    }
+    fn decode(code: &[u16; 39]) -> ResultType<String> {
+        if code[38] != 0 || code[..38].contains(&0) {
+            return Err(anyhow!("invalid native product identity"));
+        }
+        Ok(String::from_utf16(&code[..38])?)
+    }
+    Ok(PackageIdentity { old_product: decode(&old_code)?, new_product: decode(&new_code)? })
+}
+
+fn process_candidates() -> ResultType<u32> {
+    let mut count = 0;
+    if unsafe { mrdesk_worker_processes(&mut count) } != 0 {
+        return Err(anyhow!("MRDesk process inventory unavailable"));
+    }
+    Ok(count)
+}
+
 fn run() -> ResultType<()> {
     // Explicit compile-time homologation gates, no runtime trust toggle.
     if !authenticode::homologation()
@@ -158,8 +188,17 @@ fn run() -> ResultType<()> {
     let stage = download_stage(&manifest, response)?;
     // The stage and gate remain live until this diagnostic exits. Existing
     // staging is never reused or recursively deleted. Installation is disabled.
-    let _ = (&stage.file, &stage.path);
     println!("MRDESK_WORKER_SIGNED_STAGE_VERIFIED");
+    let package = inspect_msi(&stage, &manifest.version)?;
+    println!("MRDESK_WORKER_OLD_PRODUCT={}", package.old_product);
+    println!("MRDESK_WORKER_NEW_PRODUCT={}", package.new_product);
+    println!("MRDESK_WORKER_MSI_IDENTITY_VERIFIED");
+    let candidates = process_candidates()?;
+    println!("MRDESK_WORKER_PROCESS_CANDIDATES={candidates}");
+    // Do not kill other processes or treat a zero snapshot as authorization.
+    // A continuously enforced compatible-session/shutdown protocol and safe
+    // worker replacement must be completed before invoking Windows Installer.
+    println!("MRDESK_WORKER_INSTALL_ALLOWED=FALSE");
     Ok(())
 }
 
