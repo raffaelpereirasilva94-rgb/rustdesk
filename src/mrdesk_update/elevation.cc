@@ -9,6 +9,7 @@
 #include <string>
 #include <cwchar>
 #include <cstring>
+#include <vector>
 
 extern "C" int mrdesk_verify_authenticode(const wchar_t*, HANDLE, unsigned char*);
 
@@ -299,5 +300,72 @@ extern "C" int mrdesk_validate_runtime_worker_self(const unsigned char* signer) 
     const DWORD length = GetModuleFileNameW(nullptr, module, MAX_PATH);
     if (!length || length >= MAX_PATH || _wcsicmp(module, runtime) != 0 ||
         !approved_copy(runtime, file.h, signer)) return 1;
+    WorkerFiles installed;
+    if (!open_signed_worker(signer, installed) ||
+        !same_bytes(installed.exe_h.h, file.h)) return 1;
+    return 0;
+}
+
+
+// Diagnostic handoff only. The parent holds its exclusive gate until launch
+// returns, then exits. The child waits on an inherited process handle and
+// acquires its OWN exclusive admission before repeating all checks. Windows
+// byte-range locks are not transferred to the child. No transaction marker,
+// service stop or installer action is permitted during this handoff.
+extern "C" int mrdesk_launch_worker_runtime(const wchar_t* requested,
+    const unsigned char* signer) {
+    if (!version_arg(requested) || !signer) return 1;
+    Handle root, dir, file;
+    wchar_t path[MAX_PATH] = {};
+    if (mrdesk_prepare_worker_runtime(signer, &root.h, &dir.h, &file.h,
+            path, MAX_PATH) != 0) return 2;
+    Handle parent;
+    const HANDLE self = GetCurrentProcess();
+    if (!DuplicateHandle(self, self, self, &parent.h,
+            SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, TRUE, 0)) return 3;
+    SIZE_T bytes = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &bytes);
+    if (!bytes || bytes > 65536) return 3;
+    std::vector<unsigned char> storage(bytes);
+    auto* attrs = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
+    if (!InitializeProcThreadAttributeList(attrs, 1, 0, &bytes)) return 3;
+    struct AttrGuard {
+        LPPROC_THREAD_ATTRIBUTE_LIST p;
+        ~AttrGuard() { DeleteProcThreadAttributeList(p); }
+    } cleanup{attrs};
+    if (!UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            &parent.h, sizeof(parent.h), nullptr, nullptr)) return 3;
+
+    const std::wstring executable(path);
+    const auto slash = executable.find_last_of(L'\\');
+    if (slash == std::wstring::npos) return 3;
+    const std::wstring directory = executable.substr(0, slash);
+    std::wstring args = L"\"" + executable + L"\" --mrdesk-runtime-version " +
+        requested + L" " + std::to_wstring(
+            static_cast<unsigned long long>(reinterpret_cast<ULONG_PTR>(parent.h)));
+    STARTUPINFOEXW startup = {};
+    startup.StartupInfo.cb = sizeof(startup);
+    startup.lpAttributeList = attrs;
+    PROCESS_INFORMATION process = {};
+    if (!CreateProcessW(executable.c_str(), &args[0], nullptr, nullptr, TRUE,
+            EXTENDED_STARTUPINFO_PRESENT, nullptr, directory.c_str(),
+            &startup.StartupInfo, &process)) return 4;
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    // The parent must exit immediately on success. A success here only means
+    // process creation; no child verification or update result is conveyed.
+    return 0;
+}
+
+// The handle is a synchronization input, not a credential. The child must
+// independently authenticate itself, re-acquire the gate and re-fetch the
+// signed manifest. No caller-provided PID or path is used.
+extern "C" int mrdesk_wait_worker_origin(ULONG_PTR inherited) {
+    const HANDLE parent = reinterpret_cast<HANDLE>(inherited);
+    if (!parent || parent == INVALID_HANDLE_VALUE) return 1;
+    const DWORD pid = GetProcessId(parent);
+    if (!pid || pid == GetCurrentProcessId()) return 1;
+    if (WaitForSingleObject(parent, 30000) != WAIT_OBJECT_0) return 2;
+    CloseHandle(parent);
     return 0;
 }
