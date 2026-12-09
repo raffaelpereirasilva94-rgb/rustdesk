@@ -21,7 +21,7 @@ class MrDeskUpdateResult {
   String get message {
     switch (status) {
       case 'available':
-        return 'MRDesk $latest disponível. O download pode ser validado; a instalação integrada ainda não foi habilitada.';
+        return 'Uma nova versão do MRDesk está disponível.';
       case 'current':
         return 'Você está utilizando a versão mais recente do MRDesk.';
       case 'no_release':
@@ -54,6 +54,116 @@ Future<MrDeskUpdateResult> checkMrDeskUpdate() {
   return future;
 }
 
+// Readiness is informational: the existing Worker probe does not obtain
+// an exclusive installation lease. Do not enable installation from it.
+Future<String> _workerReadiness() async {
+  try {
+    final raw = await bind.mainGetCommon(key: 'mrdesk-update-ui-status')
+        .timeout(const Duration(seconds: 20));
+    final value = jsonDecode(raw) as Map<String, dynamic>;
+    switch (value['worker']) {
+      case 'worker_verified':
+        return 'Worker assinado verificado.';
+      case 'outside_lab':
+        return 'Instalação restrita ao ambiente de homologação.';
+      case 'worker_unavailable':
+        return 'Worker ausente ou assinatura não confirmada.';
+      case 'unconfigured':
+        return 'Canal de instalação ainda não configurado.';
+      case 'unsupported':
+        return 'Disponível somente para o Técnico instalado.';
+      default:
+        return 'Não foi possível verificar o Worker.';
+    }
+  } catch (_) {
+    return 'Não foi possível verificar o Worker.';
+  }
+}
+
+Future<void> showMrDeskUpdateDetails(BuildContext context,
+    MrDeskUpdateResult result, {bool downloadVerified = false}) {
+  final readiness = result.status == 'available' ? _workerReadiness() : null;
+  return showDialog<void>(
+    context: context,
+    builder: (dialogContext) => AlertDialog(
+      title: const Text('Atualizações do MRDesk'),
+      content: SizedBox(
+        width: 350,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (result.current.isNotEmpty)
+                _UpdateVersionRow(label: 'Versão instalada', version: result.current),
+              if (result.status == 'available' && result.latest.isNotEmpty)
+                _UpdateVersionRow(label: 'Versão disponível', version: result.latest),
+              if (result.current.isNotEmpty || result.status == 'available')
+                const SizedBox(height: 12),
+              Text(result.message),
+              if (downloadVerified) ...[
+                const SizedBox(height: 12),
+                const Row(children: [
+                  Icon(Icons.check_circle_outline, color: Color(0xFF5B7FE5), size: 20),
+                  SizedBox(width: 8),
+                  Expanded(child: Text('Download validado. Nenhum MSI executado.')),
+                ]),
+              ],
+              if (readiness != null) ...[
+                const SizedBox(height: 14),
+                const Divider(),
+                const SizedBox(height: 6),
+                Text('Instalação', style: Theme.of(dialogContext).textTheme.titleSmall),
+                const SizedBox(height: 8),
+                FutureBuilder<String>(
+                  future: readiness,
+                  builder: (_, snapshot) => snapshot.hasData
+                      ? Text(snapshot.data!)
+                      : const LinearProgressIndicator(),
+                ),
+                const SizedBox(height: 8),
+                const Text('Instalação pela interface indisponível nesta versão.'),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => showMrDeskSessionStatus(dialogContext),
+          child: const Text('Verificar atendimentos'),
+        ),
+        TextButton(onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('Fechar')),
+        if (result.status == 'available' && !downloadVerified)
+          FilledButton(
+            onPressed: () {
+              Navigator.of(dialogContext).pop();
+              if (context.mounted) {
+                showMrDeskDownload(context, result.latest, current: result.current);
+              }
+            },
+            child: const Text('Baixar e validar'),
+          ),
+      ],
+    ),
+  );
+}
+
+class _UpdateVersionRow extends StatelessWidget {
+  const _UpdateVersionRow({required this.label, required this.version});
+  final String label, version;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: 4),
+    child: Row(children: [
+      Expanded(child: Text(label)),
+      Text(version, style: Theme.of(context).textTheme.titleSmall),
+    ]),
+  );
+}
+
 class MrDeskUpdateCheckButton extends StatefulWidget {
   const MrDeskUpdateCheckButton({super.key});
   @override
@@ -68,26 +178,7 @@ class _MrDeskUpdateCheckButtonState extends State<MrDeskUpdateCheckButton> {
     final result = await checkMrDeskUpdate();
     if (!mounted) return;
     setState(() => _checking = false);
-    await showDialog<void>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Atualizações do MRDesk'),
-        content: Text(result.message),
-        actions: [
-          TextButton(
-            onPressed: () => showMrDeskSessionStatus(context),
-            child: const Text('Verificar atendimentos'),
-          ),
-          if (result.status == 'available')
-            TextButton(onPressed: () {
-              Navigator.of(context).pop();
-              if (mounted) showMrDeskDownload(this.context, result.latest);
-            }, child: const Text('Baixar e validar')),
-          TextButton(onPressed: () => Navigator.of(context).pop(),
-              child: const Text('Fechar')),
-        ],
-      ),
-    );
+    await showMrDeskUpdateDetails(context, result);
   }
 
   @override
@@ -149,21 +240,7 @@ class _MrDeskUpdateNoticeState extends State<MrDeskUpdateNotice> {
         const SizedBox(width: 8),
         Expanded(child: Text('Atualização disponível: MRDesk ' + update.latest)),
         TextButton(
-          onPressed: () => showDialog<void>(
-            context: context,
-            builder: (context) => AlertDialog(
-              title: const Text('Atualização disponível'),
-              content: Text(update.message),
-              actions: [
-                TextButton(onPressed: () {
-                  Navigator.of(context).pop();
-                  if (mounted) showMrDeskDownload(this.context, update.latest);
-                }, child: const Text('Baixar e validar')),
-                TextButton(onPressed: () => Navigator.of(context).pop(),
-                  child: const Text('Fechar')),
-              ],
-            ),
-          ),
+          onPressed: () => showMrDeskUpdateDetails(context, update),
           child: const Text('Detalhes'),
         ),
         IconButton(tooltip: 'Mais tarde', icon: const Icon(Icons.close, size: 18),
@@ -174,16 +251,17 @@ class _MrDeskUpdateNoticeState extends State<MrDeskUpdateNotice> {
 }
 
 
-Future<void> showMrDeskDownload(BuildContext context, String version) =>
+Future<void> showMrDeskDownload(BuildContext context, String version,
+    {String current = ''}) =>
     showDialog<void>(
       context: context,
       barrierDismissible: false,
-      builder: (_) => _MrDeskDownloadDialog(version: version),
+      builder: (_) => _MrDeskDownloadDialog(version: version, current: current),
     );
 
 class _MrDeskDownloadDialog extends StatefulWidget {
-  const _MrDeskDownloadDialog({required this.version});
-  final String version;
+  const _MrDeskDownloadDialog({required this.version, required this.current});
+  final String version, current;
 
   @override
   State<_MrDeskDownloadDialog> createState() => _MrDeskDownloadDialogState();
@@ -262,7 +340,7 @@ class _MrDeskDownloadDialogState extends State<_MrDeskDownloadDialog> {
       case 'downloading': return 'Baixando instalador...';
       case 'verifying': return 'Validando integridade SHA-256...';
       case 'authenticode': return 'Validando assinatura Authenticode e identidade do assinante...';
-      case 'verified': return 'Ed25519, SHA-256 e Authenticode aprovados. O arquivo temporário foi descartado. Nenhum instalador foi executado.';
+      case 'verified': return 'Ed25519, SHA-256 e Authenticode aprovados. Nenhum instalador foi executado.';
       case 'cancelled': return 'Download cancelado.';
       case 'busy': return 'Já existe um download em andamento.';
       case 'error': return 'Não foi possível baixar e validar a atualização.';
@@ -293,8 +371,10 @@ class _MrDeskDownloadDialogState extends State<_MrDeskDownloadDialog> {
         ),
         actions: [
           if (_phase == 'verified')
-            TextButton(onPressed: () => showMrDeskSessionStatus(context),
-                child: const Text('Verificar atendimentos')),
+            TextButton(onPressed: () => showMrDeskUpdateDetails(context,
+                MrDeskUpdateResult('available', widget.current, widget.version),
+                downloadVerified: true),
+                child: const Text('Detalhes da instalação')),
           if (_finished)
             TextButton(onPressed: () => Navigator.of(context).pop(), child: const Text('Fechar'))
           else
