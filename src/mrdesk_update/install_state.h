@@ -37,6 +37,7 @@ private:
     HANDLE marker_ = INVALID_HANDLE_VALUE;
     std::wstring path_;
     std::string payload_;
+    bool flushed_ = false;
 };
 
 // Read-only diagnostic. Never removes a pending object or grants admission.
