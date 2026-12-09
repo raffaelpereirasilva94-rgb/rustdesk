@@ -79,6 +79,10 @@ pub(crate) fn download_command(key: &str) -> Option<String> {
     None
 }
 
+pub(crate) fn ui_status() -> String {
+    elevation::ui_readiness().to_string()
+}
+
 pub(crate) fn check() -> String {
     match check_impl() {
         Ok(value) => value.to_string(),
