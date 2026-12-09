@@ -3,6 +3,9 @@ mod download;
 // Internal staging handoff remains inactive until privileged entry is wired.
 #[allow(dead_code)]
 mod staging;
+// No UI/IPC activation until a protected signed worker is packaged.
+#[allow(dead_code)]
+mod elevation;
 mod authenticode;
 pub(crate) mod session_gate;
 pub(crate) mod session_lock;
