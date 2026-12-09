@@ -946,4 +946,15 @@ extern "C" int mrdesk_worker_finish_recovery(HANDLE gate_root, HANDLE gate_dir,
     return mrdesk::clear_verified_pending(gate_root, gate_dir, owned, record) ? 0 : 3;
 }
 
+
+extern "C" int mrdesk_cleanup_old_runtime(HANDLE, HANDLE, const unsigned char*);
+
+// Internal housekeeping only, after confirmed completion. The installed
+// worker authenticates itself again and the cleanup helper checks absence
+// of the pending marker under the still-held exclusive Gate.
+extern "C" int mrdesk_worker_cleanup_runtime(HANDLE gate_root, HANDLE gate_dir) {
+    if (!elevated() || mrdesk_worker_installer_idle() != 0) return 1;
+    return mrdesk_cleanup_old_runtime(gate_root, gate_dir, signer);
+}
+
 #endif
