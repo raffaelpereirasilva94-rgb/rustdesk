@@ -346,10 +346,31 @@ bool candidate_pids(std::vector<DWORD>& pids) {
 }
 }
 
+namespace {
+bool legacy_action_flags(MSIHANDLE db, unsigned& flags) {
+    flags = 0;
+    MsiHandle view;
+    if (MsiDatabaseOpenViewW(db, L"SELECT `Action` FROM `InstallExecuteSequence`",
+            &view.h) != ERROR_SUCCESS || MsiViewExecute(view.h, 0) != ERROR_SUCCESS)
+        return false;
+    unsigned rows = 0;
+    for (;;) {
+        MsiHandle row;
+        const UINT status = MsiViewFetch(view.h, &row.h);
+        if (status == ERROR_NO_MORE_ITEMS) break;
+        std::wstring action;
+        if (status != ERROR_SUCCESS || !record_string(row.h, 1, action) ||
+            ++rows > 10000) return false;
+        if (action == L"TerminateProcesses") flags |= 1;
+        if (action == L"TerminateBrokers") flags |= 2;
+        if (action == L"TryStopDeleteService") flags |= 4;
+    }
+    return rows != 0;
+}
+}
+
 // Read-only audit of known legacy MSI actions. This is not a general
-// custom-action trust assessment. A zero bitmask is NOT authorization to
-// invoke MSI: the old cached package and worker replacement remain separate
-// checks. Inspect only the same protected MSI the worker already verified.
+// custom-action trust assessment. A zero bitmask is NOT authorization.
 extern "C" int mrdesk_worker_legacy_actions(HANDLE held, unsigned* flags) {
     if (!flags || !elevated()) return 1;
     *flags = 0;
@@ -360,24 +381,55 @@ extern "C" int mrdesk_worker_legacy_actions(HANDLE held, unsigned* flags) {
     if (FAILED(SHGetFolderPathW(nullptr, CSIDL_COMMON_APPDATA, nullptr,
         SHGFP_TYPE_CURRENT, buffer))) return 2;
     const std::wstring path = std::wstring(buffer) + L"\\MRDesk-UpdateStaging\\MRDesk-Tecnico.msi";
-    MsiHandle db, view;
+    MsiHandle db;
     if (MsiOpenDatabaseW(path.c_str(), nullptr, &db.h) != ERROR_SUCCESS ||
-        MsiDatabaseOpenViewW(db.h, L"SELECT `Action` FROM `InstallExecuteSequence`",
-            &view.h) != ERROR_SUCCESS || MsiViewExecute(view.h, 0) != ERROR_SUCCESS)
-        return 3;
-    unsigned rows = 0;
-    for (;;) {
-        MsiHandle row;
-        const UINT status = MsiViewFetch(view.h, &row.h);
-        if (status == ERROR_NO_MORE_ITEMS) break;
-        std::wstring action;
-        if (status != ERROR_SUCCESS || !record_string(row.h, 1, action) ||
-            ++rows > 10000) return 3;
-        if (action == L"TerminateProcesses") *flags |= 1;
-        if (action == L"TerminateBrokers") *flags |= 2;
-        if (action == L"TryStopDeleteService") *flags |= 4;
-    }
-    return rows ? 0 : 3;
+        !legacy_action_flags(db.h, *flags)) return 3;
+    return 0;
+}
+
+extern "C" int mrdesk_open_cached_package(const wchar_t*, HANDLE*, HANDLE*, HANDLE*);
+
+// Inspect the *old* MSI registered by Windows Installer. MajorUpgrade can
+// execute that package's uninstall sequence even when the new MSI is safe.
+// No transform, recache, replacement, uninstall, repair or install occurs.
+extern "C" int mrdesk_worker_cached_actions(const wchar_t* compiled_arg, unsigned* flags) {
+    if (!flags || !elevated()) return 1;
+    *flags = 0;
+    Version compiled = {}, installed = {}, cached_version = {};
+    std::wstring product;
+    if (!parse_version(compiled_arg, false, compiled) ||
+        !machine_product(installed, product) || installed != compiled || !guid(product))
+        return 2;
+    wchar_t local[MAX_PATH] = {};
+    DWORD length = MAX_PATH;
+    if (MsiGetProductInfoExW(product.c_str(), nullptr, MSIINSTALLCONTEXT_MACHINE,
+            L"LocalPackage", local, &length) != ERROR_SUCCESS || !length || length >= MAX_PATH)
+        return 2;
+    Handle windows, dir, file;
+    if (mrdesk_open_cached_package(local, &windows.h, &dir.h, &file.h) != 0) return 3;
+    MsiHandle db;
+    std::wstring name, code, upgrade, version;
+    if (MsiOpenDatabaseW(local, nullptr, &db.h) != ERROR_SUCCESS ||
+        !property(db.h, L"ProductName", name) || name != L"MRDesk" ||
+        !property(db.h, L"ProductCode", code) || _wcsicmp(code.c_str(), product.c_str()) != 0 ||
+        !property(db.h, L"UpgradeCode", upgrade) || _wcsicmp(upgrade.c_str(), upgrade_code) != 0 ||
+        !property(db.h, L"ProductVersion", version) ||
+        !parse_version(version.c_str(), true, cached_version) || cached_version != installed ||
+        !legacy_action_flags(db.h, *flags)) return 4;
+    // Repeat registration and identity observation with both cache guards live.
+    Version current = {};
+    std::wstring current_product;
+    wchar_t current_local[MAX_PATH] = {};
+    length = MAX_PATH;
+    Handle current_windows, current_dir, current_file;
+    if (!machine_product(current, current_product) || current != installed ||
+        _wcsicmp(current_product.c_str(), product.c_str()) != 0 ||
+        MsiGetProductInfoExW(product.c_str(), nullptr, MSIINSTALLCONTEXT_MACHINE,
+            L"LocalPackage", current_local, &length) != ERROR_SUCCESS ||
+        !length || length >= MAX_PATH || _wcsicmp(current_local, local) != 0 ||
+        mrdesk_open_cached_package(current_local, &current_windows.h, &current_dir.h,
+            &current_file.h) != 0 || !same_regular_file(file.h, current_file.h)) return 5;
+    return 0;
 }
 
 // Conservative compatibility observation under the caller's exclusive gate.
