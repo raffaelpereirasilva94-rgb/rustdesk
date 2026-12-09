@@ -1,5 +1,5 @@
-//! Verified download only. No elevated handoff or installer execution.
-//! A later phase must recheck all bytes in a protected installation handoff.
+//! Verified download and internal guarded artifact handoff.
+//! No elevated entry point or installer execution; the UI remains verification-only.
 use super::*;
 use std::{
     fs::{File, OpenOptions},
@@ -254,8 +254,36 @@ fn copy_verified<R: Read, F: Read + Write + Seek>(
     verify_bytes(file, expected_size, expected_hash, || progress(total, true))
 }
 
-fn run(id: u64, requested: &str) -> ResultType<()> {
-    update(id, "preparing", 0, 0)?;
+// Keep the original manifest/signature and guarded bytes together until
+// the consumer finishes. The existing verification-only job still drops
+// the artifact immediately; an elevated consumer is not wired yet.
+struct VerifiedDownload {
+    temporary: TemporaryDownload,
+    raw: Vec<u8>,
+    signature: Vec<u8>,
+}
+
+impl VerifiedDownload {
+    #[allow(dead_code)]
+    fn into_stage(mut self) -> ResultType<super::staging::VerifiedStage> {
+        if !crate::platform::is_elevated(None).unwrap_or(false) {
+            return Err(anyhow!("elevated staging required"));
+        }
+        self.temporary.verify_path_identity(&self.temporary.path)?;
+        // The stage independently verifies the signed metadata and the
+        // copied bytes; never treat the earlier result as authorization.
+        super::staging::prepare(self.temporary.file()?, &self.raw, &self.signature)
+    }
+}
+
+fn fetch_verified(requested: &str,
+    mut progress: impl FnMut(&'static str, u64, u64) -> ResultType<()>,
+) -> ResultType<VerifiedDownload> {
+    if !installed_technician() || !authenticode::publisher_configured()
+        || parse_version(requested)? <= parse_version(version())? {
+        return Err(anyhow!("unsupported or non-newer release"));
+    }
+    progress("preparing", 0, 0)?;
     let key = trusted_key()?.ok_or_else(|| anyhow!("missing update key"))?;
     let client = http_client(Duration::from_secs(30))?;
     // Fetch the exact signed version, never a caller-provided URL and never
@@ -263,14 +291,14 @@ fn run(id: u64, requested: &str) -> ResultType<()> {
     let manifest_url = format!("{RELEASE_BASE}download/{}/{MANIFEST}", authenticode::release_tag(requested));
     let raw = fetch(&client, &manifest_url, MAX_METADATA)?
         .ok_or_else(|| anyhow!("missing update manifest"))?;
-    update(id, "preparing", 0, 0)?;
+    progress("preparing", 0, 0)?;
     let signature = fetch(&client, &format!("{manifest_url}.sig"), 256)?
         .ok_or_else(|| anyhow!("missing update signature"))?;
     let manifest = verify_manifest(&raw, &signature, &key)?;
     if manifest.version != requested || parse_version(&manifest.version)? <= parse_version(version())? {
         return Err(anyhow!("release changed or is not newer"));
     }
-    update(id, "downloading", 0, manifest.size)?;
+    progress("downloading", 0, manifest.size)?;
     let download_client = http_client(Duration::from_secs(1800))?;
     let mut response = download_client.get(&manifest.url).send()?.error_for_status()?;
     if response.content_length().is_some_and(|len| len != manifest.size) {
@@ -278,21 +306,28 @@ fn run(id: u64, requested: &str) -> ResultType<()> {
     }
     let mut temporary = temporary_file()?;
     copy_verified(&mut response, temporary.file()?, manifest.size, &manifest.sha256,
-        |bytes, verifying| update(id, if verifying {"verifying"} else {"downloading"},
+        |bytes, verifying| progress(if verifying {"verifying"} else {"downloading"},
             bytes, manifest.size))?;
     temporary.protect_for_read()?;
     // Mandatory second verification: a writer could have intervened during
     // the transition, before the final read-only guard was acquired.
     verify_bytes(temporary.file()?, manifest.size, &manifest.sha256,
-        || update(id, "verifying", manifest.size, manifest.size))?;
-    update(id, "authenticode", manifest.size, manifest.size)?;
+        || progress("verifying", manifest.size, manifest.size))?;
+    progress("authenticode", manifest.size, manifest.size)?;
     temporary.file()?.seek(SeekFrom::Start(0))?;
     temporary.verify_path_identity(&temporary.path)?;
     authenticode::verify(&temporary.path, temporary.active.as_ref()
         .ok_or_else(|| anyhow!("missing MSI read guard"))?)?;
     temporary.verify_path_identity(&temporary.path)?;
-    update(id, "authenticode", manifest.size, manifest.size)?;
-    // No installation path yet. Cleanup on normal return, failure or cancellation.
+    progress("authenticode", manifest.size, manifest.size)?;
+    Ok(VerifiedDownload { temporary, raw, signature })
+}
+
+fn run(id: u64, requested: &str) -> ResultType<()> {
+    // Verification-only behavior remains unchanged, including cleanup.
+    let verified = fetch_verified(requested, |phase, received, total|
+        update(id, phase, received, total))?;
+    drop(verified);
     Ok(())
 }
 
