@@ -12,7 +12,9 @@ fn build_windows() {
         let auth = "src/mrdesk_update/authenticode.cc";
         let gate = "src/mrdesk_update/session_lock.cc";
         let staging = "src/mrdesk_update/staging.cc";
-        cc::Build::new().cpp(true).file(auth).file(gate).file(staging).compile("mrdesk_authenticode");
+        let elevation = "src/mrdesk_update/elevation.cc";
+        cc::Build::new().cpp(true).file(auth).file(gate).file(staging).file(elevation).compile("mrdesk_authenticode");
+        println!("cargo:rerun-if-changed={}", elevation);
         println!("cargo:rerun-if-changed={}", staging);
         println!("cargo:rustc-link-lib=shell32");
         println!("cargo:rustc-link-lib=advapi32");
