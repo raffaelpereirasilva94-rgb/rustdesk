@@ -667,7 +667,8 @@ namespace {
 enum class TransactionResult {
     refused_before_marker,
     pending_recovery,
-    installer_completed_pending_verification
+    installer_completed_pending_verification,
+    product_and_service_confirmed_pending_integrity
 };
 
 bool stopped_and_drained() {
@@ -693,6 +694,51 @@ bool stopped_and_drained() {
             return false;
     } while (Process32NextW(snapshot.h, &entry));
     return GetLastError() == ERROR_NO_MORE_FILES;
+}
+
+// Read-only post-install checks. The old product must be gone, the new
+// product must be the only related machine registration, its cached MSI
+// must have the expected identity, and its service must participate in
+// the same Gate V3. These observations do NOT prove the installed bytes
+// match the signed release and are never enough to remove the marker.
+bool installed_registration_matches(const mrdesk::InstallRecord& record) {
+    Version expected = {}, current = {};
+    std::wstring product;
+    return parse_version(record.new_version.c_str(), false, expected) &&
+        guid(record.old_product) && guid(record.new_product) &&
+        MsiQueryProductStateW(record.old_product.c_str()) == INSTALLSTATE_UNKNOWN &&
+        machine_product(current, product) && current == expected &&
+        _wcsicmp(product.c_str(), record.new_product.c_str()) == 0;
+}
+
+bool verify_completed_registration(const mrdesk::InstallRecord& record,
+    const mrdesk::InstallPending& pending, HANDLE held_stage) {
+    if (!pending.durable() || !installed_registration_matches(record)) return false;
+    unsigned flags = 0;
+    if (mrdesk_worker_cached_actions(record.new_version.c_str(), &flags) != 0 ||
+        flags) return false;
+
+    // A native ServiceControl start can return before the participant
+    // thread is available. Observe for a bounded interval; never force
+    // a service restart or start an unverified replacement executable.
+    const ULONGLONG start = GetTickCount64();
+    bool ready = false;
+    do {
+        if (mrdesk_worker_service_ready() == 0) { ready = true; break; }
+        Sleep(200);
+    } while (GetTickCount64() - start < 30000ULL);
+    if (!ready) return false;
+
+    Handle root, dir, file;
+    LARGE_INTEGER size = {};
+    unsigned candidates = 0;
+    return mrdesk_staging_open(&root.h, &dir.h, &file.h) == 0 &&
+        same_regular_file(held_stage, file.h) &&
+        GetFileSizeEx(file.h, &size) && size.QuadPart > 0 &&
+        static_cast<unsigned long long>(size.QuadPart) == record.size &&
+        mrdesk_worker_processes(&candidates) == 0 &&
+        installed_registration_matches(record) &&
+        pending.durable();
 }
 
 // The caller must retain its live exclusive Gate, exact verified stage
@@ -753,11 +799,14 @@ bool stopped_and_drained() {
     const INSTALLUILEVEL previous = MsiSetInternalUI(INSTALLUILEVEL_NONE, nullptr);
     installer_result = MsiInstallProductW(path.c_str(), L"REBOOT=ReallySuppress");
     MsiSetInternalUI(previous, nullptr);
-    // Even a successful return is not proof of the expected installed
-    // binaries/service or of transaction recovery. Keep the marker on disk.
-    return installer_result == ERROR_SUCCESS
-        ? TransactionResult::installer_completed_pending_verification
-        : TransactionResult::pending_recovery;
+    if (installer_result != ERROR_SUCCESS)
+        return TransactionResult::pending_recovery;
+    if (!verify_completed_registration(record, pending, held_stage))
+        return TransactionResult::installer_completed_pending_verification;
+    // Even with matching registration and a running service, installed
+    // payload integrity and general recovery are not established yet.
+    // Keep the marker in every branch; do not report update success.
+    return TransactionResult::product_and_service_confirmed_pending_integrity;
 }
 }
 
