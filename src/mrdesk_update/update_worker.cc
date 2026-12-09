@@ -346,6 +346,40 @@ bool candidate_pids(std::vector<DWORD>& pids) {
 }
 }
 
+// Read-only audit of known legacy MSI actions. This is not a general
+// custom-action trust assessment. A zero bitmask is NOT authorization to
+// invoke MSI: the old cached package and worker replacement remain separate
+// checks. Inspect only the same protected MSI the worker already verified.
+extern "C" int mrdesk_worker_legacy_actions(HANDLE held, unsigned* flags) {
+    if (!flags || !elevated()) return 1;
+    *flags = 0;
+    Handle root, dir, file;
+    if (mrdesk_staging_open(&root.h, &dir.h, &file.h) != 0 ||
+        !same_regular_file(held, file.h)) return 2;
+    wchar_t buffer[MAX_PATH] = {};
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_COMMON_APPDATA, nullptr,
+        SHGFP_TYPE_CURRENT, buffer))) return 2;
+    const std::wstring path = std::wstring(buffer) + L"\\MRDesk-UpdateStaging\\MRDesk-Tecnico.msi";
+    MsiHandle db, view;
+    if (MsiOpenDatabaseW(path.c_str(), nullptr, &db.h) != ERROR_SUCCESS ||
+        MsiDatabaseOpenViewW(db.h, L"SELECT `Action` FROM `InstallExecuteSequence`",
+            &view.h) != ERROR_SUCCESS || MsiViewExecute(view.h, 0) != ERROR_SUCCESS)
+        return 3;
+    unsigned rows = 0;
+    for (;;) {
+        MsiHandle row;
+        const UINT status = MsiViewFetch(view.h, &row.h);
+        if (status == ERROR_NO_MORE_ITEMS) break;
+        std::wstring action;
+        if (status != ERROR_SUCCESS || !record_string(row.h, 1, action) ||
+            ++rows > 10000) return 3;
+        if (action == L"TerminateProcesses") *flags |= 1;
+        if (action == L"TerminateBrokers") *flags |= 2;
+        if (action == L"TryStopDeleteService") *flags |= 4;
+    }
+    return rows ? 0 : 3;
+}
+
 // Conservative compatibility observation under the caller's exclusive gate.
 // Never terminates a process. A matching path is not enough: each candidate
 // must respond to the existing PID-bound Gate V3 protocol. A changing or
