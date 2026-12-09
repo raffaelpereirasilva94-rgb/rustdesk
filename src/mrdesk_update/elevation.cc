@@ -308,6 +308,31 @@ extern "C" int mrdesk_validate_runtime_worker_self(const unsigned char* signer) 
 }
 
 
+#ifdef MRDESK_WORKER_RUST_BRIDGE
+extern "C" int mrdesk_cleanup_verified_runtime(HANDLE, HANDLE, HANDLE, HANDLE, HANDLE);
+
+// Cleanup can be attempted only by the authenticated installed Worker,
+// not by the executing temporary copy. The fixed old runtime must still
+// have an approved publisher. The native cleanup primitive also requires
+// an absent marker and an exclusive file reopen, which can fail while the
+// executable is in use. Never kill or schedule deletion of a process.
+extern "C" int mrdesk_cleanup_old_runtime(HANDLE gate_root, HANDLE gate_dir,
+    const unsigned char* signer) {
+    if (!signer || mrdesk_validate_worker_self(signer) != 0) return 1;
+    Handle root, dir, file;
+    wchar_t path[MAX_PATH] = {}, module[MAX_PATH] = {};
+    if (mrdesk_worker_copy_open(&root.h, &dir.h, &file.h, path, MAX_PATH) != 0)
+        return 1;
+    const DWORD length = GetModuleFileNameW(nullptr, module, MAX_PATH);
+    if (!length || length >= MAX_PATH || _wcsicmp(module, path) == 0 ||
+        !approved_copy(path, file.h, signer)) return 1;
+    HANDLE owned_dir = dir.h, owned_file = file.h;
+    dir.h = file.h = INVALID_HANDLE_VALUE;
+    return mrdesk_cleanup_verified_runtime(gate_root, gate_dir, root.h,
+        owned_dir, owned_file);
+}
+#endif
+
 // Diagnostic handoff only. The parent holds its exclusive gate until launch
 // returns, then exits. The child waits on an inherited process handle and
 // acquires its OWN exclusive admission before repeating all checks. Windows
