@@ -12,7 +12,9 @@ use std::{
 extern "C" {
     fn mrdesk_gate_open(root: *mut *mut c_void, dir: *mut *mut c_void,
         file: *mut *mut c_void) -> i32;
+    #[cfg(test)]
     fn mrdesk_gate_try_lock(file: *mut c_void, exclusive: i32) -> i32;
+    fn mrdesk_gate_try_admission(file: *mut c_void, exclusive: i32) -> i32;
     fn mrdesk_gate_unlock(file: *mut c_void);
     fn mrdesk_gate_serve_participant() -> i32;
     fn mrdesk_gate_query_participant(pid: u32) -> i32;
@@ -59,8 +61,10 @@ pub(super) fn confirms_participation(pid: u32) -> bool {
 enum Attempt {
     Acquired(Lease),
     Busy,
+    Pending,
 }
 
+#[cfg(test)]
 fn try_file(file: File, parents: Option<(File, File)>, exclusive: bool) -> ResultType<Attempt> {
     match unsafe { mrdesk_gate_try_lock(file.as_raw_handle(), if exclusive {1} else {0}) } {
         0 => Ok(Attempt::Acquired(Lease { file, _parents: parents })),
@@ -81,7 +85,15 @@ fn try_gate(exclusive: bool) -> ResultType<Attempt> {
     let (file, dir, root) = unsafe {
         (File::from_raw_handle(file), File::from_raw_handle(dir), File::from_raw_handle(root))
     };
-    try_file(file, Some((dir, root)), exclusive)
+    // Native admission checks the persistent marker AFTER acquiring the
+    // range lock, so a session cannot race an installation marker creation.
+    // The native function releases the lock on any denied/unknown result.
+    match unsafe { mrdesk_gate_try_admission(file.as_raw_handle(), if exclusive {1} else {0}) } {
+        0 => Ok(Attempt::Acquired(Lease { file, _parents: Some((dir, root)) })),
+        1 => Ok(Attempt::Busy),
+        3 => Ok(Attempt::Pending),
+        _ => Err(anyhow!("cannot acquire gate")),
+    }
 }
 
 // Fixture-only path helper; production never accepts a caller-selected path.
@@ -100,6 +112,7 @@ pub(crate) fn session_lease() -> ResultType<Option<Lease>> {
     match try_gate(false)? {
         Attempt::Acquired(lease) => Ok(Some(lease)),
         Attempt::Busy => Err(anyhow!("update reservation in progress")),
+        Attempt::Pending => Err(anyhow!("update recovery pending")),
     }
 }
 
@@ -111,6 +124,7 @@ pub(super) fn probe() -> &'static str {
     match try_gate(true) {
         Ok(Attempt::Acquired(_lease)) => "exclusive_probe_ok",
         Ok(Attempt::Busy) => "busy",
+        Ok(Attempt::Pending) => "recovery_pending",
         Err(_) => "unknown",
     }
 }
