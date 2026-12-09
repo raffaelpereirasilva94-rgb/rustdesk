@@ -377,9 +377,7 @@ bool InstallPending::create(HANDLE gate_root, HANDLE gate_dir, const InstallReco
     return flushed_;
 }
 
-bool InstallPending::complete_live_success() {
-    // No general recovery/clear command. Only the instance that created
-    // this exact marker may remove it after the caller confirms success.
+bool InstallPending::durable() const {
     if (!flushed_ || !administrator() || marker_ == INVALID_HANDLE_VALUE) return false;
     BY_HANDLE_FILE_INFORMATION meta = {};
     LARGE_INTEGER size = {}, zero = {};
@@ -392,6 +390,12 @@ bool InstallPending::complete_live_success() {
         !ReadFile(marker_, bytes.data(), length, &read, nullptr) ||
         read != length || std::memcmp(bytes.data(), payload_.data(), length) != 0)
         return false;
+    return true;
+}
+
+bool InstallPending::complete_live_success() {
+    // No general recovery/clear command.
+    if (!durable()) return false;
     FILE_DISPOSITION_INFO disposition = {};
     disposition.DeleteFile = TRUE;
     if (!SetFileInformationByHandle(marker_, FileDispositionInfo,
