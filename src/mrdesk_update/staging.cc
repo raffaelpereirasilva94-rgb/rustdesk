@@ -145,6 +145,28 @@ extern "C" int mrdesk_staging_open(HANDLE* root, HANDLE* dir, HANDLE* file) {
     return 0;
 }
 
+// Reopen an existing fixed stage for recovery observation only. The
+// caller must retain its exclusive Gate and authenticate the whole file
+// against the independently verified release before reading MSI metadata.
+extern "C" int mrdesk_recovery_stage_open(HANDLE* root_out, HANDLE* dir_out,
+    HANDLE* file_out, wchar_t* path_out, unsigned capacity) {
+    if (!root_out || !dir_out || !file_out || !path_out || !capacity ||
+        root_out == dir_out || root_out == file_out || dir_out == file_out) return 1;
+    *root_out = *dir_out = *file_out = INVALID_HANDLE_VALUE;
+    path_out[0] = 0;
+    std::wstring root;
+    if (!administrator() || !common_root(root)) return 1;
+    const std::wstring path = root + L"\\MRDesk-UpdateStaging\\MRDesk-Tecnico.msi";
+    if (path.size() >= capacity || path.size() >= MAX_PATH) return 1;
+    Handle r, d, f;
+    if (!open_staging(L"MRDesk-UpdateStaging", L"MRDesk-Tecnico.msi", r, d, f)) return 2;
+    for (size_t i = 0; i <= path.size(); ++i) path_out[i] = path.c_str()[i];
+    *root_out = r.release();
+    *dir_out = d.release();
+    *file_out = f.release();
+    return 0;
+}
+
 // Internal elevated preparation: accepts only a held source handle, never a
 // user-selected destination. The Rust caller must verify signed metadata and
 // retain its exclusive gate lease. No pre-existing directory/file is adopted.
