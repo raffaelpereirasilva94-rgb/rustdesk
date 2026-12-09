@@ -10,6 +10,7 @@
 #include <cwchar>
 #include <cstring>
 #include <vector>
+#include <memory>
 
 extern "C" int mrdesk_verify_authenticode(const wchar_t*, HANDLE, unsigned char*);
 
@@ -368,4 +369,106 @@ extern "C" int mrdesk_wait_worker_origin(ULONG_PTR inherited) {
     if (WaitForSingleObject(parent, 30000) != WAIT_OBJECT_0) return 2;
     CloseHandle(parent);
     return 0;
+}
+
+
+namespace {
+// Keep every ancestor and the original read-only file handle pinned until
+// the caller finishes hashing. No writable handle or directory traversal
+// outside the fixed technician installation is returned.
+struct PayloadReadGuard {
+    std::vector<std::unique_ptr<Handle>> directories;
+    Handle file;
+};
+
+bool safe_payload_part(const std::wstring& part) {
+    if (part.empty() || part.size() > 255 || part == L"." || part == L".." ||
+        part.back() == L' ' || part.back() == L'.') return false;
+    for (wchar_t ch : part)
+        if (ch < 32 || ch > 126 || wcschr(L"<>:\"/\\|?*", ch)) return false;
+    std::wstring base = part.substr(0, part.find(L'.'));
+    while (!base.empty() && base.back() == L' ') base.pop_back();
+    if (_wcsicmp(base.c_str(), L"CON") == 0 || _wcsicmp(base.c_str(), L"PRN") == 0 ||
+        _wcsicmp(base.c_str(), L"AUX") == 0 || _wcsicmp(base.c_str(), L"NUL") == 0)
+        return false;
+    return !(base.size() == 4 &&
+        (_wcsnicmp(base.c_str(), L"COM", 3) == 0 ||
+         _wcsnicmp(base.c_str(), L"LPT", 3) == 0) &&
+        base[3] >= L'1' && base[3] <= L'9');
+}
+
+bool exact_leaf(const std::wstring& path, const std::wstring& leaf) {
+    WIN32_FIND_DATAW data = {};
+    HANDLE search = FindFirstFileW(path.c_str(), &data);
+    if (search == INVALID_HANDLE_VALUE) return false;
+    FindClose(search);
+    // Reject an alternate 8.3 name rather than hash a different catalog path.
+    return _wcsicmp(data.cFileName, leaf.c_str()) == 0;
+}
+
+bool pin_directory(PayloadReadGuard& guard, const std::wstring& path, DWORD& volume) {
+    auto h = std::make_unique<Handle>();
+    if (!open_protected(path, true, *h, volume)) return false;
+    guard.directories.push_back(std::move(h));
+    return true;
+}
+}
+
+// Input comes only from the parsed authenticated catalog, never from an
+// external command. Validate it again at the native boundary. Returned file
+// is a duplicate owned by Rust; guard owns the original and every ancestor.
+extern "C" int mrdesk_open_installed_payload(const wchar_t* relative,
+    HANDLE* file_out, void** guard_out) {
+    if (!file_out || !guard_out) return 1;
+    *file_out = INVALID_HANDLE_VALUE;
+    *guard_out = nullptr;
+    if (!relative) return 1;
+    const size_t length = wcsnlen_s(relative, 221);
+    if (!length || length > 220) return 1;
+    const std::wstring rel(relative, length);
+    std::vector<std::wstring> parts;
+    size_t start = 0;
+    for (;;) {
+        const size_t end = rel.find(L'/', start);
+        auto part = rel.substr(start, end == std::wstring::npos ? end : end - start);
+        if (!safe_payload_part(part) || parts.size() >= 17) return 1;
+        parts.push_back(std::move(part));
+        if (end == std::wstring::npos) break;
+        start = end + 1;
+    }
+
+    wchar_t buffer[MAX_PATH] = {};
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_PROGRAM_FILES, nullptr,
+            SHGFP_TYPE_CURRENT, buffer))) return 2;
+    std::wstring path(buffer);
+    if (path.size() < 4 || path[1] != L':' || path[2] != L'\\' ||
+        path.find_first_of(L"\\/", 3) != std::wstring::npos) return 2;
+    const std::wstring drive = path.substr(0, 3);
+    wchar_t fs[MAX_PATH] = {};
+    if (GetDriveTypeW(drive.c_str()) != DRIVE_FIXED ||
+        !GetVolumeInformationW(drive.c_str(), nullptr, 0, nullptr, nullptr,
+            nullptr, fs, MAX_PATH) || _wcsicmp(fs, L"NTFS") != 0) return 2;
+    auto guard = std::make_unique<PayloadReadGuard>();
+    DWORD volume = 0;
+    if (!pin_directory(*guard, path, volume)) return 2;
+    path += L"\\MRDesk";
+    if (!pin_directory(*guard, path, volume) || !exact_leaf(path, L"MRDesk")) return 2;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        path += L"\\" + parts[i];
+        if (path.size() >= MAX_PATH) return 2;
+        if (i + 1 < parts.size()) {
+            if (!pin_directory(*guard, path, volume) || !exact_leaf(path, parts[i])) return 2;
+        } else if (!open_protected(path, false, guard->file, volume) ||
+                   !exact_leaf(path, parts[i])) return 2;
+    }
+    HANDLE duplicate = INVALID_HANDLE_VALUE;
+    if (!DuplicateHandle(GetCurrentProcess(), guard->file.h, GetCurrentProcess(),
+            &duplicate, 0, FALSE, DUPLICATE_SAME_ACCESS)) return 3;
+    *file_out = duplicate;
+    *guard_out = guard.release();
+    return 0;
+}
+
+extern "C" void mrdesk_close_installed_payload(void* guard) {
+    delete static_cast<PayloadReadGuard*>(guard);
 }
