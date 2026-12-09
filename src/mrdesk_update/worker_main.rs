@@ -34,6 +34,7 @@ extern "C" {
         compiled: *const u16, old_code: *mut u16, new_code: *mut u16) -> i32;
     fn mrdesk_worker_processes(count: *mut u32) -> i32;
     fn mrdesk_worker_legacy_actions(held: *mut c_void, flags: *mut u32) -> i32;
+    fn mrdesk_worker_cached_actions(compiled: *const u16, flags: *mut u32) -> i32;
     fn mrdesk_worker_service_ready() -> i32;
     fn mrdesk_worker_installer_idle() -> i32;
     fn mrdesk_staging_begin(root: *mut *mut c_void, dir: *mut *mut c_void,
@@ -163,6 +164,19 @@ fn process_candidates() -> ResultType<u32> {
     }
 }
 
+fn cached_package_preflight() -> ResultType<()> {
+    let mut flags = 0u32;
+    let code = unsafe { mrdesk_worker_cached_actions(wide(version()).as_ptr(), &mut flags) };
+    if code != 0 {
+        return Err(anyhow!("installed MSI cache audit unavailable ({code})"));
+    }
+    println!("MRDESK_WORKER_CACHED_LEGACY_ACTIONS={flags}");
+    if flags != 0 {
+        return Err(anyhow!("installed MSI contains legacy shutdown actions; automatic upgrade blocked"));
+    }
+    Ok(())
+}
+
 fn service_preflight() -> ResultType<()> {
     let code = unsafe { mrdesk_worker_service_ready() };
     if code != 0 {
@@ -253,6 +267,8 @@ fn run() -> ResultType<()> {
     println!("MRDESK_WORKER_INITIAL_PARTICIPANTS={}", process_candidates()?);
     service_preflight()?;
     println!("MRDESK_WORKER_INITIAL_SERVICE_READY");
+    // Old MSI can run during RemoveExistingProducts. Reject before any download.
+    cached_package_preflight()?;
     let manifest_url = format!("{RELEASE_BASE}download/{}/{MANIFEST}", authenticode::release_tag(&args[1]));
     let client = privileged_http_client(Duration::from_secs(30))?;
     let raw = fetch(&client, &manifest_url, MAX_METADATA)?.ok_or_else(|| anyhow!("missing manifest"))?;
@@ -281,6 +297,7 @@ fn run() -> ResultType<()> {
     let prepared = PreparedInstall::new(&_gate, &mut stage, &manifest, package)?;
     // At present no call to the mutation coordinator exists. No marker,
     // service stop or MSI action is performed by this diagnostic build.
+    cached_package_preflight()?;
     println!("MRDESK_WORKER_TRANSACTION_PREPARED");
     println!("MRDESK_WORKER_TRANSACTION_SIZE={}", prepared.manifest.size);
     println!("MRDESK_WORKER_TRANSACTION_DIGEST_BYTES={}", prepared.digest.len());
