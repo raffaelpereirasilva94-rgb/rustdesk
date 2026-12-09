@@ -1,12 +1,16 @@
 // Isolated homologation only: combine the approved native modules with the
 // exact previously approved laboratory MSI size, digest and signer.
-// Never launch MSI, provision trust, or authorize a production release.
+// Default build is verification only; separate opt-in lab build can invoke MSI.
+// Never provision trust or authorize a production release.
 #ifdef MRDESK_PROTECTED_MSI_TEST
 #include "staging.cc"
 #include <bcrypt.h>
 #include <array>
 #include <vector>
 #include <cstring>
+#ifdef MRDESK_CONTROLLED_MSI_INSTALL_TEST
+#include <msi.h>
+#endif
 
 extern "C" int mrdesk_gate_open(HANDLE*, HANDLE*, HANDLE*);
 extern "C" int mrdesk_gate_try_lock(HANDLE, int);
@@ -92,8 +96,20 @@ bool same_path(const std::wstring& path, HANDLE file) {
 }
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc != 3 || wcscmp(argv[1], L"--verify-lab") != 0 || !valid_id(argv[2]))
-        return 2;
+    if (argc != 3 || !valid_id(argv[2])) return 2;
+    const bool verify_only = wcscmp(argv[1], L"--verify-lab") == 0;
+#ifdef MRDESK_CONTROLLED_MSI_INSTALL_TEST
+    const bool install_lab = wcscmp(argv[1], L"--install-lab") == 0;
+    if (!verify_only && !install_lab) return 2;
+    if (install_lab) {
+        wchar_t machine[MAX_COMPUTERNAME_LENGTH + 1] = {};
+        DWORD count = MAX_COMPUTERNAME_LENGTH + 1;
+        if (!GetComputerNameW(machine, &count) ||
+            _wcsicmp(machine, L"DESKTOP-2LPU914") != 0) return 2;
+    }
+#else
+    if (!verify_only) return 2;
+#endif
     std::wstring root;
     if (!administrator() || !common_root(root)) return 1;
     const std::wstring name = std::wstring(L"MRDesk-UpdateStaging-Lab-") + argv[2];
@@ -138,6 +154,36 @@ int wmain(int argc, wchar_t** argv) {
         return 8;
     }
     std::wprintf(L"MRDESK_PROTECTED_MSI_REVALIDATED\n");
+#ifdef MRDESK_CONTROLLED_MSI_INSTALL_TEST
+    if (install_lab) {
+        // Synchronous laboratory invocation only. Keep the existing gate and
+        // staging handles alive until Windows Installer returns and recheck.
+        // No arbitrary path/properties, no reboot request, no retry or recovery.
+        const INSTALLUILEVEL prior = MsiSetInternalUI(INSTALLUILEVEL_NONE, nullptr);
+        std::wprintf(L"MRDESK_MSI_INSTALL_BEGIN\n");
+        std::fflush(stdout);
+        const UINT result = MsiInstallProductW(path.c_str(), L"REBOOT=ReallySuppress");
+        MsiSetInternalUI(prior, nullptr);
+        std::wprintf(L"WINDOWS_INSTALLER_RESULT=%u\n", result);
+        std::fflush(stdout);
+        std::array<unsigned char, 32> final_digest = {};
+        if (!same_path(path, f.value) || !trusted_acl(d.value) ||
+            !trusted_acl(f.value) || !digest(f.value, final_digest) ||
+            before != final_digest) {
+            std::wprintf(L"MRDESK_MSI_POST_INSTALL_RECHECK_FAILED\n");
+            return 8;
+        }
+        std::wprintf(L"MRDESK_MSI_POST_INSTALL_IDENTITY_PRESERVED\n");
+        if (result == ERROR_SUCCESS) {
+            std::wprintf(L"MRDESK_MSI_INSTALL_RETURNED_SUCCESS\n");
+        } else if (result == ERROR_SUCCESS_REBOOT_REQUIRED) {
+            std::wprintf(L"MRDESK_MSI_INSTALL_REBOOT_REQUIRED\n");
+        } else {
+            std::wprintf(L"MRDESK_MSI_INSTALL_REVIEW_REQUIRED\n");
+        }
+        return static_cast<int>(result);
+    }
+#endif
     return 0;
 }
 #endif
