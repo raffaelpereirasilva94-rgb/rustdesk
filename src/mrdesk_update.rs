@@ -79,6 +79,10 @@ pub(crate) fn download_command(key: &str) -> Option<String> {
     None
 }
 
+pub(crate) fn ui_start(requested: &str) -> String {
+    elevation::request_from_ui(requested).to_string()
+}
+
 pub(crate) fn ui_status() -> String {
     elevation::ui_readiness().to_string()
 }
