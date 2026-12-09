@@ -43,6 +43,9 @@ extern "C" {
     fn mrdesk_open_installed_payload(relative: *const u16, file: *mut Raw,
         guard: *mut Raw) -> i32;
     fn mrdesk_close_installed_payload(guard: Raw);
+    fn mrdesk_scan_installed_payload(output: *mut u16, capacity: u32,
+        written: *mut u32, guard: *mut Raw) -> i32;
+    fn mrdesk_close_payload_tree(guard: Raw);
     fn mrdesk_worker_service_ready() -> i32;
     fn mrdesk_worker_installer_idle() -> i32;
     fn mrdesk_staging_begin(root: *mut *mut c_void, dir: *mut *mut c_void,
@@ -203,10 +206,41 @@ impl InstalledFile {
     }
 }
 
-// Read-only expected-file comparison. This verifies every catalog entry,
-// not the absence of unexpected executable files or an atomic tree snapshot.
-// Do not use the count alone to release the persistent marker.
-fn verify_installed_payload(entries: &[payload_catalog::Entry]) -> ResultType<usize> {
+// Hold the full native inventory throughout the hash pass and repeat the
+// enumeration before returning. This is a bounded read-only observation,
+// not an atomic filesystem snapshot or a defense against privileged writers.
+struct PayloadTreeGuard(Raw);
+impl Drop for PayloadTreeGuard {
+    fn drop(&mut self) { unsafe { mrdesk_close_payload_tree(self.0) } }
+}
+fn scan_installed_tree() -> ResultType<(PayloadTreeGuard, String)> {
+    let mut buffer = vec![0u16; 4 * 1024 * 1024];
+    let mut written = 0u32;
+    let mut raw = std::ptr::null_mut();
+    let code = unsafe { mrdesk_scan_installed_payload(buffer.as_mut_ptr(),
+        buffer.len() as u32, &mut written, &mut raw) };
+    if code != 0 || raw.is_null() {
+        return Err(anyhow!("protected installed tree rejected ({code})"));
+    }
+    let guard = PayloadTreeGuard(raw);
+    if written == 0 || written as usize > buffer.len() {
+        return Err(anyhow!("invalid installed tree length"));
+    }
+    Ok((guard, String::from_utf16(&buffer[..written as usize])?))
+}
+
+struct VerifiedPayload {
+    _initial_tree: PayloadTreeGuard,
+    _final_tree: PayloadTreeGuard,
+    count: usize,
+}
+
+// Verify both the names of all installed objects and each expected file's
+// bytes. The caller must keep the returned guards until its final decision.
+// No marker removal or installation authority follows from this alone.
+fn verify_installed_payload(entries: &[payload_catalog::Entry]) -> ResultType<VerifiedPayload> {
+    let (initial, listing) = scan_installed_tree()?;
+    payload_catalog::compare_tree(entries, &listing)?;
     let mut identities = std::collections::BTreeSet::new();
     for entry in entries {
         let mut opened = InstalledFile::open(entry)?;
@@ -219,11 +253,12 @@ fn verify_installed_payload(entries: &[payload_catalog::Entry]) -> ResultType<us
         if identity(&opened.file, false)? != before {
             return Err(anyhow!("installed payload identity changed: {}", entry.path));
         }
-        // Keep the guard live through the last identity check. The file is
-        // dropped before its guard by field declaration order.
         let _ = &opened.guard;
     }
-    Ok(identities.len())
+    let (final_tree, final_listing) = scan_installed_tree()?;
+    payload_catalog::compare_tree(entries, &final_listing)?;
+    Ok(VerifiedPayload { _initial_tree: initial, _final_tree: final_tree,
+        count: identities.len() })
 }
 
 fn process_candidates() -> ResultType<u32> {
@@ -298,7 +333,7 @@ impl<'a> PreparedInstall<'a> {
     // The caller must retain the gate and durable marker until all final
     // integrity and recovery checks are implemented.
     #[allow(dead_code)]
-    fn verify_installed_files(&self) -> ResultType<usize> {
+    fn verify_installed_files(&self) -> ResultType<VerifiedPayload> {
         let entries = read_payload_catalog(self.stage)?;
         verify_installed_payload(&entries)
     }
