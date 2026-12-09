@@ -659,4 +659,106 @@ namespace {
 }
 }
 
+
+namespace {
+// No public entry point. This is the transaction body for later integration
+// with the signed Rust manifest. Until the post-install identity/recovery
+// contract is finished, no caller is allowed to activate this function.
+enum class TransactionResult {
+    refused_before_marker,
+    pending_recovery,
+    installer_completed_pending_verification
+};
+
+bool stopped_and_drained() {
+    ServiceHandle scm, svc;
+    scm.h = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm.h) return false;
+    svc.h = OpenServiceW(scm.h, L"MRDesk", SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS);
+    std::wstring image;
+    SERVICE_STATUS_PROCESS status = {};
+    if (!svc.h || !expected_service(svc.h, image) ||
+        !service_status(svc.h, status) || status.dwCurrentState != SERVICE_STOPPED)
+        return false;
+    std::vector<DWORD> candidates;
+    if (!candidate_pids(candidates) || !candidates.empty()) return false;
+    Handle snapshot;
+    snapshot.h = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot.h == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W entry = {};
+    entry.dwSize = sizeof(entry);
+    if (!Process32FirstW(snapshot.h, &entry)) return false;
+    do {
+        if (_wcsicmp(entry.szExeFile, L"RuntimeBroker_rustdesk.exe") == 0)
+            return false;
+    } while (Process32NextW(snapshot.h, &entry));
+    return GetLastError() == ERROR_NO_MORE_FILES;
+}
+
+// The caller must retain its live exclusive Gate, exact verified stage
+// handle and signed manifest throughout this function. The digest must have
+// been recomputed against that held handle by Rust immediately before entry.
+// No path, options or arbitrary MSI properties cross the external CLI.
+[[maybe_unused]] TransactionResult execute_prepared_transaction(
+    HANDLE gate_root, HANDLE gate_dir, HANDLE held_stage,
+    const mrdesk::InstallRecord& record, UINT& installer_result) {
+    installer_result = ERROR_INSTALL_FAILURE;
+    if (!elevated() || mrdesk_validate_runtime_worker_self(signer) != 0 ||
+        mrdesk_worker_installer_idle() != 0 || mrdesk_worker_service_ready() != 0)
+        return TransactionResult::refused_before_marker;
+
+    wchar_t old_code[39] = {}, new_code[39] = {};
+    unsigned old_flags = 0, new_flags = 0, candidates = 0;
+    if (mrdesk_worker_inspect_msi(held_stage, record.new_version.c_str(),
+            record.old_version.c_str(), old_code, new_code) != 0 ||
+        _wcsicmp(old_code, record.old_product.c_str()) != 0 ||
+        _wcsicmp(new_code, record.new_product.c_str()) != 0 ||
+        mrdesk_worker_cached_actions(record.old_version.c_str(), &old_flags) != 0 ||
+        old_flags || mrdesk_worker_legacy_actions(held_stage, &new_flags) != 0 ||
+        new_flags || mrdesk_worker_processes(&candidates) != 0)
+        return TransactionResult::refused_before_marker;
+
+    Handle root, dir, file;
+    LARGE_INTEGER size = {};
+    if (mrdesk_staging_open(&root.h, &dir.h, &file.h) != 0 ||
+        !same_regular_file(held_stage, file.h) || !GetFileSizeEx(file.h, &size) ||
+        size.QuadPart <= 0 || static_cast<unsigned long long>(size.QuadPart) != record.size)
+        return TransactionResult::refused_before_marker;
+    wchar_t buffer[MAX_PATH] = {};
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_COMMON_APPDATA, nullptr,
+            SHGFP_TYPE_CURRENT, buffer))) return TransactionResult::refused_before_marker;
+    const std::wstring path = std::wstring(buffer) + L"\\MRDesk-UpdateStaging\\MRDesk-Tecnico.msi";
+
+    mrdesk::InstallPending pending;
+    // On any create/flush error a partial marker might exist. Do not clear it.
+    if (!pending.create(gate_root, gate_dir, record) || !pending.durable())
+        return TransactionResult::pending_recovery;
+    if (!stop_service_cooperatively(pending) || !pending.durable() ||
+        !stopped_and_drained() || mrdesk_worker_installer_idle() != 0)
+        return TransactionResult::pending_recovery;
+    Handle check_root, check_dir, check_file;
+    if (mrdesk_staging_open(&check_root.h, &check_dir.h, &check_file.h) != 0 ||
+        !same_regular_file(held_stage, check_file.h) ||
+        mrdesk_worker_inspect_msi(held_stage, record.new_version.c_str(),
+            record.old_version.c_str(), old_code, new_code) != 0 ||
+        _wcsicmp(old_code, record.old_product.c_str()) != 0 ||
+        _wcsicmp(new_code, record.new_product.c_str()) != 0 ||
+        mrdesk_worker_cached_actions(record.old_version.c_str(), &old_flags) != 0 ||
+        old_flags || !pending.durable() || !stopped_and_drained() ||
+        mrdesk_worker_installer_idle() != 0)
+        return TransactionResult::pending_recovery;
+
+    // Same API as the homologated laboratory installation. No automatic
+    // reboot, retry, downgrade, or arbitrary command-line properties.
+    const INSTALLUILEVEL previous = MsiSetInternalUI(INSTALLUILEVEL_NONE, nullptr);
+    installer_result = MsiInstallProductW(path.c_str(), L"REBOOT=ReallySuppress");
+    MsiSetInternalUI(previous, nullptr);
+    // Even a successful return is not proof of the expected installed
+    // binaries/service or of transaction recovery. Keep the marker on disk.
+    return installer_result == ERROR_SUCCESS
+        ? TransactionResult::installer_completed_pending_verification
+        : TransactionResult::pending_recovery;
+}
+}
+
 #endif
