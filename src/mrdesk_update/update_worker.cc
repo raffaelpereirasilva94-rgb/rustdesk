@@ -261,13 +261,14 @@ int wmain(int argc, wchar_t** argv) {
 // Standalone Rust worker owns all three handles and releases the exclusive
 // lock only after the protected staging guard is dropped. No second lease.
 extern "C" int mrdesk_validate_runtime_worker_self(const unsigned char*);
-extern "C" int mrdesk_launch_worker_runtime(const wchar_t*, const unsigned char*);
+extern "C" int mrdesk_launch_worker_runtime(const wchar_t*, const unsigned char*, int);
 extern "C" int mrdesk_wait_worker_origin(ULONG_PTR);
 
 // Only the internal, already elevated diagnostic path can start the copy.
-extern "C" int mrdesk_worker_handoff(const wchar_t* requested) {
+extern "C" int mrdesk_worker_handoff(const wchar_t* requested, int interactive) {
     if (!elevated() || mrdesk_validate_worker_self(signer) != 0) return 1;
-    return mrdesk_launch_worker_runtime(requested, signer);
+    if (interactive != 0 && interactive != 1) return 1;
+    return mrdesk_launch_worker_runtime(requested, signer, interactive);
 }
 
 extern "C" int mrdesk_worker_wait_origin(ULONG_PTR parent) {
@@ -782,6 +783,41 @@ bool transaction_lab_machine() {
         _wcsicmp(machine, L"DESKTOP-2LPU914") == 0;
 }
 
+// Refuse to start a transaction while any named candidate runs with a
+// non-System token. This is a conservative desktop/tray preflight, not
+// proof of the role of a System process. The existing service stop and
+// full process drain remain mandatory before MSI. Never close a process.
+bool desktop_candidates_closed() {
+    unsigned count = 0;
+    if (mrdesk_worker_processes(&count) != 0) return false;
+    std::vector<DWORD> initial, final;
+    if (!candidate_pids(initial) || initial.size() != count) return false;
+    std::vector<std::unique_ptr<Handle>> pinned;
+    for (const DWORD pid : initial) {
+        auto process = std::make_unique<Handle>();
+        process->h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!process->h || WaitForSingleObject(process->h, 0) != WAIT_TIMEOUT) return false;
+        Handle token;
+        if (!OpenProcessToken(process->h, TOKEN_QUERY, &token.h)) return false;
+        DWORD needed = 0;
+        if (GetTokenInformation(token.h, TokenUser, nullptr, 0, &needed) ||
+            GetLastError() != ERROR_INSUFFICIENT_BUFFER || !needed || needed > 65536)
+            return false;
+        std::vector<unsigned char> bytes(needed);
+        if (!GetTokenInformation(token.h, TokenUser, bytes.data(), needed, &needed))
+            return false;
+        const auto* user = reinterpret_cast<const TOKEN_USER*>(bytes.data());
+        if (!user->User.Sid || !IsValidSid(user->User.Sid) ||
+            !IsWellKnownSid(user->User.Sid, WinLocalSystemSid)) return false;
+        if (mrdesk_gate_query_participant(pid) != 0) return false;
+        pinned.push_back(std::move(process));
+    }
+    if (!candidate_pids(final) || final != initial) return false;
+    for (const auto& process : pinned)
+        if (WaitForSingleObject(process->h, 0) != WAIT_TIMEOUT) return false;
+    return true;
+}
+
 bool stopped_and_drained() {
     ServiceHandle scm, svc;
     scm.h = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
@@ -888,6 +924,8 @@ bool verify_completed_registration(const mrdesk::InstallRecord& record,
             SHGFP_TYPE_CURRENT, buffer))) return TransactionResult::refused_before_marker;
     const std::wstring path = std::wstring(buffer) + L"\\MRDesk-UpdateStaging\\MRDesk-Tecnico.msi";
 
+    if (!desktop_candidates_closed()) return TransactionResult::refused_before_marker;
+
     mrdesk::InstallPending pending;
     // On any create/flush error a partial marker might exist. Do not clear it.
     if (!pending.create(gate_root, gate_dir, record) || !pending.durable())
@@ -937,6 +975,41 @@ bool verify_completed_registration(const mrdesk::InstallRecord& record,
 // Native machine restriction is checked again inside both mutation bridges.
 extern "C" int mrdesk_worker_transaction_lab() {
     return transaction_lab_machine() ? 1 : 0;
+}
+
+// The runtime asks for explicit cooperative closure BEFORE taking its
+// final gate. No transaction or session lock is held during the dialog.
+#pragma comment(lib, "User32.lib")
+extern "C" int mrdesk_worker_confirm_desktop_close() {
+    if (!transaction_lab_machine() || !elevated() ||
+        mrdesk_validate_runtime_worker_self(signer) != 0) return 1;
+    return MessageBoxW(nullptr,
+        L"Encerre normalmente as janelas e o \u00edcone da bandeja do MRDesk. "
+        L"N\u00e3o encerre atendimentos em andamento. Depois de fechar o aplicativo, "
+        L"clique em OK. A atualiza\u00e7\u00e3o ser\u00e1 bloqueada se houver conex\u00f5es "
+        L"ou processos incompat\u00edveis.",
+        L"MRDesk - Atualiza\u00e7\u00e3o", MB_OKCANCEL | MB_ICONINFORMATION |
+        MB_SETFOREGROUND | MB_DEFBUTTON2) == IDOK ? 0 : 2;
+}
+
+extern "C" int mrdesk_worker_desktop_closed() {
+    return transaction_lab_machine() && elevated() &&
+        mrdesk_validate_runtime_worker_self(signer) == 0 &&
+        desktop_candidates_closed() ? 0 : 1;
+}
+
+// Independent final feedback from the runtime, AFTER run() releases the
+// Gate and file guards. No user-controlled strings or success on handoff.
+extern "C" void mrdesk_worker_show_ui_result(int status) {
+    if (!transaction_lab_machine() || !elevated()) return;
+    const wchar_t* message = status == 0
+        ? L"Atualiza\u00e7\u00e3o confirmada. Abra o MRDesk pelo menu Iniciar."
+        : status == 2
+        ? L"Atualiza\u00e7\u00e3o cancelada antes da instala\u00e7\u00e3o."
+        : L"Atualiza\u00e7\u00e3o n\u00e3o confirmada. Verifique o estado do MRDesk "
+          L"antes de tentar novamente. Se necess\u00e1rio, solicite suporte.";
+    MessageBoxW(nullptr, message, L"MRDesk - Atualiza\u00e7\u00e3o",
+        MB_OK | MB_SETFOREGROUND | (status == 0 ? MB_ICONINFORMATION : MB_ICONWARNING));
 }
 
 // Internal laboratory bridge. No arbitrary paths or MSI properties.
