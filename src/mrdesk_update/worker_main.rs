@@ -151,10 +151,12 @@ fn inspect_msi(stage: &Stage, requested: &str) -> ResultType<PackageIdentity> {
 
 fn process_candidates() -> ResultType<u32> {
     let mut count = 0;
-    if unsafe { mrdesk_worker_processes(&mut count) } != 0 {
-        return Err(anyhow!("MRDesk process inventory unavailable"));
+    match unsafe { mrdesk_worker_processes(&mut count) } {
+        0 => Ok(count),
+        2 => Err(anyhow!("other MRDesk or RustDesk instance detected")),
+        3 => Err(anyhow!("process does not confirm Gate V3 participation")),
+        _ => Err(anyhow!("MRDesk process inventory unknown or changed")),
     }
-    Ok(count)
 }
 
 fn run() -> ResultType<()> {
@@ -172,6 +174,9 @@ fn run() -> ResultType<()> {
     let key = trusted_key()?.ok_or_else(|| anyhow!("missing update key"))?;
     // Preflight owns the only exclusive gate. No UI snapshot can substitute.
     let _gate = gate(&args[1])?;
+    // Avoid downloading into staging when a known incompatible process is
+    // already present. Observe again after network and package verification.
+    println!("MRDESK_WORKER_INITIAL_PARTICIPANTS={}", process_candidates()?);
     let manifest_url = format!("{RELEASE_BASE}download/{}/{MANIFEST}", authenticode::release_tag(&args[1]));
     let client = privileged_http_client(Duration::from_secs(30))?;
     let raw = fetch(&client, &manifest_url, MAX_METADATA)?.ok_or_else(|| anyhow!("missing manifest"))?;
