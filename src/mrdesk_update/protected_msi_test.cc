@@ -10,10 +10,11 @@
 #include <cstring>
 #ifdef MRDESK_CONTROLLED_MSI_INSTALL_TEST
 #include <msi.h>
+#include <sddl.h>
 #endif
 
 extern "C" int mrdesk_gate_open(HANDLE*, HANDLE*, HANDLE*);
-extern "C" int mrdesk_gate_try_lock(HANDLE, int);
+extern "C" int mrdesk_gate_try_admission(HANDLE, int);
 extern "C" void mrdesk_gate_unlock(HANDLE);
 extern "C" int mrdesk_verify_authenticode(const wchar_t*, HANDLE, unsigned char*);
 
@@ -86,6 +87,72 @@ bool digest(HANDLE file, std::array<unsigned char, 32>& bytes) {
         SetFilePointerEx(file, zero, nullptr, FILE_BEGIN);
 }
 
+#ifdef MRDESK_CONTROLLED_MSI_INSTALL_TEST
+constexpr wchar_t product_code[] = L"{B982D2BB-A19C-4523-9580-39D7A8691F47}";
+constexpr wchar_t product_version[] = L"0.2.1.0";
+
+// Fixed protected path, laboratory payload only. Call with the validated
+// exclusive gate and its ancestors held. Never overwrite a pending marker.
+bool create_install_marker(const std::wstring& path, const std::string& payload,
+                           HANDLE gate_dir, Handle& marker) {
+    SecurityMemory sd;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)", SDDL_REVISION_1,
+            &sd.value, nullptr)) return false;
+    SECURITY_ATTRIBUTES sa = {sizeof(SECURITY_ATTRIBUTES), sd.value, FALSE};
+    marker.value = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE,
+        0, &sa, CREATE_NEW,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH, nullptr);
+    BY_HANDLE_FILE_INFORMATION meta = {}, parent = {};
+    if (!info(marker.value, false, meta) ||
+        !info(gate_dir, true, parent) ||
+        meta.dwVolumeSerialNumber != parent.dwVolumeSerialNumber ||
+        !trusted_acl(marker.value)) return false;
+    DWORD written = 0;
+    const DWORD length = static_cast<DWORD>(payload.size());
+    return WriteFile(marker.value, payload.data(), length, &written, nullptr) &&
+        written == length && FlushFileBuffers(marker.value);
+}
+
+// Clear only the exact marker created by this live operation, by handle.
+// Do not expose a command to clear a marker left by an interrupted installer.
+bool clear_install_marker(HANDLE marker, const std::string& payload) {
+    BY_HANDLE_FILE_INFORMATION meta = {};
+    LARGE_INTEGER size = {}, zero = {};
+    const DWORD length = static_cast<DWORD>(payload.size());
+    std::vector<char> bytes(length);
+    DWORD read = 0;
+    if (!info(marker, false, meta) || !trusted_acl(marker) ||
+        !GetFileSizeEx(marker, &size) || size.QuadPart != length ||
+        !SetFilePointerEx(marker, zero, nullptr, FILE_BEGIN) ||
+        !ReadFile(marker, bytes.data(), length, &read, nullptr) ||
+        read != length || std::memcmp(bytes.data(), payload.data(), length) != 0)
+        return false;
+    FILE_DISPOSITION_INFO disposition = {};
+    disposition.DeleteFile = TRUE;
+    return SetFileInformationByHandle(marker, FileDispositionInfo,
+        &disposition, sizeof(disposition)) != FALSE;
+}
+
+bool marker_absent(const std::wstring& path) {
+    Handle h;
+    h.value = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+        nullptr);
+    return h.value == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND;
+}
+
+bool installed_expected_product() {
+    if (MsiQueryProductStateW(product_code) != INSTALLSTATE_DEFAULT) return false;
+    wchar_t version[64] = {};
+    DWORD length = static_cast<DWORD>(sizeof(version) / sizeof(version[0]));
+    return MsiGetProductInfoExW(product_code, nullptr, MSIINSTALLCONTEXT_MACHINE,
+        L"VersionString", version, &length) == ERROR_SUCCESS &&
+        wcscmp(version, product_version) == 0;
+}
+#endif
+
 bool same_path(const std::wstring& path, HANDLE file) {
     BY_HANDLE_FILE_INFORMATION a = {}, b = {};
     Handle named;
@@ -118,10 +185,14 @@ int wmain(int argc, wchar_t** argv) {
     Reservation gate;
     if (mrdesk_gate_open(&gate.root.value, &gate.dir.value, &gate.file.value) != 0)
         return 1;
-    const int locked = mrdesk_gate_try_lock(gate.file.value, 1);
+    const int locked = mrdesk_gate_try_admission(gate.file.value, 1);
     if (locked == 1) {
         std::wprintf(L"MRDESK_PROTECTED_MSI_GATE_BUSY\n");
         return 3;
+    }
+    if (locked == 3) {
+        std::wprintf(L"MRDESK_PROTECTED_MSI_PENDING_BLOCKED\n");
+        return 9;
     }
     if (locked != 0) return 1;
     gate.locked = true;
@@ -159,6 +230,25 @@ int wmain(int argc, wchar_t** argv) {
         // Synchronous laboratory invocation only. Keep the existing gate and
         // staging handles alive until Windows Installer returns and recheck.
         // No arbitrary path/properties, no reboot request, no retry or recovery.
+        // This fixture is a clean-install test only, never an upgrade.
+        if (MsiQueryProductStateW(product_code) != INSTALLSTATE_UNKNOWN) {
+            std::wprintf(L"MRDESK_MSI_CLEAN_INSTALL_REQUIRED\n");
+            return 10;
+        }
+        const std::wstring pending = root + L"\\MRDesk-UpdateGate\\install.pending";
+        const std::wstring id(argv[2]);
+        const std::string payload = "MRDESK_MSI_LAB_V1\n"
+            "product={B982D2BB-A19C-4523-9580-39D7A8691F47}\n"
+            "version=0.2.1.0\n"
+            "sha256=113AE93443F41B090073D70651C302161DA9380A19D3A742A5FA2D512945CD79\n"
+            "lab=" + std::string(id.begin(), id.end()) + "\n";
+        Handle marker;
+        if (!create_install_marker(pending, payload, gate.dir.value, marker)) {
+            std::wprintf(L"MRDESK_MSI_PENDING_CREATE_FAILED\n");
+            return 11;
+        }
+        std::wprintf(L"MRDESK_MSI_PENDING_MARKER_FLUSHED\n");
+        std::fflush(stdout);
         const INSTALLUILEVEL prior = MsiSetInternalUI(INSTALLUILEVEL_NONE, nullptr);
         std::wprintf(L"MRDESK_MSI_INSTALL_BEGIN\n");
         std::fflush(stdout);
@@ -175,6 +265,21 @@ int wmain(int argc, wchar_t** argv) {
         }
         std::wprintf(L"MRDESK_MSI_POST_INSTALL_IDENTITY_PRESERVED\n");
         if (result == ERROR_SUCCESS) {
+            if (!installed_expected_product()) {
+                std::wprintf(L"MRDESK_MSI_PRODUCT_REVIEW_REQUIRED\n");
+                return 12;
+            }
+            std::wprintf(L"MRDESK_MSI_EXPECTED_PRODUCT_CONFIRMED\n");
+            if (!clear_install_marker(marker.value, payload)) {
+                std::wprintf(L"MRDESK_MSI_PENDING_CLEAR_FAILED\n");
+                return 13;
+            }
+            CloseHandle(marker.release());
+            if (!marker_absent(pending)) {
+                std::wprintf(L"MRDESK_MSI_PENDING_CLEAR_FAILED\n");
+                return 13;
+            }
+            std::wprintf(L"MRDESK_MSI_PENDING_MARKER_CLEARED\n");
             std::wprintf(L"MRDESK_MSI_INSTALL_RETURNED_SUCCESS\n");
         } else if (result == ERROR_SUCCESS_REBOOT_REQUIRED) {
             std::wprintf(L"MRDESK_MSI_INSTALL_REBOOT_REQUIRED\n");
