@@ -108,7 +108,7 @@ fn reopen(file: &File, access: u32, sharing: u32) -> ResultType<File> {
     Ok(unsafe { File::from_raw_handle(handle.cast()) })
 }
 
-fn identity(file: &File) -> ResultType<(u32, u32, u32)> {
+pub(super) fn identity(file: &File) -> ResultType<(u32, u32, u32)> {
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     if unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &mut info) } == 0 {
         return Err(std::io::Error::last_os_error().into());
@@ -207,7 +207,7 @@ fn temporary_file() -> ResultType<TemporaryDownload> {
     Err(anyhow!("cannot create temporary download file"))
 }
 
-fn verify_bytes<F: Read + Seek>(
+pub(super) fn verify_bytes<F: Read + Seek>(
     file: &mut F, expected_size: u64, expected_hash: &str,
     mut progress: impl FnMut() -> ResultType<()>,
 ) -> ResultType<()> {
