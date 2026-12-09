@@ -260,14 +260,31 @@ int wmain(int argc, wchar_t** argv) {
 #else
 // Standalone Rust worker owns all three handles and releases the exclusive
 // lock only after the protected staging guard is dropped. No second lease.
+extern "C" int mrdesk_validate_runtime_worker_self(const unsigned char*);
+extern "C" int mrdesk_launch_worker_runtime(const wchar_t*, const unsigned char*);
+extern "C" int mrdesk_wait_worker_origin(ULONG_PTR);
+
+// Only the internal, already elevated diagnostic path can start the copy.
+extern "C" int mrdesk_worker_handoff(const wchar_t* requested) {
+    if (!elevated() || mrdesk_validate_worker_self(signer) != 0) return 1;
+    return mrdesk_launch_worker_runtime(requested, signer);
+}
+
+extern "C" int mrdesk_worker_wait_origin(ULONG_PTR parent) {
+    if (!elevated() || mrdesk_validate_runtime_worker_self(signer) != 0) return 1;
+    return mrdesk_wait_worker_origin(parent);
+}
+
 extern "C" int mrdesk_worker_preflight(const wchar_t* requested_arg,
-    const wchar_t* compiled_arg, HANDLE* root, HANDLE* dir, HANDLE* file) {
+    const wchar_t* compiled_arg, int runtime, HANDLE* root, HANDLE* dir, HANDLE* file) {
     if (!root || !dir || !file || root == dir || root == file || dir == file) return 2;
     *root = *dir = *file = INVALID_HANDLE_VALUE;
     Version requested = {}, compiled = {}, installed = {};
     if (!parse_version(requested_arg, false, requested) ||
         !parse_version(compiled_arg, false, compiled) || requested <= compiled) return 2;
-    if (!elevated() || mrdesk_validate_worker_self(signer) != 0) return 3;
+    if (!elevated() || (runtime != 0 && runtime != 1) ||
+        (runtime ? mrdesk_validate_runtime_worker_self(signer) :
+            mrdesk_validate_worker_self(signer)) != 0) return 3;
     Gate gate;
     if (mrdesk_gate_open(&gate.root.h, &gate.dir.h, &gate.file.h) != 0) return 4;
     const int admission = mrdesk_gate_try_admission(gate.file.h, 1);
