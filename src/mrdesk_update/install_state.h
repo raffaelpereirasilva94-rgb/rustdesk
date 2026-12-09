@@ -44,4 +44,9 @@ private:
 
 // Read-only diagnostic. Never removes a pending object or grants admission.
 PendingStatus pending_status(HANDLE gate_root, HANDLE gate_dir);
+
+// Existing record observation only. Requires exclusive raw Gate reservation.
+// Caller owns marker_out on success; no DELETE or write access is granted.
+bool read_pending(HANDLE gate_root, HANDLE gate_dir, unsigned char* output,
+    unsigned capacity, unsigned* written, HANDLE* marker_out);
 }
