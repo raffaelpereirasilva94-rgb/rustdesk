@@ -25,12 +25,16 @@ use release_contract::*;
 mod authenticode;
 mod file_verify;
 mod payload_catalog;
+mod recovery_record;
 
 #[link(name = "mrdesk_worker_native", kind = "static")]
 extern "C" {
     fn mrdesk_worker_preflight(requested: *const u16, compiled: *const u16, runtime: i32,
         root: *mut *mut c_void, dir: *mut *mut c_void, file: *mut *mut c_void) -> i32;
     fn mrdesk_gate_unlock(file: *mut c_void);
+    fn mrdesk_worker_observe_pending(root: *mut Raw, dir: *mut Raw,
+        file: *mut Raw, marker: *mut Raw, output: *mut u8,
+        capacity: u32, written: *mut u32) -> i32;
     fn mrdesk_worker_handoff(requested: *const u16) -> i32;
     fn mrdesk_worker_wait_origin(parent: usize) -> i32;
     fn mrdesk_worker_inspect_msi(held: *mut c_void, requested: *const u16,
@@ -89,6 +93,59 @@ fn gate(requested: &str, runtime: bool) -> ResultType<Gate> {
     if code != 0 { return Err(anyhow!("worker preflight rejected ({code})")); }
     let (file, _dir, _root) = handles(root, dir, file)?;
     Ok(Gate { file, _dir, _root })
+}
+
+// The marker and gate stay live throughout recovery observation, and are
+// closed in that order. No permission to clear or modify the marker.
+struct RecoveryObservation {
+    record: recovery_record::RecoveryRecord,
+    _marker: File,
+    _gate: Gate,
+}
+
+fn observe_pending() -> ResultType<RecoveryObservation> {
+    let (mut root, mut dir, mut file, mut marker) =
+        (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+    let mut bytes = [0u8; 1024];
+    let mut written = 0;
+    let result = unsafe { mrdesk_worker_observe_pending(&mut root, &mut dir,
+        &mut file, &mut marker, bytes.as_mut_ptr(), bytes.len() as u32, &mut written) };
+    if result != 0 {
+        return Err(anyhow!("pending transaction observation rejected ({result})"));
+    }
+    let (file, _dir, _root) = handles(root, dir, file)?;
+    let gate = Gate { file, _dir, _root };
+    if !valid_handle(marker) {
+        return Err(anyhow!("invalid recovery marker handle"));
+    }
+    let marker = unsafe { File::from_raw_handle(marker) };
+    if written == 0 || written as usize > bytes.len() {
+        return Err(anyhow!("invalid recovery marker length"));
+    }
+    let record = recovery_record::parse(&bytes[..written as usize])?;
+    Ok(RecoveryObservation { record, _marker: marker, _gate: gate })
+}
+
+// An ordinary blocked update may diagnose its pending predecessor but must
+// never silently continue to installation or clear a pending marker.
+fn diagnose_pending(key: &PublicKey) -> ResultType<()> {
+    let observation = observe_pending()?;
+    let record = &observation.record;
+    let url = format!("{RELEASE_BASE}download/{}/{MANIFEST}",
+        authenticode::release_tag(&record.new_version));
+    let client = privileged_http_client(Duration::from_secs(30))?;
+    let raw = fetch(&client, &url, MAX_METADATA)?
+        .ok_or_else(|| anyhow!("recovery release metadata unavailable"))?;
+    let sig = fetch(&client, &format!("{url}.sig"), 256)?
+        .ok_or_else(|| anyhow!("recovery release signature unavailable"))?;
+    let manifest = verify_manifest(&raw, &sig, key)?;
+    record.match_manifest(&manifest)?;
+    println!("MRDESK_WORKER_RECOVERY_MANIFEST_MATCH");
+    println!("MRDESK_WORKER_RECOVERY_TARGET={}", record.new_version);
+    // GUIDs and installed state still need independent package inspection.
+    // Neither this observation nor the matching manifest permits deletion.
+    println!("MRDESK_WORKER_RECOVERY_REQUIRED");
+    Ok(())
 }
 
 fn identity(file: &File, directory: bool) -> ResultType<(u32, u32, u32)> {
@@ -398,7 +455,19 @@ fn run() -> ResultType<Outcome> {
     }
     // No lock inheritance: the runtime independently obtains the gate.
     // A session admitted in the handoff interval blocks this fresh attempt.
-    let _gate = gate(&args[1], runtime)?;
+    let _gate = match gate(&args[1], runtime) {
+        Ok(gate) => gate,
+        Err(err) => {
+            // Only the installed, authenticated worker can enter this
+            // read-only recovery diagnostic. A runtime copy is not trusted
+            // to observe a later release's pending record.
+            if !runtime && err.to_string() == "worker preflight rejected (7)" {
+                diagnose_pending(&key)?;
+                return Err(anyhow!("pending update requires recovery; installation blocked"));
+            }
+            return Err(err);
+        }
+    };
     // Avoid downloading into staging when a known incompatible process is
     // already present. Observe again after network and package verification.
     println!("MRDESK_WORKER_INITIAL_PARTICIPANTS={}", process_candidates()?);
