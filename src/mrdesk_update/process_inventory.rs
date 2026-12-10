@@ -46,11 +46,13 @@ fn process_ids() -> ResultType<BTreeSet<u32>> {
     impl Drop for Snapshot {
         fn drop(&mut self) { unsafe { let _ = CloseHandle(self.0); } }
     }
-    let snapshot = Snapshot(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)? });
+    let snapshot = Snapshot(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
+        .map_err(|err| anyhow!("process snapshot failed: {:?}", err.code()))?);
     let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
     entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
     // Enumeration failure, including an empty/partial snapshot, is unknown.
-    unsafe { Process32FirstW(snapshot.0, &mut entry)?; }
+    unsafe { Process32FirstW(snapshot.0, &mut entry) }
+        .map_err(|err| anyhow!("first process enumeration failed: {:?}", err.code()))?;
     let mut pids = BTreeSet::new();
     loop {
         let end = entry.szExeFile.iter().position(|&c| c == 0)
@@ -60,7 +62,7 @@ fn process_ids() -> ResultType<BTreeSet<u32>> {
         }
         if let Err(err) = unsafe { Process32NextW(snapshot.0, &mut entry) } {
             if err.code() != windows::core::HRESULT::from_win32(ERROR_NO_MORE_FILES.0) {
-                return Err(anyhow!("incomplete process inventory"));
+                return Err(anyhow!("incomplete process inventory: {:?}", err.code()));
             }
             break;
         }
@@ -94,7 +96,8 @@ impl Inventory {
 pub(super) fn inspect(peer_pid: Option<u32>) -> Inventory {
     let mut result = Inventory::default();
     let run = || -> ResultType<Inventory> {
-        let own_path = normalized(&std::env::current_exe()?)
+        let own_path = normalized(&std::env::current_exe()
+            .map_err(|_| anyhow!("cannot obtain current executable"))?)
             .ok_or_else(|| anyhow!("cannot resolve current executable"))?;
         let self_pid = std::process::id();
         let initial = process_ids()?;
@@ -108,9 +111,20 @@ pub(super) fn inspect(peer_pid: Option<u32>) -> Inventory {
         }
         let mut counts = Inventory::default();
         for &pid in &initial {
-            let same = crate::platform::windows::get_process_executable_path(pid)
-                .ok().and_then(|p| normalized(&p))
-                .map(|p| p.as_os_str().to_string_lossy().eq_ignore_ascii_case(
+            let path = match crate::platform::windows::get_process_executable_path(pid) {
+                Ok(path) => {
+                    let resolved = normalized(&path);
+                    if resolved.is_none() {
+                        hbb_common::log::warn!("MRDesk inventory: pid={} path normalization failed", pid);
+                    }
+                    resolved
+                }
+                Err(_) => {
+                    hbb_common::log::warn!("MRDesk inventory: pid={} executable query failed", pid);
+                    None
+                }
+            };
+            let same = path.map(|p| p.as_os_str().to_string_lossy().eq_ignore_ascii_case(
                     &own_path.as_os_str().to_string_lossy()));
             let confirmed = same == Some(true)
                 && super::session_lock::confirms_participation(pid);
@@ -118,7 +132,12 @@ pub(super) fn inspect(peer_pid: Option<u32>) -> Inventory {
             // and the per-process gate evidence. Other known processes must
             // each provide their own diagnostic response.
             let confirmed = confirmed && (pid != self_pid || super::session_lock::enabled());
-            match classify(pid, self_pid, confirmed, same) {
+            let kind = classify(pid, self_pid, confirmed, same);
+            if !matches!(&kind, Kind::Local | Kind::Responded) {
+                hbb_common::log::warn!("MRDesk inventory: pid={} local={} classification={:?}",
+                    pid, pid == self_pid, kind);
+            }
+            match kind {
                 Kind::Local => counts.local += 1,
                 Kind::Responded => counts.responded += 1,
                 Kind::SamePathUnconfirmed => counts.unconfirmed += 1,
@@ -128,15 +147,26 @@ pub(super) fn inspect(peer_pid: Option<u32>) -> Inventory {
         }
         // Detect a changing set of known process names. This is still not a
         // continuous admission barrier or proof against renamed processes.
-        if !peer_pid.is_some_and(|pid| initial.contains(&pid)) ||
-            process_ids()? != initial {
+        if !peer_pid.is_some_and(|pid| initial.contains(&pid)) {
+            return Err(anyhow!("main IPC peer missing from inventory: {:?}", peer_pid));
+        }
+        if process_ids()? != initial {
             return Err(anyhow!("process inventory changed during inspection"));
         }
         Ok(counts)
     };
     match run() {
-        Ok(counts) => counts,
-        Err(_) => { result.unknown = 1; result }
+        Ok(counts) => {
+            if counts.status() != "observed_participants" {
+                hbb_common::log::warn!("MRDesk inventory: {}", counts.report());
+            }
+            counts
+        }
+        Err(err) => {
+            hbb_common::log::warn!("MRDesk inventory: {}", err);
+            result.unknown = 1;
+            result
+        }
     }
 }
 
