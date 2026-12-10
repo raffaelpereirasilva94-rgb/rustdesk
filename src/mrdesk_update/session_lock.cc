@@ -289,9 +289,77 @@ bool read_reply(HANDLE pipe, GateReply& reply) {
 } // namespace
 
 // Called on a dedicated Rust thread, never on the session or UI thread.
+// Installed technician participants running as LocalSystem must be observable
+// by the interactive UI. Grant only the two rights already required by the
+// PID-bound checks, on this process object, not on its token, executable,
+// service, gate files or named pipes. Preserve the existing DACL and denies.
+// Do not apply this to ordinary user processes or the standalone lab tool.
+#ifndef MRDESK_GATE_TOOL
+namespace {
+DWORD allow_interactive_process_observation() {
+    Handle token;
+    HANDLE raw_token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw_token))
+        return GetLastError();
+    token.value = raw_token;
+    alignas(TOKEN_USER) BYTE user_buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE] = {};
+    DWORD size = 0;
+    if (!GetTokenInformation(token.value, TokenUser, user_buffer,
+                             sizeof(user_buffer), &size))
+        return GetLastError();
+    const auto* user = reinterpret_cast<const TOKEN_USER*>(user_buffer);
+    if (!IsValidSid(user->User.Sid)) return ERROR_INVALID_SID;
+    if (!IsWellKnownSid(user->User.Sid, WinLocalSystemSid)) return ERROR_SUCCESS;
+
+    Handle process;
+    process.value = OpenProcess(READ_CONTROL | WRITE_DAC, FALSE, GetCurrentProcessId());
+    if (!process.value) {
+        process.value = INVALID_HANDLE_VALUE;
+        return GetLastError();
+    }
+
+    PACL existing = nullptr;
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    DWORD status = GetSecurityInfo(process.value, SE_KERNEL_OBJECT,
+        DACL_SECURITY_INFORMATION, nullptr, nullptr, &existing, nullptr, &descriptor);
+    LocalMemory old_memory;
+    old_memory.value = descriptor;
+    if (status != ERROR_SUCCESS) return status;
+    if (!existing || !IsValidAcl(existing)) return ERROR_INVALID_ACL;
+
+    alignas(DWORD) BYTE sid[SECURITY_MAX_SID_SIZE] = {};
+    DWORD sid_size = sizeof(sid);
+    if (!CreateWellKnownSid(WinInteractiveSid, nullptr, sid, &sid_size))
+        return GetLastError();
+    EXPLICIT_ACCESSW access = {};
+    access.grfAccessPermissions = PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
+    access.grfAccessMode = GRANT_ACCESS;
+    access.grfInheritance = NO_INHERITANCE;
+    access.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    access.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+    access.Trustee.ptstrName = reinterpret_cast<LPWSTR>(sid);
+
+    PACL updated = nullptr;
+    status = SetEntriesInAclW(1, &access, existing, &updated);
+    LocalMemory new_memory;
+    new_memory.value = updated;
+    if (status != ERROR_SUCCESS) return status;
+    if (!updated || !IsValidAcl(updated)) return ERROR_INVALID_ACL;
+
+    return SetSecurityInfo(process.value, SE_KERNEL_OBJECT,
+        DACL_SECURITY_INFORMATION, nullptr, nullptr, updated, nullptr);
+}
+} // namespace
+#endif
+
 // A pipe instance is not recreated under a new name. Squatting or an
 // unresponsive reader may deny diagnostics, never permit installation.
 extern "C" int mrdesk_gate_serve_participant() {
+#ifndef MRDESK_GATE_TOOL
+    const DWORD observation_status = allow_interactive_process_observation();
+    if (observation_status != ERROR_SUCCESS)
+        return static_cast<int>(observation_status);
+#endif
     LocalMemory sd;
     SECURITY_ATTRIBUTES sa = {};
     // Read-only authenticated local clients; no remote connections or commands.
