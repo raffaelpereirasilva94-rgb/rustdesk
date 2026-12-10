@@ -34,7 +34,9 @@ def inventory(dist):
     def walk(directory, parts):
         nonlocal total
         for entry in os.scandir(directory):
-            s = entry.stat(follow_symlinks=False)
+            # On Windows DirEntry.stat reports st_nlink as zero. Use the
+            # uncached path stat so the single-link requirement stays enforced.
+            s = os.stat(entry.path, follow_symlinks=False)
             if (entry.is_symlink() or getattr(s, "st_file_attributes", 0) & 0x400
                     or not safe_part(entry.name)):
                 raise ValueError("unsafe payload entry: " + entry.name)
@@ -45,7 +47,7 @@ def inventory(dist):
                 walk(entry.path, parts + [entry.name])
                 continue
             if not stat.S_ISREG(s.st_mode) or s.st_nlink != 1:
-                raise ValueError("unexpected payload file type")
+                raise ValueError(f"unexpected payload file type: {rel} (mode={s.st_mode:#o}, links={s.st_nlink})")
             key = rel.lower()
             if key in rows or len(rows) >= MAX_FILES:
                 raise ValueError("duplicate or excessive payload files")
