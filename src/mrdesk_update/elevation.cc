@@ -89,21 +89,43 @@ bool open_protected(const std::wstring& path, bool dir, Handle& out,
 }
 
 bool version_arg(const wchar_t* value) {
-    if (!value) return false;
+    if (value == nullptr) return false;
+
+    unsigned parts[3] = {};
     const wchar_t* p = value;
-    for (int part = 0; part < 3; ++part) {
-        if (*p < L'0' || *p > L'9' ||
-            (*p == L'0' && p[1] >= L'0' && p[1] <= L'9')) return false;
-        unsigned n = 0;
+
+    for (unsigned i = 0; i < 3; ++i) {
+        if (*p < L'0' || *p > L'9') return false;
+
+        const bool leading_zero = (*p == L'0');
+        const unsigned limit = i == 2 ? 65535u : 255u;
+        unsigned number = 0;
+        unsigned digits = 0;
+
         while (*p >= L'0' && *p <= L'9') {
-            n = n * 10 + static_cast<unsigned>(*p++ - L'0');
-            if (n > (part == 2 ? 65535u : 255u)) return false;
+            const unsigned digit = static_cast<unsigned>(*p - L'0');
+
+            if (leading_zero && digits != 0) return false;
+            if (number > (limit - digit) / 10u) return false;
+
+            number = number * 10u + digit;
+            ++digits;
+            ++p;
         }
-        if (part < 2) { if (*p++ != L'.') return false; }
-        else if (*p != 0) return false;
+
+        parts[i] = number;
+
+        if (i < 2) {
+            if (*p != L'.') return false;
+            ++p;
+        } else {
+            if (*p != L'\0') return false;
+        }
     }
-    return wcscmp(value, L"0.0.0") != 0;
+
+    return parts[0] != 0 || parts[1] != 0 || parts[2] != 0;
 }
+
 struct WorkerFiles {
     std::wstring dir, exe;
     Handle root_h, app_h, dir_h, exe_h;
