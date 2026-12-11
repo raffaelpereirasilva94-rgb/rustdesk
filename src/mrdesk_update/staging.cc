@@ -652,8 +652,12 @@ int cleanup_artifact(HANDLE gate_root, HANDLE gate_dir, HANDLE held_root,
     Handle file_anchor, dir_anchor;
     file_anchor.value = ReOpenFile(file.value, FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
-    dir_anchor.value = ReOpenFile(dir.value, FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_BACKUP_SEMANTICS);
+    // ReOpenFile on a directory returns access denied on the Windows lab.
+    // Open the fixed name without following reparse points while the original
+    // directory is pinned, and require the same NTFS identity below.
+    dir_anchor.value = CreateFileW(directory.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (!info(file_anchor.value, false, observed) || !same_id(fi, observed) ||
         !info(dir_anchor.value, true, observed) || !same_id(di, observed)) return 1;
     CloseHandle(file.release());
@@ -671,8 +675,10 @@ int cleanup_artifact(HANDLE gate_root, HANDLE gate_dir, HANDLE held_root,
     // deletion of a nonempty directory; never remove any remaining child.
     CloseHandle(dir.release());
     Handle remove_dir;
-    remove_dir.value = ReOpenFile(dir_anchor.value, DELETE | READ_CONTROL, 0,
-        FILE_FLAG_BACKUP_SEMANTICS);
+    // Keep the directory anchor alive; verify identity and ACL on the
+    // exclusive handle before marking this same directory for deletion.
+    remove_dir.value = CreateFileW(directory.c_str(), DELETE | READ_CONTROL, 0,
+        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (!info(remove_dir.value, true, observed) || !same_id(di, observed) ||
         !trusted_acl(remove_dir.value) || !named_object(directory, true, di) ||
         mrdesk::pending_status(gate_root, gate_dir) != mrdesk::PendingStatus::absent ||
