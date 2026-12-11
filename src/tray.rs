@@ -80,6 +80,11 @@ fn make_tray() -> hbb_common::ResultType<()> {
     } else {
         tray_menu.append_items(&[&open_i]).ok();
     }
+    // Windows updates require the tray to exit independently of the service.
+    #[cfg(windows)]
+    let exit_i = MenuItem::new(translate("Exit".to_owned()), true, None);
+    #[cfg(windows)]
+    tray_menu.append_items(&[&exit_i]).ok();
     let tooltip = |count: usize| {
         if count == 0 {
             format!(
@@ -188,6 +193,16 @@ fn make_tray() -> hbb_common::ResultType<()> {
         }
 
         if let Ok(event) = menu_channel.try_recv() {
+            #[cfg(windows)]
+            if event.id == exit_i.id() {
+                // Remove only this notification icon and exit its event loop.
+                // Do not stop the service or change update admission state.
+                if let Some(mut tray) = _tray_icon.lock().unwrap().take() {
+                    let _ = tray.set_visible(false);
+                }
+                *control_flow = ControlFlow::Exit;
+                return;
+            }
             if let Some(quit_i) = &quit_i {
                 if event.id == quit_i.id() {
                     /* failed in windows, seems no permission to check system process
