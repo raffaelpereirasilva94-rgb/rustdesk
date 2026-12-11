@@ -55,7 +55,9 @@ pub(super) fn request(requested: &str) -> ResultType<Launch> {
         .ok_or_else(|| anyhow!("update publisher not configured"))?;
     let wide: Vec<u16> = requested.encode_utf16().chain(Some(0)).collect();
     let mut process = std::ptr::null_mut();
+    hbb_common::log::warn!("MRDesk handoff: entering native launcher");
     let result = unsafe { mrdesk_elevate_worker(wide.as_ptr(), signer.as_ptr(), &mut process) };
+    hbb_common::log::warn!("MRDesk handoff: native_result={} process_handle_present={}", result, !process.is_null() && process as isize != -1);
     match result {
         0 if !process.is_null() && process as isize != -1 =>
             Ok(Launch::Started(unsafe { OwnedHandle::from_raw_handle(process) })),
@@ -69,22 +71,31 @@ pub(super) fn request(requested: &str) -> ResultType<Launch> {
 static UI_LAUNCH: Mutex<()> = Mutex::new(());
 
 pub(super) fn request_from_ui(requested: &str) -> Value {
+    hbb_common::log::warn!("MRDesk handoff: UI request entered");
     let Ok(_launch) = UI_LAUNCH.try_lock() else {
+        hbb_common::log::warn!("MRDesk handoff: UI request busy");
         return json!({"status":"busy"});
     };
     if ui_readiness()["handoff"].as_str() != Some("available") ||
         requested_version(requested, version()).is_err() {
+        hbb_common::log::warn!("MRDesk handoff: readiness or version rejected");
         return json!({"status":"unavailable"});
     }
     let snapshot: Value = match serde_json::from_str(&session_gate::snapshot()) {
         Ok(value) => value,
-        Err(_) => return json!({"status":"blocked"}),
+        Err(_) => {
+            hbb_common::log::warn!("MRDesk handoff: snapshot parse failed");
+            return json!({"status":"blocked"});
+        }
     };
+    hbb_common::log::warn!("MRDesk handoff: snapshot_status={:?} gate={:?}", snapshot["status"].as_str(), snapshot["gate"].as_str());
     if snapshot["status"].as_str() != Some("idle_observed") ||
         snapshot["gate"].as_str() != Some("exclusive_probe_ok") ||
         session_gate::local_busy() {
+        hbb_common::log::warn!("MRDesk handoff: session or gate blocked");
         return json!({"status":"blocked"});
     }
+    hbb_common::log::warn!("MRDesk handoff: invoking administrative request");
     match request(requested) {
         Ok(Launch::Started(process)) => {
             // This handle identifies only the elevated bootstrap. Its
@@ -94,7 +105,10 @@ pub(super) fn request_from_ui(requested: &str) -> Value {
             json!({"status":"handoff_started"})
         }
         Ok(Launch::Cancelled) => json!({"status":"cancelled"}),
-        Err(_) => json!({"status":"error"}),
+        Err(err) => {
+            hbb_common::log::warn!("MRDesk handoff: request failed: {}", err);
+            json!({"status":"error"})
+        },
     }
 }
 
