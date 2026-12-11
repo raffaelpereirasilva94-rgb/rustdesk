@@ -159,9 +159,9 @@ extern "C" int mrdesk_elevate_worker(const wchar_t* version,
     const unsigned char* expected_signer, HANDLE* process) {
     if (!process) return 1;
     *process = nullptr;
-    if (!version_arg(version) || !expected_signer) return 1;
+    if (!version_arg(version) || !expected_signer) return 3;
     WorkerFiles files;
-    if (!open_signed_worker(expected_signer, files)) return 1;
+    if (!open_signed_worker(expected_signer, files)) return 4;
     // Only a canonical numeric version crosses the privilege boundary.
     // The eventual worker must independently fetch/verify the signed release.
     const std::wstring args = std::wstring(L"--mrdesk-ui-version ") + version;
@@ -173,9 +173,13 @@ extern "C" int mrdesk_elevate_worker(const wchar_t* version,
     launch.lpParameters = args.c_str();
     launch.lpDirectory = files.dir.c_str();
     launch.nShow = SW_SHOWNORMAL;
-    if (!ShellExecuteExW(&launch))
-        return GetLastError() == ERROR_CANCELLED ? 2 : 1;
-    if (!launch.hProcess) return 1;
+    if (!ShellExecuteExW(&launch)) {
+        const DWORD error = GetLastError();
+        if (error == ERROR_CANCELLED) return 2;
+        // Diagnostic build only: carry the original Win32 error across RAII cleanup.
+        return error && error <= 0x7fffffffUL ? -static_cast<int>(error) : 5;
+    }
+    if (!launch.hProcess || launch.hProcess == INVALID_HANDLE_VALUE) return 6;
     *process = launch.hProcess;
     return 0;
 }
