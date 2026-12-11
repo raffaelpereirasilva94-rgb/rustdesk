@@ -88,6 +88,14 @@ bool open_protected(const std::wstring& path, bool dir, Handle& out,
     return true;
 }
 
+// MSVC 14.52 x64 lab regression: the optimized launcher rejected valid
+// canonical versions while the identical /Od build accepted them. Keep
+// this security-sensitive parser out of optimized/inlined code until the
+// compiler issue is understood. Restore the build flags immediately after.
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma optimize("", off)
+__declspec(noinline)
+#endif
 bool version_arg(const wchar_t* value) {
     if (!value) return false;
     const wchar_t* p = value;
@@ -104,6 +112,9 @@ bool version_arg(const wchar_t* value) {
     }
     return wcscmp(value, L"0.0.0") != 0;
 }
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma optimize("", on)
+#endif
 struct WorkerFiles {
     std::wstring dir, exe;
     Handle root_h, app_h, dir_h, exe_h;
