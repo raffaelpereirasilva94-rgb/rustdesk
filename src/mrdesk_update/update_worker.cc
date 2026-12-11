@@ -952,16 +952,62 @@ bool verify_completed_registration(const mrdesk::InstallRecord& record,
     MsiSetInternalUI(previous, nullptr);
     if (installer_result != ERROR_SUCCESS)
         return TransactionResult::pending_recovery;
-    if (!verify_completed_registration(record, pending, held_stage))
+    if (!verify_completed_registration(record, pending, held_stage)) {
+        std::fprintf(stderr, "MRDESK_WORKER_POSTCHECK_REJECTED=initial_registration\n");
         return TransactionResult::installer_completed_pending_verification;
+    }
     // The Rust verifier authenticates the held stage, compares its embedded
     // catalog to the installed tree, and retains read guards in context.
     // The temporary worker is still the old signed image; do NOT compare
     // it with the newly installed worker after MSI replacement.
-    if (verify_installed(context) != 0 || !pending.durable() ||
-        !verify_completed_registration(record, pending, held_stage) ||
-        mrdesk_worker_installer_idle() != 0)
+    if (verify_installed(context) != 0) {
+        std::fprintf(stderr, "MRDESK_WORKER_POSTCHECK_REJECTED=payload_integrity\n");
         return TransactionResult::product_and_service_confirmed_pending_integrity;
+    }
+
+    // MsiInstallProductW can return success while msiserver remains active.
+    // Keep the original exclusive Gate, durable marker, stage and payload
+    // guards; observe natural shutdown only. Never stop the installer.
+    constexpr ULONGLONG installer_wait_ms = 600000ULL;
+    const ULONGLONG wait_start = GetTickCount64();
+    bool waiting = false;
+    for (;;) {
+        if (!pending.durable()) {
+            std::fprintf(stderr, "MRDESK_WORKER_POSTCHECK_REJECTED=pending_marker\n");
+            return TransactionResult::product_and_service_confirmed_pending_integrity;
+        }
+        const int idle = mrdesk_worker_installer_idle();
+        if (idle == 0) break;
+        if (idle != 2) {
+            std::fprintf(stderr, "MRDESK_WORKER_POSTCHECK_REJECTED=installer_observation_%d\n", idle);
+            return TransactionResult::product_and_service_confirmed_pending_integrity;
+        }
+        if (GetTickCount64() - wait_start >= installer_wait_ms) {
+            std::fprintf(stderr, "MRDESK_WORKER_POSTCHECK_REJECTED=installer_idle_timeout\n");
+            return TransactionResult::product_and_service_confirmed_pending_integrity;
+        }
+        if (!waiting) {
+            std::fprintf(stderr, "MRDESK_WORKER_POSTCHECK_WAITING_FOR_INSTALLER_IDLE\n");
+            waiting = true;
+        }
+        Sleep(1000);
+    }
+    std::fprintf(stderr, "MRDESK_WORKER_POSTCHECK_INSTALLER_IDLE_CONFIRMED\n");
+    if (!pending.durable()) {
+        std::fprintf(stderr, "MRDESK_WORKER_POSTCHECK_REJECTED=pending_marker\n");
+        return TransactionResult::product_and_service_confirmed_pending_integrity;
+    }
+    if (!verify_completed_registration(record, pending, held_stage)) {
+        std::fprintf(stderr, "MRDESK_WORKER_POSTCHECK_REJECTED=final_registration\n");
+        return TransactionResult::product_and_service_confirmed_pending_integrity;
+    }
+    // The read-only observation is not a global MSI reservation. Recheck
+    // immediately before finalization; a new busy/unknown state fails closed.
+    const int final_idle = mrdesk_worker_installer_idle();
+    if (final_idle != 0 || !pending.durable()) {
+        std::fprintf(stderr, "MRDESK_WORKER_POSTCHECK_REJECTED=final_installer_or_marker_%d\n", final_idle);
+        return TransactionResult::product_and_service_confirmed_pending_integrity;
+    }
 
     // Release only the marker that this live transaction created, after
     // all observations have passed. The Rust caller retains its tree and
