@@ -25,8 +25,7 @@ use winapi::um::{
 
 // Initial application-level pacing for ordinary (non-elevated) MSI reads.
 // This is not an OS network QoS guarantee: HTTP/TLS may buffer ahead.
-// Do not enable automatic startup jobs until machine-wide session observation
-// and metered-network policy are available.
+// Automatic jobs additionally require a known unrestricted Windows network.
 const DOWNLOAD_BYTES_PER_SECOND: u64 = 500_000;
 const DOWNLOAD_READ_CHUNK: usize = 16 * 1024;
 
@@ -39,8 +38,12 @@ fn pacing_interval(bytes: usize) -> Duration {
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static JOB: Mutex<Option<Job>> = Mutex::new(None);
 
+extern "C" { fn mrdesk_network_unrestricted() -> i32; }
+
 struct Job {
     id: u64,
+    version: String,
+    automatic: bool,
     phase: &'static str,
     received: u64,
     total: u64,
@@ -49,17 +52,18 @@ struct Job {
 
 impl Job {
     fn running(&self) -> bool {
-        matches!(self.phase, "preparing" | "downloading" | "paused" | "verifying" | "authenticode")
+        matches!(self.phase, "preparing" | "downloading" | "paused" | "paused_network" | "verifying" | "authenticode")
     }
     fn report(&self) -> String {
         json!({"id":self.id.to_string(),"status":self.phase,
-            "received":self.received,"total":self.total}).to_string()
+            "received":self.received,"total":self.total,"version":self.version,
+            "automatic":self.automatic}).to_string()
     }
 }
 
 fn error() -> String { json!({"status":"error"}).to_string() }
 
-pub(super) fn start(requested: &str) -> String {
+pub(super) fn start(requested: &str, automatic: bool) -> String {
     if !installed_technician() || !authenticode::publisher_configured() || !matches!(trusted_key(), Ok(Some(_))) {
         return error();
     }
@@ -68,18 +72,23 @@ pub(super) fn start(requested: &str) -> String {
     };
     if requested_version <= current { return error(); }
     let mut guard = JOB.lock().unwrap();
-    if guard.as_ref().is_some_and(Job::running) {
+    if let Some(job) = guard.as_ref().filter(|job| job.running()) {
+        if job.version == requested && !job.cancel { return job.report(); }
         return json!({"status":"busy"}).to_string();
     }
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let job = Job { id, phase:"preparing", received:0, total:0, cancel:false };
+    let job = Job { id, version: requested.to_owned(), automatic,
+        phase:"preparing", received:0, total:0, cancel:false };
     let report = job.report();
     *guard = Some(job);
     drop(guard);
     let requested = requested.to_owned();
     if std::thread::Builder::new().name("mrdesk-update-download".into())
         .spawn(move || {
-            let result = run(id, &requested);
+            let result = run(id, &requested, automatic);
+            if let Err(ref err) = result {
+                hbb_common::log::warn!("MRDesk download deferred or failed: {err}");
+            }
             if let Some(job) = JOB.lock().unwrap().as_mut().filter(|j| j.id == id) {
                 job.phase = if job.cancel { "cancelled" }
                     else if result.is_ok() { "verified" } else { "error" };
@@ -125,21 +134,26 @@ fn check_cancel(id: u64) -> ResultType<()> {
     }
 }
 
-async fn observe_idle(id: u64) -> ResultType<bool> {
+// Never hold a Gate reservation to schedule ordinary downloads. A network
+// cost query runs off the HTTP executor along with session observation.
+async fn pause_reason(id: u64, automatic: bool) -> ResultType<Option<&'static str>> {
     check_cancel(id)?;
-    let idle = tokio::task::spawn_blocking(super::session_gate::background_idle)
-        .await.map_err(|_| anyhow!("activity observation unavailable"))?;
+    let reason = tokio::task::spawn_blocking(move || {
+        if !super::session_gate::background_idle() { return Some("paused"); }
+        if automatic && unsafe { mrdesk_network_unrestricted() } != 1 {
+            return Some("paused_network");
+        }
+        None
+    }).await.map_err(|_| anyhow!("activity observation unavailable"))?;
     check_cancel(id)?;
-    Ok(idle)
+    Ok(reason)
 }
 
-async fn wait_for_activity(id: u64) -> ResultType<()> {
+async fn wait_for_activity(id: u64, automatic: bool) -> ResultType<&'static str> {
     loop {
         check_cancel(id)?;
-        // The process inventory and IPC can take longer than this interval.
-        // Do not perform synchronous observation on the HTTP runtime.
         tokio::time::sleep(Duration::from_millis(500)).await;
-        if !observe_idle(id).await? { return Ok(()); }
+        if let Some(reason) = pause_reason(id, automatic).await? { return Ok(reason); }
     }
 }
 
@@ -213,28 +227,29 @@ async fn transfer_attempt(
 }
 
 async fn transfer_with_pauses(
-    id: u64, manifest: &Manifest, file: &mut File,
+    id: u64, automatic: bool, manifest: &Manifest, file: &mut File,
     progress: &mut impl FnMut(&'static str, u64, u64) -> ResultType<()>,
 ) -> ResultType<()> {
     let mut received = 0;
     loop {
-        while !observe_idle(id).await? {
-            progress("paused", received, manifest.size)?;
+        while let Some(reason) = pause_reason(id, automatic).await? {
+            progress(reason, received, manifest.size)?;
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         progress("downloading", received, manifest.size)?;
         // Cancellation drops the HTTP future and all of its owned resources.
         // The exclusive temporary file and exact written offset remain local.
-        let completed = tokio::select! {
+        let paused = tokio::select! {
             biased;
-            observed = wait_for_activity(id) => { observed?; false }
+            observed = wait_for_activity(id, automatic) => { Some(observed?) }
             result = transfer_attempt(manifest, file, &mut received, progress) => {
                 result?;
-                true
+                None
             }
         };
-        if completed || received == manifest.size { break; }
-        progress("paused", received, manifest.size)?;
+        if received == manifest.size { break; }
+        if let Some(reason) = paused { progress(reason, received, manifest.size)?; }
+        else { return Err(anyhow!("incomplete transfer")); }
     }
     check_cancel(id)?;
     file.flush()?;
@@ -351,7 +366,7 @@ fn temporary_file() -> ResultType<TemporaryDownload> {
     Err(anyhow!("cannot create temporary download file"))
 }
 
-fn fetch_verified(id: u64, requested: &str,
+fn fetch_verified(id: u64, requested: &str, automatic: bool,
     mut progress: impl FnMut(&'static str, u64, u64) -> ResultType<()>,
 ) -> ResultType<()> {
     if !installed_technician() || !authenticode::publisher_configured()
@@ -364,6 +379,14 @@ fn fetch_verified(id: u64, requested: &str,
     }
     let cache = super::cache::Directory::open(true)?;
     let _cache_lock = cache.lock()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    runtime.block_on(async {
+        while let Some(reason) = pause_reason(id, automatic).await? {
+            progress(reason, 0, 0)?;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        Ok::<(), hbb_common::anyhow::Error>(())
+    })?;
     progress("preparing", 0, 0)?;
     let key = trusted_key()?.ok_or_else(|| anyhow!("missing update key"))?;
     let client = http_client(Duration::from_secs(30))?;
@@ -394,8 +417,7 @@ fn fetch_verified(id: u64, requested: &str,
         cache.discard()?;
     }
     let mut temporary = temporary_file()?;
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    runtime.block_on(transfer_with_pauses(id, &manifest, temporary.file()?, &mut progress))?;
+    runtime.block_on(transfer_with_pauses(id, automatic, &manifest, temporary.file()?, &mut progress))?;
     drop(runtime);
     temporary.protect_for_read()?;
     // Mandatory second verification: a writer could have intervened during
@@ -414,9 +436,29 @@ fn fetch_verified(id: u64, requested: &str,
     Ok(())
 }
 
-fn run(id: u64, requested: &str) -> ResultType<()> {
-    fetch_verified(id, requested, |phase, received, total|
+fn run(id: u64, requested: &str, automatic: bool) -> ResultType<()> {
+    fetch_verified(id, requested, automatic, |phase, received, total|
         update(id, phase, received, total))
+}
+
+// Only remove an exact installed-release cache in the ordinary profile,
+// after signed discovery confirms the installed version. A failed/unknown
+// check never removes a potentially useful package. No elevated deletion.
+pub(super) fn cleanup_installed(manifest: &Manifest) {
+    if manifest.version != version() || crate::platform::is_elevated(None).unwrap_or(true)
+        || !super::session_gate::background_idle() { return; }
+    let result = (|| -> ResultType<()> {
+        let cache = super::cache::Directory::open(false)?;
+        let _lock = cache.lock()?;
+        let Some(mut file) = cache.read()? else { return Ok(()); };
+        let same = verify_bytes(&mut file, manifest.size, &manifest.sha256, || Ok(())).is_ok();
+        drop(file);
+        if same { cache.discard()?; }
+        Ok(())
+    })();
+    if let Err(err) = result {
+        hbb_common::log::debug!("MRDesk installed cache cleanup deferred: {err}");
+    }
 }
 
 #[cfg(test)]

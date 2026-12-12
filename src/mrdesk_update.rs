@@ -61,6 +61,9 @@ fn check_impl() -> ResultType<Value> {
         .ok_or_else(|| anyhow!("signed release metadata has no signature"))?;
     let manifest = verify_manifest(&raw, &signature, &key)?;
     if parse_version(&manifest.version)? <= parse_version(version())? {
+        if manifest.version == version() {
+            download::cleanup_installed(&manifest);
+        }
         return Ok(json!({"status":"current","current":version()}));
     }
     // No executable URL exposed to Flutter; download re-verifies the exact release.
@@ -68,8 +71,11 @@ fn check_impl() -> ResultType<Value> {
 }
 
 pub(crate) fn download_command(key: &str) -> Option<String> {
+    if let Some(version) = key.strip_prefix("mrdesk-update-download-auto:") {
+        return Some(download::start(version, true));
+    }
     if let Some(version) = key.strip_prefix("mrdesk-update-download-start:") {
-        return Some(download::start(version));
+        return Some(download::start(version, false));
     }
     if let Some(id) = key.strip_prefix("mrdesk-update-download-status:") {
         return Some(download::status(id));

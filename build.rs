@@ -13,7 +13,10 @@ fn build_windows() {
         let gate = "src/mrdesk_update/session_lock.cc";
         let staging = "src/mrdesk_update/staging.cc";
         let elevation = "src/mrdesk_update/elevation.cc";
-        cc::Build::new().cpp(true).file(auth).file(gate).file(staging).file(elevation).compile("mrdesk_authenticode");
+        let network = "src/mrdesk_update/network_cost.cc";
+        cc::Build::new().cpp(true).file(auth).file(gate).file(staging).file(elevation).file(network).compile("mrdesk_authenticode");
+        println!("cargo:rerun-if-changed={}", network);
+        println!("cargo:rustc-link-lib=ole32");
         println!("cargo:rerun-if-changed={}", elevation);
         println!("cargo:rerun-if-changed={}", staging);
         println!("cargo:rerun-if-changed=src/mrdesk_update/install_state.h");

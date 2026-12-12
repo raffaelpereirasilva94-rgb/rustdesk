@@ -313,8 +313,11 @@ class MrDeskUpdateNotice extends StatefulWidget {
 }
 
 class _MrDeskUpdateNoticeState extends State<MrDeskUpdateNotice> {
-  Timer? _first, _periodic;
+  Timer? _first, _periodic, _downloadPoll, _retry;
   MrDeskUpdateResult? _available;
+  String? _jobId;
+  String _downloadPhase = '';
+  bool _checking = false, _pollingDownload = false;
 
   @override
   void initState() {
@@ -323,17 +326,93 @@ class _MrDeskUpdateNoticeState extends State<MrDeskUpdateNotice> {
     _periodic = Timer.periodic(const Duration(hours: 24), (_) => _check());
   }
 
+  void _scheduleRetry() {
+    _retry?.cancel();
+    _retry = Timer(const Duration(minutes: 5), _check);
+  }
+
   Future<void> _check() async {
-    if (!isWindows || !_technicianLayout || !bind.mainIsInstalled()) return;
-    final result = await checkMrDeskUpdate();
+    if (!isWindows || !_technicianLayout || !bind.mainIsInstalled() || _checking) return;
+    _checking = true;
+    try {
+      final result = await checkMrDeskUpdate();
+      if (!mounted) return;
+      if (result.status == 'error') {
+        _scheduleRetry();
+        return;
+      }
+      if (result.status != 'available') {
+        _downloadPoll?.cancel();
+        setState(() { _available = null; _jobId = null; _downloadPhase = ''; });
+        return;
+      }
+      if (_available?.latest == result.latest && _jobId != null &&
+          const ['preparing', 'downloading', 'paused', 'paused_network',
+            'verifying', 'authenticode', 'verified'].contains(_downloadPhase)) return;
+      _downloadPoll?.cancel();
+      setState(() { _available = result; _jobId = null; _downloadPhase = 'preparing'; });
+      final raw = await bind.mainGetCommon(key: 'mrdesk-update-download-auto:' + result.latest);
+      if (!mounted) return;
+      final job = jsonDecode(raw) as Map<String, dynamic>;
+      setState(() => _jobId = job['id'] as String?);
+      _applyDownload(job);
+      if (_jobId != null && !const ['verified', 'cancelled', 'error', 'busy'].contains(_downloadPhase)) {
+        _downloadPoll = Timer.periodic(const Duration(seconds: 1), (_) => _pollDownload());
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() => _downloadPhase = 'error');
+        _scheduleRetry();
+      }
+    } finally {
+      _checking = false;
+    }
+  }
+
+  void _applyDownload(Map<String, dynamic> job) {
     if (!mounted) return;
-    setState(() => _available = result.status == 'available' ? result : null);
+    final phase = job['status'] as String? ?? 'error';
+    setState(() => _downloadPhase = phase);
+    if (const ['verified', 'cancelled', 'error', 'busy'].contains(phase)) {
+      _downloadPoll?.cancel();
+      if (phase == 'error' || phase == 'busy') _scheduleRetry();
+    }
+  }
+
+  Future<void> _pollDownload() async {
+    final id = _jobId;
+    if (!mounted || _pollingDownload || id == null) return;
+    _pollingDownload = true;
+    try {
+      final raw = await bind.mainGetCommon(key: 'mrdesk-update-download-status:' + id);
+      if (mounted && id == _jobId) _applyDownload(jsonDecode(raw) as Map<String, dynamic>);
+    } catch (_) {
+      if (mounted && id == _jobId) _applyDownload({'status': 'error'});
+    } finally {
+      _pollingDownload = false;
+    }
+  }
+
+  String _noticeText(String version) {
+    switch (_downloadPhase) {
+      case 'verified': return 'Atualização pronta: MRDesk ' + version;
+      case 'paused': return 'Atualização disponível • aguardando atendimentos';
+      case 'paused_network': return 'Atualização disponível • aguardando rede sem restrições';
+      case 'downloading': return 'Baixando atualização do MRDesk em segundo plano';
+      case 'verifying':
+      case 'authenticode': return 'Validando atualização do MRDesk';
+      default: return 'Atualização disponível: MRDesk ' + version;
+    }
   }
 
   @override
   void dispose() {
     _first?.cancel();
     _periodic?.cancel();
+    _downloadPoll?.cancel();
+    _retry?.cancel();
+    // Native background job outlives this notice. No automatic cancellation
+    // on dismissal or navigation.
     super.dispose();
   }
 
@@ -346,9 +425,10 @@ class _MrDeskUpdateNoticeState extends State<MrDeskUpdateNotice> {
       child: Row(children: [
         const Icon(Icons.system_update_alt, size: 18, color: Color(0xFF5B7FE5)),
         const SizedBox(width: 8),
-        Expanded(child: Text('Atualização disponível: MRDesk ' + update.latest)),
+        Expanded(child: Text(_noticeText(update.latest))),
         TextButton(
-          onPressed: () => showMrDeskUpdateDetails(context, update),
+          onPressed: () => showMrDeskUpdateDetails(context, update,
+              downloadVerified: _downloadPhase == 'verified'),
           child: const Text('Detalhes'),
         ),
         IconButton(tooltip: 'Mais tarde', icon: const Icon(Icons.close, size: 18),
@@ -447,6 +527,7 @@ class _MrDeskDownloadDialogState extends State<_MrDeskDownloadDialog> {
     switch (_phase) {
       case 'downloading': return 'Baixando instalador...';
       case 'paused': return 'Download pausado. Aguardando disponibilidade para preservar os atendimentos.';
+      case 'paused_network': return 'Download automático pausado. Aguardando uma rede sem restrições.';
       case 'verifying': return 'Validando integridade SHA-256...';
       case 'authenticode': return 'Validando assinatura Authenticode e identidade do assinante...';
       case 'verified': return 'Ed25519, SHA-256 e Authenticode aprovados. Nenhum instalador foi executado.';
@@ -471,8 +552,8 @@ class _MrDeskDownloadDialogState extends State<_MrDeskDownloadDialog> {
               Text(_message),
               if (!_finished) ...[
                 const SizedBox(height: 16),
-                LinearProgressIndicator(value: const ['downloading', 'paused'].contains(_phase) ? progress : null),
-                if (const ['downloading', 'paused'].contains(_phase) && progress != null)
+                LinearProgressIndicator(value: const ['downloading', 'paused', 'paused_network'].contains(_phase) ? progress : null),
+                if (const ['downloading', 'paused', 'paused_network'].contains(_phase) && progress != null)
                   Padding(padding: const EdgeInsets.only(top: 8),
                     child: Text((progress * 100).toStringAsFixed(0) + '%')),
               ],
