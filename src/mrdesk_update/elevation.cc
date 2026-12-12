@@ -194,7 +194,8 @@ extern "C" int mrdesk_elevate_worker(const wchar_t* version,
     launch.lpFile = files.exe.c_str();
     launch.lpParameters = args.c_str();
     launch.lpDirectory = files.dir.c_str();
-    launch.nShow = SW_SHOWNORMAL;
+    // Interactive launcher has no useful console; runtime owns its UI.
+    launch.nShow = SW_HIDE;
     if (!ShellExecuteExW(&launch)) {
         const DWORD error = GetLastError();
         if (error == ERROR_CANCELLED) return 2;
@@ -416,7 +417,8 @@ extern "C" int mrdesk_launch_worker_runtime(const wchar_t* requested,
     startup.lpAttributeList = attrs;
     PROCESS_INFORMATION process = {};
     if (!CreateProcessW(executable.c_str(), &args[0], nullptr, nullptr, TRUE,
-            EXTENDED_STARTUPINFO_PRESENT, nullptr, directory.c_str(),
+            EXTENDED_STARTUPINFO_PRESENT | (interactive == 1 ? CREATE_NO_WINDOW : 0),
+            nullptr, directory.c_str(),
             &startup.StartupInfo, &process)) return 4;
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);

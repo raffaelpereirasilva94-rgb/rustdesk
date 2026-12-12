@@ -33,7 +33,7 @@ fn build_windows() {
         assert!(features.split(',').any(|f| f == "crt-static"),
             "MRDesk worker requires a static CRT");
         let sources = ["update_worker.cc", "elevation.cc", "session_lock.cc",
-            "authenticode.cc", "staging.cc"];
+            "authenticode.cc", "staging.cc", "worker_ui.cc"];
         let mut worker = cc::Build::new();
         worker.cpp(true).std("c++17").static_crt(true)
             .define("MRDESK_WORKER_RUST_BRIDGE", None).cargo_metadata(false);
@@ -45,6 +45,7 @@ fn build_windows() {
         worker.compile("mrdesk_worker_native");
         println!("cargo:rustc-link-search=native={}", std::env::var("OUT_DIR").unwrap());
         println!("cargo:rerun-if-changed=src/mrdesk_update/install_state.h");
+        println!("cargo:rerun-if-changed=src/mrdesk_update/worker_ui.h");
         println!("cargo:rustc-link-arg-bin=mrdesk-update-worker=/DEPENDENTLOADFLAG:0x800");
         println!("cargo:rustc-link-arg-bin=mrdesk-update-worker=/DYNAMICBASE");
         println!("cargo:rustc-link-arg-bin=mrdesk-update-worker=/NXCOMPAT");

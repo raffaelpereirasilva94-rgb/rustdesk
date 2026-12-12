@@ -59,6 +59,9 @@ extern "C" {
     fn mrdesk_worker_request_desktop_close() -> i32;
     fn mrdesk_worker_desktop_closed() -> i32;
     fn mrdesk_worker_show_ui_result(status: i32);
+    fn mrdesk_worker_ui_start() -> i32;
+    fn mrdesk_worker_ui_phase(phase: i32);
+    fn mrdesk_worker_ui_finish(status: i32) -> i32;
     fn mrdesk_worker_wait_origin(parent: usize) -> i32;
     fn mrdesk_worker_inspect_msi(held: *mut c_void, requested: *const u16,
         compiled: *const u16, old_code: *mut u16, new_code: *mut u16) -> i32;
@@ -629,7 +632,14 @@ impl PreparedInstall<'_> {
     }
 }
 
-enum Outcome { HandoffStarted, DiagnosticComplete, LabInstalled, LabRecovered, Cancelled }
+enum Outcome { HandoffStarted, DiagnosticComplete, LabInstalled, LabInstalledCleanupPending, LabRecovered, Cancelled }
+
+fn ui_phase(phase: i32) { unsafe { mrdesk_worker_ui_phase(phase) }; }
+fn ui_result(status: i32) {
+    if unsafe { mrdesk_worker_ui_finish(status) } != 0 {
+        unsafe { mrdesk_worker_show_ui_result(status) };
+    }
+}
 
 
 fn run() -> ResultType<Outcome> {
@@ -695,6 +705,9 @@ fn run() -> ResultType<Outcome> {
             return Err(err);
         }
     };
+    if runtime && interactive && unsafe { mrdesk_worker_ui_start() } != 0 {
+        return Err(anyhow!("independent update interface unavailable"));
+    }
     // Avoid downloading into staging when a known incompatible process is
     // already present. Observe again after network and package verification.
     println!("MRDESK_WORKER_INITIAL_PARTICIPANTS={}", process_candidates()?);
@@ -718,6 +731,7 @@ fn run() -> ResultType<Outcome> {
         return Ok(Outcome::HandoffStarted);
     }
     if interactive && unsafe { mrdesk_worker_transaction_lab() } == 1 {
+        ui_phase(1);
         let close_start = std::time::Instant::now();
         if unsafe { mrdesk_worker_request_desktop_close() } != 0 {
             return Err(anyhow!("cooperative desktop closure not confirmed"));
@@ -729,6 +743,7 @@ fn run() -> ResultType<Outcome> {
         return Err(anyhow!("desktop and tray closure not confirmed"));
     }
     println!("MRDESK_WORKER_RUNTIME_ADMISSION_OK");
+    ui_phase(2);
     let manifest_start = std::time::Instant::now();
     let manifest_url = format!("{RELEASE_BASE}download/{}/{MANIFEST}", authenticode::release_tag(&args[1]));
     let client = privileged_http_client(Duration::from_secs(30))?;
@@ -808,6 +823,7 @@ fn run() -> ResultType<Outcome> {
     let transaction_start = std::time::Instant::now();
     let verified = prepared.execute_lab(&catalog)?;
     println!("MRDESK_WORKER_TIMING_TRANSACTION_MS={}", transaction_start.elapsed().as_millis());
+    ui_phase(5);
     let cleanup_start = std::time::Instant::now();
     println!("MRDESK_WORKER_INSTALLED_PAYLOAD_MATCH_COUNT={}", verified.count);
     let Stage { file, _dir, _root, path: _ } = stage;
@@ -821,7 +837,7 @@ fn run() -> ResultType<Outcome> {
     drop(verified);
     drop(_root);
     println!("MRDESK_WORKER_TIMING_CLEANUP_MS={}", cleanup_start.elapsed().as_millis());
-    Ok(Outcome::LabInstalled)
+    Ok(if cleanup == 0 { Outcome::LabInstalled } else { Outcome::LabInstalledCleanupPending })
 }
 
 fn main() {
@@ -851,15 +867,20 @@ fn main() {
         }
         Ok(Outcome::LabInstalled) => {
             println!("MRDESK_WORKER_LAB_INSTALL_CONFIRMED");
-            if interactive { unsafe { mrdesk_worker_show_ui_result(0) }; }
+            if interactive { ui_result(0); }
             std::process::exit(0);
+        }
+        Ok(Outcome::LabInstalledCleanupPending) => {
+            eprintln!("MRDESK_WORKER_INSTALL_CONFIRMED_CLEANUP_PENDING");
+            if interactive { ui_result(3); }
+            std::process::exit(3);
         }
         Ok(Outcome::LabRecovered) => {
             println!("MRDESK_WORKER_LAB_RECOVERY_CONFIRMED");
             std::process::exit(0);
         }
         Ok(Outcome::Cancelled) => {
-            if interactive { unsafe { mrdesk_worker_show_ui_result(2) }; }
+            if interactive { ui_result(2); }
             std::process::exit(2);
         }
         Ok(Outcome::DiagnosticComplete) => {
@@ -868,7 +889,7 @@ fn main() {
         }
         Err(err) => {
             eprintln!("MRDESK_WORKER_REJECTED: {err}");
-            if interactive { unsafe { mrdesk_worker_show_ui_result(1) }; }
+            if interactive { ui_result(1); }
             std::process::exit(1);
         }
     }

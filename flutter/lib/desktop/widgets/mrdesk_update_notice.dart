@@ -99,8 +99,8 @@ Future<void> _confirmUpdateHandoff(BuildContext context, String version) async {
         title: const Text('Atualizar agora?'),
         content: Text('MRDesk $version\n\n'
             'Finalize os atendimentos antes de continuar. '
-            'Autorize a atualização no Windows e siga as instruções '
-            'da janela independente do atualizador.'),
+            'Autorize a atualização no Windows. O atualizador encerrará '
+            'as janelas e a bandeja automaticamente, se for seguro.'),
         actions: [
           TextButton(onPressed: () => Navigator.of(dialogContext).pop(false),
               child: const Text('Cancelar')),
@@ -117,7 +117,7 @@ Future<void> _confirmUpdateHandoff(BuildContext context, String version) async {
     );
     if (!context.mounted) return;
     final message = switch (status) {
-      'handoff_started' => 'Solicitação iniciada. Siga as instruções do atualizador independente. Nenhuma instalação foi confirmada.',
+      'handoff_started' => 'Solicitação iniciada. Acompanhe a janela de atualização do MRDesk.' ,
       'cancelled' => 'Autorização cancelada.',
       'blocked' => 'Não foi possível confirmar que todos os atendimentos foram encerrados.',
       'busy' => 'Já existe uma solicitação em andamento.',

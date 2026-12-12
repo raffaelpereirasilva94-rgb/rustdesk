@@ -17,6 +17,9 @@
 #include <cwchar>
 #include <cstdio>
 #include "install_state.h"
+#ifdef MRDESK_WORKER_RUST_BRIDGE
+#include "worker_ui.h"
+#endif
 
 extern "C" int mrdesk_validate_worker_self(const unsigned char*);
 extern "C" int mrdesk_gate_open(HANDLE*, HANDLE*, HANDLE*);
@@ -947,6 +950,7 @@ bool verify_completed_registration(const mrdesk::InstallRecord& record,
 
     // Same API as the homologated laboratory installation. No automatic
     // reboot, retry, downgrade, or arbitrary command-line properties.
+    mrdesk_worker_ui_phase(MRDESK_UI_INSTALL);
     const INSTALLUILEVEL previous = MsiSetInternalUI(INSTALLUILEVEL_NONE, nullptr);
     const ULONGLONG msi_start = GetTickCount64();
     installer_result = MsiInstallProductW(path.c_str(), L"REBOOT=ReallySuppress");
@@ -955,6 +959,7 @@ bool verify_completed_registration(const mrdesk::InstallRecord& record,
     MsiSetInternalUI(previous, nullptr);
     if (installer_result != ERROR_SUCCESS)
         return TransactionResult::pending_recovery;
+    mrdesk_worker_ui_phase(MRDESK_UI_VERIFY);
     const ULONGLONG initial_registration_start = GetTickCount64();
     if (!verify_completed_registration(record, pending, held_stage)) {
         std::fprintf(stderr, "MRDESK_WORKER_POSTCHECK_REJECTED=initial_registration\n");
