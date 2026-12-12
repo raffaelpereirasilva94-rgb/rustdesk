@@ -121,6 +121,7 @@ Future<void> _confirmUpdateHandoff(BuildContext context, String version) async {
       'cancelled' => 'Autorização cancelada.',
       'blocked' => 'Não foi possível confirmar que todos os atendimentos foram encerrados.',
       'busy' => 'Já existe uma solicitação em andamento.',
+      'download_pending' => 'Aguarde a conclusão do download e da validação antes de atualizar.',
       'unavailable' => 'Atualização indisponível neste ambiente.',
       _ => 'Não foi possível confirmar a solicitação. Verifique o atualizador antes de tentar novamente.',
     };
@@ -175,7 +176,7 @@ class _UpdateHandoffDialogState extends State<_UpdateHandoffDialog> {
 }
 
 Future<void> showMrDeskUpdateDetails(BuildContext context,
-    MrDeskUpdateResult result, {bool downloadVerified = false}) {
+    MrDeskUpdateResult result, {bool downloadVerified = false, bool downloadPending = false}) {
   final readiness = result.status == 'available' ? _workerReadiness() : null;
   return showDialog<void>(
     context: context,
@@ -238,7 +239,7 @@ Future<void> showMrDeskUpdateDetails(BuildContext context,
           FutureBuilder<_WorkerReadiness>(
             future: readiness,
             builder: (_, snapshot) => FilledButton(
-              onPressed: snapshot.data?.canRequest == true
+              onPressed: snapshot.data?.canRequest == true && !downloadPending
                   ? () => _confirmUpdateHandoff(dialogContext, result.latest) : null,
               child: const Text('Atualizar agora'),
             ),
@@ -251,7 +252,7 @@ Future<void> showMrDeskUpdateDetails(BuildContext context,
                 showMrDeskDownload(context, result.latest, current: result.current);
               }
             },
-            child: const Text('Baixar e validar'),
+            child: Text(downloadPending ? 'Acompanhar download' : 'Baixar e validar'),
           ),
       ],
     ),
@@ -428,7 +429,9 @@ class _MrDeskUpdateNoticeState extends State<MrDeskUpdateNotice> {
         Expanded(child: Text(_noticeText(update.latest))),
         TextButton(
           onPressed: () => showMrDeskUpdateDetails(context, update,
-              downloadVerified: _downloadPhase == 'verified'),
+              downloadVerified: _downloadPhase == 'verified',
+              downloadPending: const ['preparing', 'downloading', 'paused',
+                'paused_network', 'verifying', 'authenticode'].contains(_downloadPhase)),
           child: const Text('Detalhes'),
         ),
         IconButton(tooltip: 'Mais tarde', icon: const Icon(Icons.close, size: 18),

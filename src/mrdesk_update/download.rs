@@ -72,8 +72,14 @@ pub(super) fn start(requested: &str, automatic: bool) -> String {
     };
     if requested_version <= current { return error(); }
     let mut guard = JOB.lock().unwrap();
-    if let Some(job) = guard.as_ref().filter(|job| job.running()) {
+    if let Some(job) = guard.as_mut().filter(|job| job.running()) {
         if job.version == requested && !job.cancel { return job.report(); }
+        // Never replace a live writer. A newer discovery may cancel an
+        // older automatic job; the next attempt waits for its cleanup.
+        if automatic && job.automatic &&
+            parse_version(&job.version).is_ok_and(|v| requested_version > v) {
+            job.cancel = true;
+        }
         return json!({"status":"busy"}).to_string();
     }
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -100,6 +106,16 @@ pub(super) fn start(requested: &str, automatic: bool) -> String {
         return error();
     }
     report
+}
+
+pub(super) fn running() -> bool {
+    JOB.lock().unwrap().as_ref().is_some_and(Job::running)
+}
+
+pub(super) fn cancel_automatic() {
+    if let Some(job) = JOB.lock().unwrap().as_mut().filter(|job| job.automatic && job.running()) {
+        job.cancel = true;
+    }
 }
 
 pub(super) fn status(id: &str) -> String {

@@ -61,6 +61,7 @@ fn check_impl() -> ResultType<Value> {
         .ok_or_else(|| anyhow!("signed release metadata has no signature"))?;
     let manifest = verify_manifest(&raw, &signature, &key)?;
     if parse_version(&manifest.version)? <= parse_version(version())? {
+        download::cancel_automatic();
         if manifest.version == version() {
             download::cleanup_installed(&manifest);
         }

@@ -76,6 +76,9 @@ pub(super) fn request_from_ui(requested: &str) -> Value {
         hbb_common::log::warn!("MRDesk handoff: UI request busy");
         return json!({"status":"busy"});
     };
+    if super::download::running() {
+        return json!({"status":"download_pending"});
+    }
     if ui_readiness()["handoff"].as_str() != Some("available") ||
         requested_version(requested, version()).is_err() {
         hbb_common::log::warn!("MRDesk handoff: readiness or version rejected");
@@ -94,6 +97,9 @@ pub(super) fn request_from_ui(requested: &str) -> Value {
         session_gate::local_busy() {
         hbb_common::log::warn!("MRDesk handoff: session or gate blocked");
         return json!({"status":"blocked"});
+    }
+    if super::download::running() {
+        return json!({"status":"download_pending"});
     }
     hbb_common::log::warn!("MRDesk handoff: invoking administrative request");
     match request(requested) {
