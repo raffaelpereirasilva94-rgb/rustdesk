@@ -199,6 +199,16 @@ Future<void> showMrDeskMainSettings() async {
   } catch (e) { debugPrint('MR settings: $e'); }
 }
 
+// Only called by the primary engine after observing a protected request.
+Future<void> closeMrDeskHomesForUpdate() async {
+  final ids = List<int>.from(_homeWindows);
+  for (final id in ids) {
+    if (bind.mainGetCommonSync(key: 'mrdesk-update-close-requested') != 'true') return;
+    await DesktopMultiWindow.invokeMethod(id, 'mrdesk-update-close-home', null)
+        .timeout(const Duration(seconds: 3));
+  }
+}
+
 Future<void> closeMrDeskHomeWindow(int id) async {
   final controller = WindowController.fromWindowId(id);
   // Hide only this HWND. Do not close the native connection manager or peers.
@@ -235,7 +245,13 @@ class _MrDeskIndependentHomeState extends State<MrDeskIndependentHome>
   @override
   void initState() {
     super.initState();
-    DesktopMultiWindow.setMethodHandler((call, fromWindowId) async => null);
+    DesktopMultiWindow.setMethodHandler((call, fromWindowId) async {
+      if (call.method != 'mrdesk-update-close-home' ||
+          fromWindowId != kMainWindowId ||
+          bind.mainGetCommonSync(key: 'mrdesk-update-close-requested') != 'true') return false;
+      onWindowClose();
+      return true;
+    });
     DesktopMultiWindow.addListener(this);
   }
 

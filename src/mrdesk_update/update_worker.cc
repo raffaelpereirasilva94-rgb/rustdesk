@@ -1044,6 +1044,10 @@ extern "C" int mrdesk_worker_request_desktop_close() {
     if (mrdesk_worker_processes(&count) != 0) return 1;
     Handle event;
     if (mrdesk_gate_create_close_request(&event.h) != 0) return 1;
+    struct ResetRequest {
+        HANDLE h;
+        ~ResetRequest() { ResetEvent(h); }
+    } reset{event.h};
     const ULONGLONG start = GetTickCount64();
     do {
         if (desktop_candidates_closed()) {

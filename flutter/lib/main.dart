@@ -166,7 +166,7 @@ Timer? _mrDeskClosePoll;
 bool _mrDeskClosingForUpdate = false;
 
 void _watchMrDeskUpdateClose({required bool mainWindow}) {
-  if (!isWindows || !const bool.fromEnvironment('MR_TECHNICIAN_PREVIEW') ||
+  if (!isWindows || !(const bool.fromEnvironment('MR_TECHNICIAN_PREVIEW')) ||
       !bind.mainIsInstalled() || _mrDeskClosePoll != null) return;
   _mrDeskClosePoll = Timer.periodic(const Duration(milliseconds: 500), (_) async {
     if (_mrDeskClosingForUpdate) return;
@@ -174,7 +174,11 @@ void _watchMrDeskUpdateClose({required bool mainWindow}) {
     try {
       if (bind.mainGetCommonSync(key: 'mrdesk-update-close-requested') != 'true') return;
       if (mainWindow) {
+        await closeMrDeskHomesForUpdate();
         await rustDeskWinManager.closeAllSubWindows();
+        // The window manager may swallow individual failures. Do not close
+        // the primary window until the plugin confirms all children are gone.
+        if ((await DesktopMultiWindow.getAllSubWindowIds()).isNotEmpty) return;
       }
       // Recheck before the normal window close; never kill the process.
       if (bind.mainGetCommonSync(key: 'mrdesk-update-close-requested') != 'true') return;
