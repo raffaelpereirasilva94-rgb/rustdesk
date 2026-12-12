@@ -1,5 +1,6 @@
 //! MRDesk-only signed release discovery and verified download. No installer execution.
 mod download;
+mod cache;
 mod release_contract;
 mod file_verify;
 use release_contract::*;

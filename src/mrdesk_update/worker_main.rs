@@ -1,5 +1,6 @@
 //! Independent Windows worker. Not wired to UI or package distribution.
-//! Privileged network retrieval never consumes a user-selected local file.
+//! Privileged retrieval may read only the fixed untrusted per-user cache;
+//! all bytes are independently authenticated in protected staging.
 //! Transaction mutation is restricted to the existing homologation VM.
 #![cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
 #[cfg(not(all(windows, target_arch = "x86_64")))]
@@ -24,6 +25,7 @@ mod release_contract;
 use release_contract::*;
 mod authenticode;
 mod file_verify;
+mod cache;
 mod payload_catalog;
 mod recovery_record;
 
@@ -738,12 +740,32 @@ fn run() -> ResultType<Outcome> {
     }
     println!("MRDESK_WORKER_TIMING_MANIFEST_MS={}", manifest_start.elapsed().as_millis());
     let stage_start = std::time::Instant::now();
-    let client = privileged_http_client(Duration::from_secs(1800))?;
-    let response = client.get(&manifest.url).send()?.error_for_status()?;
-    if response.content_length().is_some_and(|n| n != manifest.size) {
-        return Err(anyhow!("signed size mismatch"));
-    }
-    let mut stage = download_stage(&manifest, response)?;
+    // Only the interactive laboratory flow can use the fixed cache.
+    // No paths cross UAC; an alternate administrator account may miss.
+    // Verify BEFORE staging creation so a bad cache can safely fall back.
+    let cached = if interactive && unsafe { mrdesk_worker_transaction_lab() } == 1 {
+        (|| -> ResultType<Option<(cache::Directory, File)>> {
+            let dir = cache::Directory::open(false)?;
+            let Some(mut file) = dir.read()? else { return Ok(None); };
+            file_verify::verify_bytes(&mut file, manifest.size, &manifest.sha256, || Ok(()))?;
+            file.seek(SeekFrom::Start(0))?;
+            Ok(Some((dir, file)))
+        })().unwrap_or(None)
+    } else { None };
+    let mut stage = if let Some((_dir, file)) = cached {
+        println!("MRDESK_WORKER_CACHE_SOURCE_VERIFIED");
+        // Held source denies write/delete sharing; protected staging checks
+        // all bytes again, then checks Authenticode and the publisher pin.
+        download_stage(&manifest, file)?
+    } else {
+        println!("MRDESK_WORKER_CACHE_MISS_NETWORK");
+        let client = privileged_http_client(Duration::from_secs(1800))?;
+        let response = client.get(&manifest.url).send()?.error_for_status()?;
+        if response.content_length().is_some_and(|n| n != manifest.size) {
+            return Err(anyhow!("signed size mismatch"));
+        }
+        download_stage(&manifest, response)?
+    };
     println!("MRDESK_WORKER_TIMING_DOWNLOAD_AND_STAGE_MS={}", stage_start.elapsed().as_millis());
     let prepare_start = std::time::Instant::now();
     // The stage and gate remain live throughout the diagnostic or laboratory

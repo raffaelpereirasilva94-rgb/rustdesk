@@ -351,35 +351,19 @@ fn temporary_file() -> ResultType<TemporaryDownload> {
     Err(anyhow!("cannot create temporary download file"))
 }
 
-// Keep the original manifest/signature and guarded bytes together until
-// the consumer finishes. The existing verification-only job still drops
-// the artifact immediately; an elevated consumer is not wired yet.
-struct VerifiedDownload {
-    temporary: TemporaryDownload,
-    raw: Vec<u8>,
-    signature: Vec<u8>,
-}
-
-impl VerifiedDownload {
-    #[allow(dead_code)]
-    fn into_stage(mut self) -> ResultType<super::staging::VerifiedStage> {
-        if !crate::platform::is_elevated(None).unwrap_or(false) {
-            return Err(anyhow!("elevated staging required"));
-        }
-        self.temporary.verify_path_identity(&self.temporary.path)?;
-        // The stage independently verifies the signed metadata and the
-        // copied bytes; never treat the earlier result as authorization.
-        super::staging::prepare(self.temporary.file()?, &self.raw, &self.signature)
-    }
-}
-
 fn fetch_verified(id: u64, requested: &str,
     mut progress: impl FnMut(&'static str, u64, u64) -> ResultType<()>,
-) -> ResultType<VerifiedDownload> {
+) -> ResultType<()> {
     if !installed_technician() || !authenticode::publisher_configured()
         || parse_version(requested)? <= parse_version(version())? {
         return Err(anyhow!("unsupported or non-newer release"));
     }
+    // Cache mutations are never performed by an elevated UI.
+    if crate::platform::is_elevated(None).unwrap_or(true) {
+        return Err(anyhow!("ordinary user cache required"));
+    }
+    let cache = super::cache::Directory::open(true)?;
+    let _cache_lock = cache.lock()?;
     progress("preparing", 0, 0)?;
     let key = trusted_key()?.ok_or_else(|| anyhow!("missing update key"))?;
     let client = http_client(Duration::from_secs(30))?;
@@ -394,6 +378,20 @@ fn fetch_verified(id: u64, requested: &str,
     let manifest = verify_manifest(&raw, &signature, &key)?;
     if manifest.version != requested || parse_version(&manifest.version)? <= parse_version(version())? {
         return Err(anyhow!("release changed or is not newer"));
+    }
+    if let Some(mut existing) = cache.read()? {
+        // Treat the cache as untrusted even if the previous UI verified it.
+        let valid = verify_bytes(&mut existing, manifest.size, &manifest.sha256,
+            || progress("verifying", manifest.size, manifest.size))
+            .and_then(|_| {
+                existing.seek(SeekFrom::Start(0))?;
+                progress("authenticode", manifest.size, manifest.size)?;
+                authenticode::verify(&cache.package_path(), &existing)
+            }).is_ok();
+        drop(existing);
+        check_cancel(id)?;
+        if valid { return Ok(()); }
+        cache.discard()?;
     }
     let mut temporary = temporary_file()?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
@@ -411,15 +409,14 @@ fn fetch_verified(id: u64, requested: &str,
         .ok_or_else(|| anyhow!("missing MSI read guard"))?)?;
     temporary.verify_path_identity(&temporary.path)?;
     progress("authenticode", manifest.size, manifest.size)?;
-    Ok(VerifiedDownload { temporary, raw, signature })
+    cache.store(temporary.file()?, &manifest, || check_cancel(id))?;
+    // The original temporary object is removed by its guarded Drop.
+    Ok(())
 }
 
 fn run(id: u64, requested: &str) -> ResultType<()> {
-    // Verification-only behavior remains unchanged, including cleanup.
-    let verified = fetch_verified(id, requested, |phase, received, total|
-        update(id, phase, received, total))?;
-    drop(verified);
-    Ok(())
+    fetch_verified(id, requested, |phase, received, total|
+        update(id, phase, received, total))
 }
 
 #[cfg(test)]
