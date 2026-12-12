@@ -727,6 +727,7 @@ fn run() -> ResultType<Outcome> {
         return Err(anyhow!("close desktop and tray normally before updating"));
     }
     println!("MRDESK_WORKER_RUNTIME_ADMISSION_OK");
+    let manifest_start = std::time::Instant::now();
     let manifest_url = format!("{RELEASE_BASE}download/{}/{MANIFEST}", authenticode::release_tag(&args[1]));
     let client = privileged_http_client(Duration::from_secs(30))?;
     let raw = fetch(&client, &manifest_url, MAX_METADATA)?.ok_or_else(|| anyhow!("missing manifest"))?;
@@ -735,12 +736,16 @@ fn run() -> ResultType<Outcome> {
     if manifest.version != args[1] || parse_version(&manifest.version)? <= parse_version(version())? {
         return Err(anyhow!("signed version mismatch"));
     }
+    println!("MRDESK_WORKER_TIMING_MANIFEST_MS={}", manifest_start.elapsed().as_millis());
+    let stage_start = std::time::Instant::now();
     let client = privileged_http_client(Duration::from_secs(1800))?;
     let response = client.get(&manifest.url).send()?.error_for_status()?;
     if response.content_length().is_some_and(|n| n != manifest.size) {
         return Err(anyhow!("signed size mismatch"));
     }
     let mut stage = download_stage(&manifest, response)?;
+    println!("MRDESK_WORKER_TIMING_DOWNLOAD_AND_STAGE_MS={}", stage_start.elapsed().as_millis());
+    let prepare_start = std::time::Instant::now();
     // The stage and gate remain live throughout the diagnostic or laboratory
     // transaction. Existing staging is never reused or recursively deleted.
     println!("MRDESK_WORKER_SIGNED_STAGE_VERIFIED");
@@ -777,7 +782,11 @@ fn run() -> ResultType<Outcome> {
         println!("MRDESK_WORKER_INSTALL_ALLOWED=FALSE");
         return Ok(Outcome::DiagnosticComplete);
     }
+    println!("MRDESK_WORKER_TIMING_PREPARE_MS={}", prepare_start.elapsed().as_millis());
+    let transaction_start = std::time::Instant::now();
     let verified = prepared.execute_lab(&catalog)?;
+    println!("MRDESK_WORKER_TIMING_TRANSACTION_MS={}", transaction_start.elapsed().as_millis());
+    let cleanup_start = std::time::Instant::now();
     println!("MRDESK_WORKER_INSTALLED_PAYLOAD_MATCH_COUNT={}", verified.count);
     let Stage { file, _dir, _root, path: _ } = stage;
     let cleanup = unsafe { mrdesk_cleanup_verified_stage(
@@ -789,6 +798,7 @@ fn run() -> ResultType<Outcome> {
     if cleanup != 0 { println!("MRDESK_WORKER_HOUSEKEEPING_REVIEW_REQUIRED"); }
     drop(verified);
     drop(_root);
+    println!("MRDESK_WORKER_TIMING_CLEANUP_MS={}", cleanup_start.elapsed().as_millis());
     Ok(Outcome::LabInstalled)
 }
 
