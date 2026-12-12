@@ -2,7 +2,9 @@
 //! No elevated entry point or installer execution; the UI remains verification-only.
 use super::*;
 pub(super) use super::file_verify::verify_bytes;
+#[cfg(test)]
 use super::file_verify::copy_verified;
+use hbb_common::tokio;
 use std::{
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
@@ -10,7 +12,6 @@ use std::{
     path::Path,
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
-    time::Instant,
 };
 
 use winapi::um::{
@@ -35,34 +36,6 @@ fn pacing_interval(bytes: usize) -> Duration {
         / DOWNLOAD_BYTES_PER_SECOND)
 }
 
-struct PacedReader<R> {
-    inner: R,
-    next_read: Instant,
-}
-
-impl<R> PacedReader<R> {
-    fn new(inner: R) -> Self {
-        Self { inner, next_read: Instant::now() }
-    }
-}
-
-impl<R: Read> Read for PacedReader<R> {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        if buffer.is_empty() { return Ok(0); }
-        // Bound each application read and avoid a catch-up burst after a
-        // slow read. The existing copy loop checks cancellation between reads.
-        loop {
-            let remaining = self.next_read.saturating_duration_since(Instant::now());
-            if remaining.is_zero() { break; }
-            std::thread::sleep(remaining);
-        }
-        let limit = buffer.len().min(DOWNLOAD_READ_CHUNK);
-        let n = self.inner.read(&mut buffer[..limit])?;
-        self.next_read = Instant::now() + pacing_interval(n);
-        Ok(n)
-    }
-}
-
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static JOB: Mutex<Option<Job>> = Mutex::new(None);
 
@@ -76,7 +49,7 @@ struct Job {
 
 impl Job {
     fn running(&self) -> bool {
-        matches!(self.phase, "preparing" | "downloading" | "verifying" | "authenticode")
+        matches!(self.phase, "preparing" | "downloading" | "paused" | "verifying" | "authenticode")
     }
     fn report(&self) -> String {
         json!({"id":self.id.to_string(),"status":self.phase,
@@ -142,6 +115,133 @@ fn update(id: u64, phase: &'static str, received: u64, total: u64) -> ResultType
     job.received = received;
     job.total = total;
     Ok(())
+}
+
+fn check_cancel(id: u64) -> ResultType<()> {
+    if JOB.lock().unwrap().as_ref().is_some_and(|job| job.id == id && !job.cancel) {
+        Ok(())
+    } else {
+        Err(anyhow!("download cancelled"))
+    }
+}
+
+async fn observe_idle(id: u64) -> ResultType<bool> {
+    check_cancel(id)?;
+    let idle = tokio::task::spawn_blocking(super::session_gate::background_idle)
+        .await.map_err(|_| anyhow!("activity observation unavailable"))?;
+    check_cancel(id)?;
+    Ok(idle)
+}
+
+async fn wait_for_activity(id: u64) -> ResultType<()> {
+    loop {
+        check_cancel(id)?;
+        // The process inventory and IPC can take longer than this interval.
+        // Do not perform synchronous observation on the HTTP runtime.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if !observe_idle(id).await? { return Ok(()); }
+    }
+}
+
+fn resume_offset(status: reqwest::StatusCode, range: Option<&str>,
+    offset: u64, size: u64) -> ResultType<u64> {
+    if size == 0 || offset >= size { return Err(anyhow!("invalid download offset")); }
+    if status == reqwest::StatusCode::OK && range.is_none() {
+        // A server that ignores Range can safely restart from byte zero.
+        return Ok(0);
+    }
+    if status == reqwest::StatusCode::PARTIAL_CONTENT && offset > 0 &&
+        range == Some(format!("bytes {}-{}/{}", offset, size - 1, size).as_str()) {
+        return Ok(offset);
+    }
+    Err(anyhow!("unexpected MSI HTTP range response"))
+}
+
+async fn transfer_attempt(
+    manifest: &Manifest, file: &mut File, received: &mut u64,
+    progress: &mut impl FnMut(&'static str, u64, u64) -> ResultType<()>,
+) -> ResultType<()> {
+    use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_RANGE, RANGE};
+    // Same HTTPS/redirect policy as discovery. Each attempt owns its client,
+    // and a paused attempt drops its request/response and connection pool.
+    let client = reqwest::Client::builder()
+        .use_rustls_tls().https_only(true).no_gzip().no_zstd()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(1800)).pool_max_idle_per_host(0)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 || !trusted_asset_url(attempt.url()) {
+                attempt.error("untrusted update redirect")
+            } else { attempt.follow() }
+        }))
+        .user_agent("MRDesk-Updater/1").build()?;
+    let mut request = client.get(&manifest.url).header(ACCEPT_ENCODING, "identity");
+    if *received != 0 {
+        request = request.header(RANGE, format!("bytes={}-", *received));
+    }
+    let mut response = request.send().await?.error_for_status()?;
+    if let Some(encoding) = response.headers().get(CONTENT_ENCODING) {
+        if encoding.to_str()? != "identity" {
+            return Err(anyhow!("unexpected MSI content encoding"));
+        }
+    }
+    let range = response.headers().get(CONTENT_RANGE)
+        .map(|value| value.to_str()).transpose()?;
+    let offset = resume_offset(response.status(), range, *received, manifest.size)?;
+    if response.content_length().is_some_and(|length| length != manifest.size - offset) {
+        return Err(anyhow!("download content length mismatch"));
+    }
+    if offset == 0 && *received != 0 {
+        file.set_len(0)?;
+        *received = 0;
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    progress("downloading", *received, manifest.size)?;
+    while let Some(chunk) = response.chunk().await? {
+        for part in chunk.chunks(DOWNLOAD_READ_CHUNK) {
+            let next = received.checked_add(part.len() as u64)
+                .ok_or_else(|| anyhow!("download size overflow"))?;
+            if next > manifest.size { return Err(anyhow!("download exceeds signed size")); }
+            file.write_all(part)?;
+            *received = next;
+            progress("downloading", *received, manifest.size)?;
+            // No accumulated credit and no catch-up burst after a pause.
+            tokio::time::sleep(pacing_interval(part.len())).await;
+        }
+    }
+    if *received != manifest.size { return Err(anyhow!("truncated download")); }
+    Ok(())
+}
+
+async fn transfer_with_pauses(
+    id: u64, manifest: &Manifest, file: &mut File,
+    progress: &mut impl FnMut(&'static str, u64, u64) -> ResultType<()>,
+) -> ResultType<()> {
+    let mut received = 0;
+    loop {
+        while !observe_idle(id).await? {
+            progress("paused", received, manifest.size)?;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        progress("downloading", received, manifest.size)?;
+        // Cancellation drops the HTTP future and all of its owned resources.
+        // The exclusive temporary file and exact written offset remain local.
+        let completed = tokio::select! {
+            biased;
+            observed = wait_for_activity(id) => { observed?; false }
+            result = transfer_attempt(manifest, file, &mut received, progress) => {
+                result?;
+                true
+            }
+        };
+        if completed || received == manifest.size { break; }
+        progress("paused", received, manifest.size)?;
+    }
+    check_cancel(id)?;
+    file.flush()?;
+    // Always verify the complete file, even if its bytes came from several
+    // requests. A Range response is not a trust decision.
+    verify_bytes(file, manifest.size, &manifest.sha256,
+        || progress("verifying", manifest.size, manifest.size))
 }
 
 fn reopen(file: &File, access: u32, sharing: u32) -> ResultType<File> {
@@ -273,7 +373,7 @@ impl VerifiedDownload {
     }
 }
 
-fn fetch_verified(requested: &str,
+fn fetch_verified(id: u64, requested: &str,
     mut progress: impl FnMut(&'static str, u64, u64) -> ResultType<()>,
 ) -> ResultType<VerifiedDownload> {
     if !installed_technician() || !authenticode::publisher_configured()
@@ -295,17 +395,10 @@ fn fetch_verified(requested: &str,
     if manifest.version != requested || parse_version(&manifest.version)? <= parse_version(version())? {
         return Err(anyhow!("release changed or is not newer"));
     }
-    progress("downloading", 0, manifest.size)?;
-    let download_client = http_client(Duration::from_secs(1800))?;
-    let response = download_client.get(&manifest.url).send()?.error_for_status()?;
-    if response.content_length().is_some_and(|len| len != manifest.size) {
-        return Err(anyhow!("download content length mismatch"));
-    }
-    let mut response = PacedReader::new(response);
     let mut temporary = temporary_file()?;
-    copy_verified(&mut response, temporary.file()?, manifest.size, &manifest.sha256,
-        |bytes, verifying| progress(if verifying {"verifying"} else {"downloading"},
-            bytes, manifest.size))?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    runtime.block_on(transfer_with_pauses(id, &manifest, temporary.file()?, &mut progress))?;
+    drop(runtime);
     temporary.protect_for_read()?;
     // Mandatory second verification: a writer could have intervened during
     // the transition, before the final read-only guard was acquired.
@@ -323,7 +416,7 @@ fn fetch_verified(requested: &str,
 
 fn run(id: u64, requested: &str) -> ResultType<()> {
     // Verification-only behavior remains unchanged, including cleanup.
-    let verified = fetch_verified(requested, |phase, received, total|
+    let verified = fetch_verified(id, requested, |phase, received, total|
         update(id, phase, received, total))?;
     drop(verified);
     Ok(())
@@ -344,17 +437,17 @@ mod tests {
     }
 
     #[test]
-    fn paced_reader_limits_each_read_and_preserves_payload() {
-        let data = vec![0x5a; DOWNLOAD_READ_CHUNK + 7];
-        let mut reader = PacedReader::new(Cursor::new(data.clone()));
-        let mut buffer = vec![0u8; data.len()];
-        let first = reader.read(&mut buffer).unwrap();
-        assert_eq!(first, DOWNLOAD_READ_CHUNK);
-        assert_eq!(&buffer[..first], &data[..first]);
-        let second = reader.read(&mut buffer[first..]).unwrap();
-        assert_eq!(second, 7);
-        assert_eq!(buffer, data);
-        assert_eq!(reader.read(&mut [0u8; 1]).unwrap(), 0);
+    fn range_resume_or_safe_restart() {
+        use reqwest::StatusCode;
+        assert_eq!(resume_offset(StatusCode::OK, None, 0, 100).unwrap(), 0);
+        assert_eq!(resume_offset(StatusCode::OK, None, 10, 100).unwrap(), 0);
+        assert_eq!(resume_offset(StatusCode::PARTIAL_CONTENT, Some("bytes 10-99/100"), 10, 100).unwrap(), 10);
+        for range in [None, Some("bytes 9-99/100"), Some("bytes 10-98/100"), Some("bytes 10-99/101")] {
+            assert!(resume_offset(StatusCode::PARTIAL_CONTENT, range, 10, 100).is_err());
+        }
+        assert!(resume_offset(StatusCode::PARTIAL_CONTENT, Some("bytes 0-99/100"), 0, 100).is_err());
+        assert!(resume_offset(StatusCode::OK, Some("bytes 10-99/100"), 10, 100).is_err());
+        assert!(resume_offset(StatusCode::OK, None, 100, 100).is_err());
     }
 
     #[test]

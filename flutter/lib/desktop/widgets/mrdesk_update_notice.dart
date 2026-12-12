@@ -446,6 +446,7 @@ class _MrDeskDownloadDialogState extends State<_MrDeskDownloadDialog> {
     if (_cancelling && !_finished) return 'Cancelando...';
     switch (_phase) {
       case 'downloading': return 'Baixando instalador...';
+      case 'paused': return 'Download pausado. Aguardando disponibilidade para preservar os atendimentos.';
       case 'verifying': return 'Validando integridade SHA-256...';
       case 'authenticode': return 'Validando assinatura Authenticode e identidade do assinante...';
       case 'verified': return 'Ed25519, SHA-256 e Authenticode aprovados. Nenhum instalador foi executado.';
@@ -470,8 +471,8 @@ class _MrDeskDownloadDialogState extends State<_MrDeskDownloadDialog> {
               Text(_message),
               if (!_finished) ...[
                 const SizedBox(height: 16),
-                LinearProgressIndicator(value: _phase == 'downloading' ? progress : null),
-                if (_phase == 'downloading' && progress != null)
+                LinearProgressIndicator(value: const ['downloading', 'paused'].contains(_phase) ? progress : null),
+                if (const ['downloading', 'paused'].contains(_phase) && progress != null)
                   Padding(padding: const EdgeInsets.only(top: 8),
                     child: Text((progress * 100).toStringAsFixed(0) + '%')),
               ],
