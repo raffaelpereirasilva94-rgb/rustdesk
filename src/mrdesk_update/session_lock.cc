@@ -267,7 +267,8 @@ bool same_reply(const GateReply& a, const GateReply& b) {
         a.index_high == b.index_high && a.index_low == b.index_low;
 }
 
-bool read_reply(HANDLE pipe, GateReply& reply) {
+template <typename Reply>
+bool read_reply(HANDLE pipe, Reply& reply) {
     Handle event;
     event.value = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!event.value) { event.value = INVALID_HANDLE_VALUE; return false; }
@@ -413,6 +414,83 @@ extern "C" int mrdesk_gate_query_participant(DWORD pid) {
         !read_reply(pipe.value, actual) || !same_reply(expected, actual) ||
         WaitForSingleObject(process.value, 0) != WAIT_TIMEOUT) return 1;
     return 0;
+}
+
+// Independent, read-only activity protocol. The v2 participation pipe and
+// Gate lock range remain unchanged for existing Workers and GateTool.
+namespace {
+volatile LONG session_activity = 0;
+struct ActivityReply {
+    GateReply gate;
+    DWORD protocol;
+    LONG sessions;
+};
+std::wstring activity_pipe(DWORD pid) {
+    return L"\\\\.\\pipe\\MRDesk-UpdateActivity-v1-" + std::to_wstring(pid);
+}
+}
+
+extern "C" void mrdesk_gate_activity_enter() {
+    InterlockedIncrement(&session_activity);
+}
+extern "C" void mrdesk_gate_activity_leave() {
+    InterlockedDecrement(&session_activity);
+}
+extern "C" int mrdesk_gate_serve_activity() {
+    LocalMemory sd;
+    SECURITY_ATTRIBUTES sa = {};
+    if (!attributes(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GR;;;AU)", sd, sa)) return 1;
+    Handle pipe;
+    const auto name = activity_pipe(GetCurrentProcessId());
+    pipe.value = CreateNamedPipeW(name.c_str(),
+        PIPE_ACCESS_OUTBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+        1, 256, 0, 250, &sa);
+    if (pipe.value == INVALID_HANDLE_VALUE) return 1;
+    for (;;) {
+        if (!ConnectNamedPipe(pipe.value, nullptr) &&
+            GetLastError() != ERROR_PIPE_CONNECTED) return 1;
+        {
+            Handle root, dir, file;
+            ActivityReply reply = {};
+            if (gate_reply(root, dir, file, reply.gate)) {
+                reply.protocol = 1;
+                reply.sessions = InterlockedCompareExchange(&session_activity, 0, 0);
+                DWORD written = 0;
+                if (WriteFile(pipe.value, &reply, sizeof(reply), &written, nullptr) &&
+                    written == sizeof(reply)) {
+                    FlushFileBuffers(pipe.value);
+                }
+            }
+        }
+        DisconnectNamedPipe(pipe.value);
+    }
+}
+
+// 0 = observed idle, 2 = active/admission underway, 1 = unknown.
+// This result controls optional background work only, never installation.
+extern "C" int mrdesk_gate_query_activity(DWORD pid) {
+    if (!pid) return 1;
+    Handle process;
+    process.value = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+        FALSE, pid);
+    if (!process.value) { process.value = INVALID_HANDLE_VALUE; return 1; }
+    if (WaitForSingleObject(process.value, 0) != WAIT_TIMEOUT) return 1;
+    Handle root, dir, file;
+    GateReply expected = {};
+    ActivityReply actual = {};
+    if (!gate_reply(root, dir, file, expected)) return 1;
+    Handle pipe;
+    const auto name = activity_pipe(pid);
+    pipe.value = CreateFileW(name.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+    if (pipe.value == INVALID_HANDLE_VALUE) return 1;
+    ULONG actual_pid = 0;
+    if (!GetNamedPipeServerProcessId(pipe.value, &actual_pid) || actual_pid != pid ||
+        !read_reply(pipe.value, actual) || !same_reply(expected, actual.gate) ||
+        actual.protocol != 1 || actual.sessions < 0 ||
+        WaitForSingleObject(process.value, 0) != WAIT_TIMEOUT) return 1;
+    return actual.sessions == 0 ? 0 : 2;
 }
 
 #ifdef MRDESK_GATE_TOOL

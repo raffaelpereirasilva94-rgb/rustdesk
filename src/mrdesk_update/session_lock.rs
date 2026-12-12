@@ -18,12 +18,30 @@ extern "C" {
     fn mrdesk_gate_unlock(file: *mut c_void);
     fn mrdesk_gate_serve_participant() -> i32;
     fn mrdesk_gate_query_participant(pid: u32) -> i32;
+    fn mrdesk_gate_activity_enter();
+    fn mrdesk_gate_activity_leave();
+    fn mrdesk_gate_serve_activity() -> i32;
+    fn mrdesk_gate_query_activity(pid: u32) -> i32;
+}
+
+// Observe admission attempts as well as successful sessions. The guard
+// is independent of the lock and cannot grant or deny an admission.
+struct SessionActivity;
+impl SessionActivity {
+    fn enter() -> Self {
+        unsafe { mrdesk_gate_activity_enter() };
+        Self
+    }
+}
+impl Drop for SessionActivity {
+    fn drop(&mut self) { unsafe { mrdesk_gate_activity_leave() }; }
 }
 
 pub(crate) struct Lease {
     file: File,
     // Keep the ancestors pinned without delete sharing until the file closes.
     _parents: Option<(File, File)>,
+    _activity: Option<SessionActivity>,
 }
 impl Drop for Lease {
     fn drop(&mut self) {
@@ -51,7 +69,19 @@ pub(crate) fn start_participant() {
             }) {
             hbb_common::log::warn!("MRDesk participant listener unavailable: {err}");
         }
+        if let Err(err) = std::thread::Builder::new()
+            .name("mrdesk-gate-activity".into())
+            .spawn(|| {
+                let result = unsafe { mrdesk_gate_serve_activity() };
+                hbb_common::log::warn!("MRDesk activity listener exited: {result}");
+            }) {
+            hbb_common::log::warn!("MRDesk activity listener unavailable: {err}");
+        }
     });
+}
+
+pub(super) fn observes_idle(pid: u32) -> bool {
+    enabled() && unsafe { mrdesk_gate_query_activity(pid) == 0 }
 }
 
 pub(super) fn confirms_participation(pid: u32) -> bool {
@@ -67,7 +97,7 @@ enum Attempt {
 #[cfg(test)]
 fn try_file(file: File, parents: Option<(File, File)>, exclusive: bool) -> ResultType<Attempt> {
     match unsafe { mrdesk_gate_try_lock(file.as_raw_handle(), if exclusive {1} else {0}) } {
-        0 => Ok(Attempt::Acquired(Lease { file, _parents: parents })),
+        0 => Ok(Attempt::Acquired(Lease { file, _parents: parents, _activity: None })),
         1 => Ok(Attempt::Busy),
         _ => Err(anyhow!("cannot acquire gate")),
     }
@@ -89,7 +119,7 @@ fn try_gate(exclusive: bool) -> ResultType<Attempt> {
     // range lock, so a session cannot race an installation marker creation.
     // The native function releases the lock on any denied/unknown result.
     match unsafe { mrdesk_gate_try_admission(file.as_raw_handle(), if exclusive {1} else {0}) } {
-        0 => Ok(Attempt::Acquired(Lease { file, _parents: Some((dir, root)) })),
+        0 => Ok(Attempt::Acquired(Lease { file, _parents: Some((dir, root)), _activity: None })),
         1 => Ok(Attempt::Busy),
         3 => Ok(Attempt::Pending),
         _ => Err(anyhow!("cannot acquire gate")),
@@ -109,8 +139,12 @@ fn try_at(path: &std::path::Path, exclusive: bool) -> ResultType<Attempt> {
 // If the test gate is enabled, missing lock or access failure denies admission.
 pub(crate) fn session_lease() -> ResultType<Option<Lease>> {
     if !enabled() { return Ok(None); }
+    let activity = SessionActivity::enter();
     match try_gate(false)? {
-        Attempt::Acquired(lease) => Ok(Some(lease)),
+        Attempt::Acquired(mut lease) => {
+            lease._activity = Some(activity);
+            Ok(Some(lease))
+        },
         Attempt::Busy => Err(anyhow!("update reservation in progress")),
         Attempt::Pending => Err(anyhow!("update recovery pending")),
     }

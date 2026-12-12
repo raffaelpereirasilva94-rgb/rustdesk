@@ -170,6 +170,30 @@ pub(super) fn inspect(peer_pid: Option<u32>) -> Inventory {
     }
 }
 
+// Background scheduling only; never acquire an exclusive lease. Every
+// known candidate must respond from the installed image with a matching
+// gate identity and zero activity. Old/foreign/unknown images defer work.
+pub(super) fn all_activity_idle(peer_pid: u32) -> ResultType<bool> {
+    let own_path = normalized(&std::env::current_exe()?)
+        .ok_or_else(|| anyhow!("cannot resolve current executable"))?;
+    let initial = process_ids()?;
+    if initial.len() > 16 || !initial.contains(&std::process::id())
+        || !initial.contains(&peer_pid) {
+        return Ok(false);
+    }
+    for &pid in &initial {
+        let path = crate::platform::windows::get_process_executable_path(pid)
+            .map_err(|_| anyhow!("candidate executable unavailable"))?;
+        let Some(path) = normalized(&path) else { return Ok(false); };
+        if !path.as_os_str().to_string_lossy().eq_ignore_ascii_case(
+            &own_path.as_os_str().to_string_lossy())
+            || !super::session_lock::observes_idle(pid) {
+            return Ok(false);
+        }
+    }
+    Ok(process_ids()? == initial)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -79,6 +79,19 @@ fn observe() -> (Observation, Option<u32>) {
     (combine(before, remote, local_busy()), peer_pid)
 }
 
+// Optional background work only. No exclusive Gate probe and no session
+// admission changes. A sample is not a continuous guarantee; a scheduler
+// must recheck it, cancel network work on activity, and treat errors as busy.
+pub(super) fn background_idle() -> bool {
+    if !installed_technician() || !super::session_lock::enabled() || local_busy() {
+        return false;
+    }
+    let (observation, peer_pid) = observe();
+    observation == Observation::IdleObserved
+        && peer_pid.is_some_and(|pid| super::process_inventory::all_activity_idle(pid).unwrap_or(false))
+        && !local_busy()
+}
+
 pub(crate) fn snapshot() -> String {
     if !installed_technician() {
         return json!({"status":"unsupported","install_allowed":false}).to_string();
