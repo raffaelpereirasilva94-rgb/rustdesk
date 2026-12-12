@@ -2,6 +2,8 @@
 // No installer, paths, credentials, elevated shell or mutation commands.
 #include <windows.h>
 #include <cstdio>
+#include <cwchar>
+#pragma comment(lib, "Advapi32.lib")
 #include "worker_ui.h"
 #pragma comment(lib, "User32.lib")
 #pragma comment(lib, "Gdi32.lib")
@@ -36,6 +38,20 @@ constexpr COLORREF green = RGB(74, 222, 128);
 constexpr COLORREF amber = RGB(251, 191, 36);
 LONG read(volatile LONG* p) { return InterlockedCompareExchange(p, 0, 0); }
 
+// Best-effort fixed diagnostic events in the Windows Application log.
+// No privileged write to a user path, source registration or raw network
+// errors/identities. Unregistered source text can be read from EventData.
+void diagnostic(const wchar_t* key, unsigned long long value, WORD type) {
+    wchar_t message[160] = {};
+    if (swprintf_s(message, _countof(message), L"%ls=%llu", key, value) < 0) return;
+    OutputDebugStringW(message);
+    HANDLE source = RegisterEventSourceW(nullptr, L"MRDesk");
+    if (!source) return;
+    const wchar_t* strings[] = {message};
+    ReportEventW(source, type, 0, 0x4D52, nullptr, 1, 0, strings, nullptr);
+    DeregisterEventSource(source);
+}
+
 void text(HDC dc, const wchar_t* value, RECT box, int size,
           COLORREF color, int weight = FW_NORMAL, UINT align = DT_LEFT) {
     const int dpi = GetDeviceCaps(dc, LOGPIXELSY);
@@ -67,7 +83,12 @@ LRESULT CALLBACK proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
                 HMENU menu = GetSystemMenu(hwnd, FALSE);
                 if (menu) EnableMenuItem(menu, SC_CLOSE, MF_BYCOMMAND | MF_ENABLED);
             }
-            InvalidateRect(hwnd, nullptr, FALSE);
+            static LONG last_phase = -1, last_outcome = -2;
+            const LONG current = read(&phase);
+            if (last_phase != current || last_outcome != result) {
+                last_phase = current; last_outcome = result;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
             return 0;
         }
         break;
@@ -197,6 +218,7 @@ extern "C" int mrdesk_worker_ui_start() {
         CloseHandle(ui_thread); ui_thread = nullptr;
         return 1;
     }
+    diagnostic(L"MRDESK_WORKER_UI_PHASE", MRDESK_UI_PREPARE, EVENTLOG_INFORMATION_TYPE);
     return 0;
 }
 
@@ -204,10 +226,35 @@ extern "C" void mrdesk_worker_ui_phase(int next) {
     if (next < MRDESK_UI_PREPARE || next > MRDESK_UI_REOPEN) return;
     InterlockedExchange(&phase, next);
     std::fprintf(stderr, "MRDESK_WORKER_UI_PHASE=%d\n", next);
+    if (ui_thread) diagnostic(L"MRDESK_WORKER_UI_PHASE", next, EVENTLOG_INFORMATION_TYPE);
+}
+
+extern "C" void mrdesk_worker_ui_metric(int metric, unsigned long long value) {
+    static const wchar_t* const keys[] = {
+        L"MRDESK_WORKER_TIMING_DESKTOP_CLOSE_MS",
+        L"MRDESK_WORKER_TIMING_MANIFEST_MS",
+        L"MRDESK_WORKER_TIMING_DOWNLOAD_AND_STAGE_MS",
+        L"MRDESK_WORKER_TIMING_PREPARE_MS",
+        L"MRDESK_WORKER_TIMING_TRANSACTION_MS",
+        L"MRDESK_WORKER_TIMING_CLEANUP_MS",
+        L"MRDESK_WORKER_TIMING_MSI_MS",
+        L"MRDESK_WORKER_TIMING_INITIAL_REGISTRATION_MS",
+        L"MRDESK_WORKER_TIMING_PAYLOAD_MS",
+        L"MRDESK_WORKER_TIMING_INSTALLER_OBSERVATION_MS",
+        L"MRDESK_WORKER_TIMING_FINAL_REGISTRATION_MS",
+        L"MRDESK_WORKER_CACHE_HIT",
+        L"MRDESK_WORKER_STAGE_CLEANUP_STATUS",
+        L"MRDESK_WORKER_MSI_RESULT",
+        L"MRDESK_WORKER_INSTALLED_PAYLOAD_MATCH_COUNT"
+    };
+    if (!ui_thread || metric < 0 || metric >= static_cast<int>(_countof(keys))) return;
+    diagnostic(keys[metric], value, EVENTLOG_INFORMATION_TYPE);
 }
 
 extern "C" int mrdesk_worker_ui_finish(int result) {
     if (!ui_thread) return 1;
+    diagnostic(L"MRDESK_WORKER_UI_RESULT", result,
+        result == 0 ? EVENTLOG_INFORMATION_TYPE : EVENTLOG_WARNING_TYPE);
     InterlockedExchange(&outcome, result);
     WaitForSingleObject(ui_thread, INFINITE);
     CloseHandle(ui_thread); ui_thread = nullptr;

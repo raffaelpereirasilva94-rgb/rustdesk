@@ -956,7 +956,9 @@ bool verify_completed_registration(const mrdesk::InstallRecord& record,
     installer_result = MsiInstallProductW(path.c_str(), L"REBOOT=ReallySuppress");
     std::fprintf(stderr, "MRDESK_WORKER_TIMING_MSI_MS=%llu\n",
         static_cast<unsigned long long>(GetTickCount64() - msi_start));
+    mrdesk_worker_ui_metric(6, GetTickCount64() - msi_start);
     MsiSetInternalUI(previous, nullptr);
+    mrdesk_worker_ui_metric(13, installer_result);
     if (installer_result != ERROR_SUCCESS)
         return TransactionResult::pending_recovery;
     mrdesk_worker_ui_phase(MRDESK_UI_VERIFY);
@@ -967,6 +969,7 @@ bool verify_completed_registration(const mrdesk::InstallRecord& record,
     }
     std::fprintf(stderr, "MRDESK_WORKER_TIMING_INITIAL_REGISTRATION_MS=%llu\n",
         static_cast<unsigned long long>(GetTickCount64() - initial_registration_start));
+    mrdesk_worker_ui_metric(7, GetTickCount64() - initial_registration_start);
     // The Rust verifier authenticates the held stage, compares its embedded
     // catalog to the installed tree, and retains read guards in context.
     // The temporary worker is still the old signed image; do NOT compare
@@ -979,6 +982,7 @@ bool verify_completed_registration(const mrdesk::InstallRecord& record,
 
     std::fprintf(stderr, "MRDESK_WORKER_TIMING_PAYLOAD_MS=%llu\n",
         static_cast<unsigned long long>(GetTickCount64() - payload_start));
+    mrdesk_worker_ui_metric(8, GetTickCount64() - payload_start);
 
     // Live laboratory transaction only: MsiInstallProductW returned success
     // for our exact held MSI, registration and authenticated installed
@@ -999,6 +1003,7 @@ bool verify_completed_registration(const mrdesk::InstallRecord& record,
     }
     std::fprintf(stderr, "MRDESK_WORKER_TIMING_INSTALLER_OBSERVATION_MS=%llu\n",
         static_cast<unsigned long long>(GetTickCount64() - observation_start));
+    mrdesk_worker_ui_metric(9, GetTickCount64() - observation_start);
     std::fprintf(stderr, "MRDESK_WORKER_POSTCHECK_GLOBAL_INSTALLER_STATE=%d\n", observed_idle);
     std::fprintf(stderr, "MRDESK_WORKER_POSTCHECK_LIVE_MSI_RETURN_SUCCESS\n");
     if (!pending.durable()) {
@@ -1012,6 +1017,7 @@ bool verify_completed_registration(const mrdesk::InstallRecord& record,
     }
     std::fprintf(stderr, "MRDESK_WORKER_TIMING_FINAL_REGISTRATION_MS=%llu\n",
         static_cast<unsigned long long>(GetTickCount64() - final_registration_start));
+    mrdesk_worker_ui_metric(10, GetTickCount64() - final_registration_start);
     // This is not a global MSI reservation. Recheck for observation
     // failures and retain the live marker and exact verified tree guards.
     // A busy global service alone cannot invalidate our successful return.
@@ -1077,6 +1083,8 @@ extern "C" void mrdesk_worker_show_ui_result(int status) {
     if (!transaction_lab_machine() || !elevated()) return;
     const wchar_t* message = status == 0
         ? L"Atualiza\u00e7\u00e3o confirmada. Abra o MRDesk pelo menu Iniciar."
+        : status == 3
+        ? L"Instala\u00e7\u00e3o validada, mas a limpeza requer revis\u00e3o."
         : status == 2
         ? L"Atualiza\u00e7\u00e3o cancelada antes da instala\u00e7\u00e3o."
         : L"Atualiza\u00e7\u00e3o n\u00e3o confirmada. Verifique o estado do MRDesk "

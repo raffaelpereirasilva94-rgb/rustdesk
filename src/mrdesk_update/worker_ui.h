@@ -12,3 +12,4 @@ enum MRDeskUiPhase : int {
 extern "C" int mrdesk_worker_ui_start();
 extern "C" void mrdesk_worker_ui_phase(int phase);
 extern "C" int mrdesk_worker_ui_finish(int result);
+extern "C" void mrdesk_worker_ui_metric(int metric, unsigned long long value);

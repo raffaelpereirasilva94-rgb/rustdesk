@@ -62,6 +62,7 @@ extern "C" {
     fn mrdesk_worker_ui_start() -> i32;
     fn mrdesk_worker_ui_phase(phase: i32);
     fn mrdesk_worker_ui_finish(status: i32) -> i32;
+    fn mrdesk_worker_ui_metric(metric: i32, value: u64);
     fn mrdesk_worker_wait_origin(parent: usize) -> i32;
     fn mrdesk_worker_inspect_msi(held: *mut c_void, requested: *const u16,
         compiled: *const u16, old_code: *mut u16, new_code: *mut u16) -> i32;
@@ -635,6 +636,7 @@ impl PreparedInstall<'_> {
 enum Outcome { HandoffStarted, DiagnosticComplete, LabInstalled, LabInstalledCleanupPending, LabRecovered, Cancelled }
 
 fn ui_phase(phase: i32) { unsafe { mrdesk_worker_ui_phase(phase) }; }
+fn ui_metric(metric: i32, value: u64) { unsafe { mrdesk_worker_ui_metric(metric, value) }; }
 fn ui_result(status: i32) {
     if unsafe { mrdesk_worker_ui_finish(status) } != 0 {
         unsafe { mrdesk_worker_show_ui_result(status) };
@@ -737,6 +739,7 @@ fn run() -> ResultType<Outcome> {
             return Err(anyhow!("cooperative desktop closure not confirmed"));
         }
         println!("MRDESK_WORKER_TIMING_DESKTOP_CLOSE_MS={}", close_start.elapsed().as_millis());
+    ui_metric(0, close_start.elapsed().as_millis() as u64);
     }
     if unsafe { mrdesk_worker_transaction_lab() } == 1 &&
         unsafe { mrdesk_worker_desktop_closed() } != 0 {
@@ -754,6 +757,7 @@ fn run() -> ResultType<Outcome> {
         return Err(anyhow!("signed version mismatch"));
     }
     println!("MRDESK_WORKER_TIMING_MANIFEST_MS={}", manifest_start.elapsed().as_millis());
+    ui_metric(1, manifest_start.elapsed().as_millis() as u64);
     let stage_start = std::time::Instant::now();
     // Only the interactive laboratory flow can use the fixed cache.
     // No paths cross UAC; an alternate administrator account may miss.
@@ -769,11 +773,13 @@ fn run() -> ResultType<Outcome> {
     } else { None };
     let mut stage = if let Some((_dir, file)) = cached {
         println!("MRDESK_WORKER_CACHE_SOURCE_VERIFIED");
+        ui_metric(11, 1);
         // Held source denies write/delete sharing; protected staging checks
         // all bytes again, then checks Authenticode and the publisher pin.
         download_stage(&manifest, file)?
     } else {
         println!("MRDESK_WORKER_CACHE_MISS_NETWORK");
+        ui_metric(11, 0);
         let client = privileged_http_client(Duration::from_secs(1800))?;
         let response = client.get(&manifest.url).send()?.error_for_status()?;
         if response.content_length().is_some_and(|n| n != manifest.size) {
@@ -782,6 +788,7 @@ fn run() -> ResultType<Outcome> {
         download_stage(&manifest, response)?
     };
     println!("MRDESK_WORKER_TIMING_DOWNLOAD_AND_STAGE_MS={}", stage_start.elapsed().as_millis());
+    ui_metric(2, stage_start.elapsed().as_millis() as u64);
     let prepare_start = std::time::Instant::now();
     // The stage and gate remain live throughout the diagnostic or laboratory
     // transaction. Existing staging is never reused or recursively deleted.
@@ -820,23 +827,28 @@ fn run() -> ResultType<Outcome> {
         return Ok(Outcome::DiagnosticComplete);
     }
     println!("MRDESK_WORKER_TIMING_PREPARE_MS={}", prepare_start.elapsed().as_millis());
+    ui_metric(3, prepare_start.elapsed().as_millis() as u64);
     let transaction_start = std::time::Instant::now();
     let verified = prepared.execute_lab(&catalog)?;
     println!("MRDESK_WORKER_TIMING_TRANSACTION_MS={}", transaction_start.elapsed().as_millis());
+    ui_metric(4, transaction_start.elapsed().as_millis() as u64);
     ui_phase(5);
     let cleanup_start = std::time::Instant::now();
     println!("MRDESK_WORKER_INSTALLED_PAYLOAD_MATCH_COUNT={}", verified.count);
+    ui_metric(14, verified.count as u64);
     let Stage { file, _dir, _root, path: _ } = stage;
     let cleanup = unsafe { mrdesk_cleanup_verified_stage(
         _gate._root.as_raw_handle(), _gate._dir.as_raw_handle(),
         _root.as_raw_handle(), _dir.into_raw_handle(), file.into_raw_handle()) };
     println!("MRDESK_WORKER_STAGE_CLEANUP_STATUS={cleanup}");
+    ui_metric(12, cleanup as u64);
     // This process is the old runtime. Never attempt self-deletion.
     println!("MRDESK_WORKER_RUNTIME_CLEANUP_DEFERRED");
     if cleanup != 0 { println!("MRDESK_WORKER_HOUSEKEEPING_REVIEW_REQUIRED"); }
     drop(verified);
     drop(_root);
     println!("MRDESK_WORKER_TIMING_CLEANUP_MS={}", cleanup_start.elapsed().as_millis());
+    ui_metric(5, cleanup_start.elapsed().as_millis() as u64);
     Ok(if cleanup == 0 { Outcome::LabInstalled } else { Outcome::LabInstalledCleanupPending })
 }
 
