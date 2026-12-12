@@ -26,7 +26,7 @@ const wchar_t* const detail[] = {
     L"Encerrando janelas e o \u00edcone da bandeja com seguran\u00e7a.",
     L"Conferindo assinatura e integridade do instalador.",
     L"O Windows Installer est\u00e1 aplicando a nova vers\u00e3o.",
-    L"Conferindo os arquivos instalados e o servi\u00e7o.",
+    L"Conferindo os arquivos, o servi\u00e7o e a libera\u00e7\u00e3o do instalador.",
     L"Concluindo as verifica\u00e7\u00f5es e a limpeza.",
     L"Iniciando o aplicativo na sess\u00e3o do usu\u00e1rio."
 };
@@ -241,7 +241,7 @@ extern "C" void mrdesk_worker_ui_metric(int metric, unsigned long long value) {
         L"MRDESK_WORKER_TIMING_MSI_MS",
         L"MRDESK_WORKER_TIMING_INITIAL_REGISTRATION_MS",
         L"MRDESK_WORKER_TIMING_PAYLOAD_MS",
-        L"MRDESK_WORKER_TIMING_INSTALLER_OBSERVATION_MS",
+        L"MRDESK_WORKER_TIMING_INSTALLER_IDLE_WAIT_MS",
         L"MRDESK_WORKER_TIMING_FINAL_REGISTRATION_MS",
         L"MRDESK_WORKER_CACHE_HIT",
         L"MRDESK_WORKER_STAGE_CLEANUP_STATUS",

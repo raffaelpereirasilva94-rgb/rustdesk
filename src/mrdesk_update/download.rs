@@ -432,6 +432,8 @@ fn fetch_verified(id: u64, requested: &str, automatic: bool,
         if valid { return Ok(()); }
         cache.discard()?;
     }
+    // The blocking metadata client must not be dropped within an async context.
+    drop(client);
     let mut temporary = temporary_file()?;
     runtime.block_on(transfer_with_pauses(id, automatic, &manifest, temporary.file()?, &mut progress))?;
     drop(runtime);

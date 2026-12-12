@@ -25,7 +25,7 @@ class MrDeskUpdateResult {
       case 'current':
         return 'Você está utilizando a versão mais recente do MRDesk.';
       case 'no_release':
-        return 'Nenhuma atualização oficial foi publicada.';
+        return 'Nenhuma atualização está disponível neste canal.';
       case 'unconfigured':
         return 'Canal de atualizações ainda não configurado.';
       case 'unsupported':
@@ -115,9 +115,8 @@ Future<void> _confirmUpdateHandoff(BuildContext context, String version) async {
       barrierDismissible: false,
       builder: (_) => _UpdateHandoffDialog(version: version),
     );
-    if (!context.mounted) return;
+    if (!context.mounted || status == 'handoff_started') return;
     final message = switch (status) {
-      'handoff_started' => 'Solicitação iniciada. Acompanhe a janela de atualização do MRDesk.' ,
       'cancelled' => 'Autorização cancelada.',
       'blocked' => 'Não foi possível confirmar que todos os atendimentos foram encerrados.',
       'busy' => 'Já existe uma solicitação em andamento.',
@@ -463,7 +462,7 @@ class _MrDeskDownloadDialogState extends State<_MrDeskDownloadDialog> {
   String? _id;
   String _phase = 'preparing';
   int _received = 0, _total = 0;
-  bool _polling = false, _cancelling = false;
+  bool _polling = false, _cancelling = false, _automaticJob = false;
 
   bool get _finished => const ['verified', 'cancelled', 'error', 'busy'].contains(_phase);
 
@@ -492,6 +491,7 @@ class _MrDeskDownloadDialogState extends State<_MrDeskDownloadDialog> {
     if (!mounted) return;
     setState(() {
       _phase = result['status'] as String? ?? 'error';
+      _automaticJob = result['automatic'] as bool? ?? _automaticJob;
       _received = result['received'] as int? ?? 0;
       _total = result['total'] as int? ?? 0;
     });
@@ -504,7 +504,7 @@ class _MrDeskDownloadDialogState extends State<_MrDeskDownloadDialog> {
     try {
       _apply(_command('mrdesk-update-download-status:' + _id!));
     } catch (_) {
-      _cancelNative();
+      if (!_automaticJob) _cancelNative();
       if (mounted) setState(() => _phase = 'error');
       _timer?.cancel();
     } finally {
@@ -521,7 +521,7 @@ class _MrDeskDownloadDialogState extends State<_MrDeskDownloadDialog> {
   @override
   void dispose() {
     _timer?.cancel();
-    _cancelNative();
+    if (!_automaticJob) _cancelNative();
     super.dispose();
   }
 
@@ -545,7 +545,7 @@ class _MrDeskDownloadDialogState extends State<_MrDeskDownloadDialog> {
   Widget build(BuildContext context) {
     final progress = _total > 0 ? (_received / _total).clamp(0.0, 1.0).toDouble() : null;
     return PopScope(
-      canPop: _finished,
+      canPop: _finished || _automaticJob,
       child: AlertDialog(
         title: Text('MRDesk ' + widget.version),
         content: SizedBox(
@@ -568,7 +568,7 @@ class _MrDeskDownloadDialogState extends State<_MrDeskDownloadDialog> {
                 MrDeskUpdateResult('available', widget.current, widget.version),
                 downloadVerified: true),
                 child: const Text('Detalhes da instalação')),
-          if (_finished)
+          if (_finished || _automaticJob)
             TextButton(onPressed: () => Navigator.of(context).pop(), child: const Text('Fechar'))
           else
             TextButton(onPressed: _cancelling || _id == null ? null : () {

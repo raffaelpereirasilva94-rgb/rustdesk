@@ -984,28 +984,37 @@ bool verify_completed_registration(const mrdesk::InstallRecord& record,
         static_cast<unsigned long long>(GetTickCount64() - payload_start));
     mrdesk_worker_ui_metric(8, GetTickCount64() - payload_start);
 
-    // Live laboratory transaction only: MsiInstallProductW returned success
-    // for our exact held MSI, registration and authenticated installed
-    // payload passed, and the original exclusive Gate and durable marker
-    // remain held. A globally running installer service is not evidence
-    // that this completed transaction is still running. Do not stop it.
-    // Recovery (where the live API result is unavailable) and preflight
-    // retain the original strict global-idle requirement.
-    const ULONGLONG observation_start = GetTickCount64();
-    if (!pending.durable()) {
-        std::fprintf(stderr, "MRDESK_WORKER_POSTCHECK_REJECTED=pending_marker\n");
-        return TransactionResult::product_and_service_confirmed_pending_integrity;
+    // MsiInstallProductW can return success while msiserver remains active.
+    // Keep the original exclusive Gate, durable marker, stage and payload
+    // guards; observe natural shutdown only. Never stop the installer.
+    constexpr ULONGLONG installer_wait_ms = 600000ULL;
+    const ULONGLONG wait_start = GetTickCount64();
+    bool waiting = false;
+    for (;;) {
+        if (!pending.durable()) {
+            std::fprintf(stderr, "MRDESK_WORKER_POSTCHECK_REJECTED=pending_marker\n");
+            return TransactionResult::product_and_service_confirmed_pending_integrity;
+        }
+        const int idle = mrdesk_worker_installer_idle();
+        if (idle == 0) break;
+        if (idle != 2) {
+            std::fprintf(stderr, "MRDESK_WORKER_POSTCHECK_REJECTED=installer_observation_%d\n", idle);
+            return TransactionResult::product_and_service_confirmed_pending_integrity;
+        }
+        if (GetTickCount64() - wait_start >= installer_wait_ms) {
+            std::fprintf(stderr, "MRDESK_WORKER_POSTCHECK_REJECTED=installer_idle_timeout\n");
+            return TransactionResult::product_and_service_confirmed_pending_integrity;
+        }
+        if (!waiting) {
+            std::fprintf(stderr, "MRDESK_WORKER_POSTCHECK_WAITING_FOR_INSTALLER_IDLE\n");
+            waiting = true;
+        }
+        Sleep(1000);
     }
-    const int observed_idle = mrdesk_worker_installer_idle();
-    if (observed_idle != 0 && observed_idle != 2) {
-        std::fprintf(stderr, "MRDESK_WORKER_POSTCHECK_REJECTED=installer_observation_%d\n", observed_idle);
-        return TransactionResult::product_and_service_confirmed_pending_integrity;
-    }
-    std::fprintf(stderr, "MRDESK_WORKER_TIMING_INSTALLER_OBSERVATION_MS=%llu\n",
-        static_cast<unsigned long long>(GetTickCount64() - observation_start));
-    mrdesk_worker_ui_metric(9, GetTickCount64() - observation_start);
-    std::fprintf(stderr, "MRDESK_WORKER_POSTCHECK_GLOBAL_INSTALLER_STATE=%d\n", observed_idle);
-    std::fprintf(stderr, "MRDESK_WORKER_POSTCHECK_LIVE_MSI_RETURN_SUCCESS\n");
+    std::fprintf(stderr, "MRDESK_WORKER_TIMING_INSTALLER_IDLE_WAIT_MS=%llu\n",
+        static_cast<unsigned long long>(GetTickCount64() - wait_start));
+    mrdesk_worker_ui_metric(9, GetTickCount64() - wait_start);
+    std::fprintf(stderr, "MRDESK_WORKER_POSTCHECK_INSTALLER_IDLE_CONFIRMED\n");
     if (!pending.durable()) {
         std::fprintf(stderr, "MRDESK_WORKER_POSTCHECK_REJECTED=pending_marker\n");
         return TransactionResult::product_and_service_confirmed_pending_integrity;
@@ -1018,15 +1027,13 @@ bool verify_completed_registration(const mrdesk::InstallRecord& record,
     std::fprintf(stderr, "MRDESK_WORKER_TIMING_FINAL_REGISTRATION_MS=%llu\n",
         static_cast<unsigned long long>(GetTickCount64() - final_registration_start));
     mrdesk_worker_ui_metric(10, GetTickCount64() - final_registration_start);
-    // This is not a global MSI reservation. Recheck for observation
-    // failures and retain the live marker and exact verified tree guards.
-    // A busy global service alone cannot invalidate our successful return.
+    // The read-only observation is not a global MSI reservation. Recheck
+    // immediately before finalization; a new busy/unknown state fails closed.
     const int final_idle = mrdesk_worker_installer_idle();
-    if ((final_idle != 0 && final_idle != 2) || !pending.durable()) {
+    if (final_idle != 0 || !pending.durable()) {
         std::fprintf(stderr, "MRDESK_WORKER_POSTCHECK_REJECTED=final_installer_or_marker_%d\n", final_idle);
         return TransactionResult::product_and_service_confirmed_pending_integrity;
     }
-    std::fprintf(stderr, "MRDESK_WORKER_POSTCHECK_FINAL_GLOBAL_INSTALLER_STATE=%d\n", final_idle);
 
     // Release only the marker that this live transaction created, after
     // all observations have passed. The Rust caller retains its tree and
