@@ -60,7 +60,9 @@ fn local_profile() -> ResultType<PathBuf> {
 
 fn pin_directory(path: &Path) -> ResultType<File> {
     let file = OpenOptions::new().read(true)
-        .access_mode(FILE_READ_ATTRIBUTES)
+        // Attribute-only opens do not enforce delete sharing. Include
+        // FILE_LIST_DIRECTORY to pin the directory until the guard drops.
+        .access_mode(FILE_READ_ATTRIBUTES | 0x0001)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | BACKUP_SEMANTICS)
         .open(path)?;
@@ -181,4 +183,32 @@ fn delete_handle(file: &File) -> ResultType<()> {
         return Err(std::io::Error::last_os_error().into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_cache_lock_is_exclusive_and_hardlinks_are_rejected() {
+        let path = std::env::temp_dir().join(format!("mrdesk-cache-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&path).unwrap();
+        let guard = pin_directory(&path).unwrap();
+        let cache = Directory { path: path.clone(), _parents: vec![guard] };
+        let lock = cache.lock().unwrap();
+        assert!(cache.lock().is_err());
+        drop(lock);
+        drop(cache.lock().unwrap());
+        assert!(cache.read().unwrap().is_none());
+        let source = path.join("fixture.bin");
+        std::fs::write(&source, b"fixture").unwrap();
+        std::fs::hard_link(&source, cache.package_path()).unwrap();
+        assert!(cache.read().is_err());
+        assert!(cache.discard().is_err());
+        std::fs::remove_file(cache.package_path()).unwrap();
+        std::fs::remove_file(source).unwrap();
+        std::fs::remove_file(path.join(LOCK)).unwrap();
+        drop(cache);
+        std::fs::remove_dir(path).unwrap();
+    }
 }
