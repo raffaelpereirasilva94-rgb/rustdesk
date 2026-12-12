@@ -2777,6 +2777,10 @@ pub fn main_get_common(key: String) -> String {
         if key == "mrdesk-update-ui-status" {
             return crate::mrdesk_update::ui_status();
         }
+        if key == "mrdesk-update-main-ui-ready" {
+            crate::mrdesk_update::session_lock::mark_ui_ready();
+            return String::new();
+        }
         if key == "mrdesk-update-close-requested" {
             return crate::mrdesk_update::close_requested().to_string();
         }

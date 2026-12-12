@@ -232,6 +232,11 @@ void runMainApp(bool startService) async {
     windowManager.setOpacity(1);
     windowManager.setTitle(getWindowName());
     _watchMrDeskUpdateClose(mainWindow: true);
+    if (isWindows && const bool.fromEnvironment('MR_TECHNICIAN_PREVIEW') &&
+        !handledByUniLinks && await windowManager.isVisible()) {
+      await WidgetsBinding.instance.endOfFrame;
+      bind.mainGetCommonSync(key: 'mrdesk-update-main-ui-ready');
+    }
     // Do not use `windowManager.setResizable()` here.
     if (!DesktopTabPage.usesMrClientWindow) {
       setResizable(!bind.isIncomingOnly());

@@ -1082,7 +1082,9 @@ extern "C" int mrdesk_worker_desktop_closed() {
 extern "C" void mrdesk_worker_show_ui_result(int status) {
     if (!transaction_lab_machine() || !elevated()) return;
     const wchar_t* message = status == 0
-        ? L"Atualiza\u00e7\u00e3o confirmada. Abra o MRDesk pelo menu Iniciar."
+        ? L"Atualiza\u00e7\u00e3o confirmada. MRDesk reaberto."
+        : status == 4
+        ? L"Instala\u00e7\u00e3o validada. Reabertura n\u00e3o confirmada. Abra o MRDesk pelo menu Iniciar."
         : status == 3
         ? L"Instala\u00e7\u00e3o validada, mas a limpeza requer revis\u00e3o."
         : status == 2

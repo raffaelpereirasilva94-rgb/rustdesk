@@ -17,7 +17,7 @@ use std::{
     ffi::{c_void, OsString},
     fs::File,
     io::{Read, Seek, SeekFrom},
-    os::windows::{ffi::{OsStringExt, OsStrExt}, io::{AsRawHandle, FromRawHandle, IntoRawHandle}},
+    os::windows::{ffi::{OsStringExt, OsStrExt}, io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle}},
     path::PathBuf,
     time::Duration,
 };
@@ -63,6 +63,8 @@ extern "C" {
     fn mrdesk_worker_ui_phase(phase: i32);
     fn mrdesk_worker_ui_finish(status: i32) -> i32;
     fn mrdesk_worker_ui_metric(metric: i32, value: u64);
+    fn mrdesk_worker_capture_reopen_token(output: *mut Raw) -> i32;
+    fn mrdesk_worker_reopen(token: Raw) -> i32;
     fn mrdesk_worker_wait_origin(parent: usize) -> i32;
     fn mrdesk_worker_inspect_msi(held: *mut c_void, requested: *const u16,
         compiled: *const u16, old_code: *mut u16, new_code: *mut u16) -> i32;
@@ -633,7 +635,13 @@ impl PreparedInstall<'_> {
     }
 }
 
-enum Outcome { HandoffStarted, DiagnosticComplete, LabInstalled, LabInstalledCleanupPending, LabRecovered, Cancelled }
+struct ReopenPlan {
+    token: OwnedHandle,
+    // Hold the verified new tree across Gate release and launch. It is
+    // read-only and denies modification/deletion while the app starts.
+    _verified: VerifiedPayload,
+}
+enum Outcome { HandoffStarted, DiagnosticComplete, LabInstalled(Option<ReopenPlan>), LabInstalledCleanupPending, LabRecovered, Cancelled }
 
 fn ui_phase(phase: i32) { unsafe { mrdesk_worker_ui_phase(phase) }; }
 fn ui_metric(metric: i32, value: u64) { unsafe { mrdesk_worker_ui_metric(metric, value) }; }
@@ -732,6 +740,14 @@ fn run() -> ResultType<Outcome> {
         if code != 0 { return Err(anyhow!("protected worker handoff rejected ({code})")); }
         return Ok(Outcome::HandoffStarted);
     }
+    let reopen_token = if interactive {
+        let mut token = std::ptr::null_mut();
+        let code = unsafe { mrdesk_worker_capture_reopen_token(&mut token) };
+        if code != 0 || !valid_handle(token) {
+            return Err(anyhow!("ordinary interactive user token unavailable ({code})"));
+        }
+        Some(unsafe { OwnedHandle::from_raw_handle(token) })
+    } else { None };
     if interactive && unsafe { mrdesk_worker_transaction_lab() } == 1 {
         ui_phase(1);
         let close_start = std::time::Instant::now();
@@ -845,11 +861,13 @@ fn run() -> ResultType<Outcome> {
     // This process is the old runtime. Never attempt self-deletion.
     println!("MRDESK_WORKER_RUNTIME_CLEANUP_DEFERRED");
     if cleanup != 0 { println!("MRDESK_WORKER_HOUSEKEEPING_REVIEW_REQUIRED"); }
-    drop(verified);
     drop(_root);
     println!("MRDESK_WORKER_TIMING_CLEANUP_MS={}", cleanup_start.elapsed().as_millis());
     ui_metric(5, cleanup_start.elapsed().as_millis() as u64);
-    Ok(if cleanup == 0 { Outcome::LabInstalled } else { Outcome::LabInstalledCleanupPending })
+    if cleanup != 0 { return Ok(Outcome::LabInstalledCleanupPending); }
+    let plan = reopen_token.map(|token| ReopenPlan { token, _verified: verified });
+    // _gate is released by run() before the main thread uses the plan.
+    Ok(Outcome::LabInstalled(plan))
 }
 
 fn main() {
@@ -877,9 +895,23 @@ fn main() {
             println!("MRDESK_WORKER_HANDOFF_STARTED");
             std::process::exit(21);
         }
-        Ok(Outcome::LabInstalled) => {
+        Ok(Outcome::LabInstalled(plan)) => {
             println!("MRDESK_WORKER_LAB_INSTALL_CONFIRMED");
-            if interactive { ui_result(0); }
+            if let Some(plan) = plan {
+                ui_phase(6);
+                let start = std::time::Instant::now();
+                let result = unsafe { mrdesk_worker_reopen(plan.token.as_raw_handle()) };
+                println!("MRDESK_WORKER_REOPEN_RESULT={result}");
+                ui_metric(15, result as u64);
+                ui_metric(16, start.elapsed().as_millis() as u64);
+                drop(plan);
+                if result != 0 {
+                    ui_result(4);
+                    std::process::exit(4);
+                }
+                println!("MRDESK_WORKER_REOPEN_CONFIRMED");
+                ui_result(0);
+            }
             std::process::exit(0);
         }
         Ok(Outcome::LabInstalledCleanupPending) => {

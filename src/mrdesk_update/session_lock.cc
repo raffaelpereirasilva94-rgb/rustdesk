@@ -420,16 +420,21 @@ extern "C" int mrdesk_gate_query_participant(DWORD pid) {
 // Gate lock range remain unchanged for existing Workers and GateTool.
 namespace {
 volatile LONG session_activity = 0;
+volatile LONG main_ui_ready = 0;
 struct ActivityReply {
     GateReply gate;
     DWORD protocol;
     LONG sessions;
+    LONG ui_ready;
 };
 std::wstring activity_pipe(DWORD pid) {
-    return L"\\\\.\\pipe\\MRDesk-UpdateActivity-v1-" + std::to_wstring(pid);
+    return L"\\\\.\\pipe\\MRDesk-UpdateActivity-v2-" + std::to_wstring(pid);
 }
 }
 
+extern "C" void mrdesk_gate_mark_ui_ready() {
+    InterlockedExchange(&main_ui_ready, 1);
+}
 extern "C" void mrdesk_gate_activity_enter() {
     InterlockedIncrement(&session_activity);
 }
@@ -454,8 +459,9 @@ extern "C" int mrdesk_gate_serve_activity() {
             Handle root, dir, file;
             ActivityReply reply = {};
             if (gate_reply(root, dir, file, reply.gate)) {
-                reply.protocol = 1;
+                reply.protocol = 2;
                 reply.sessions = InterlockedCompareExchange(&session_activity, 0, 0);
+                reply.ui_ready = InterlockedCompareExchange(&main_ui_ready, 0, 0);
                 DWORD written = 0;
                 if (WriteFile(pipe.value, &reply, sizeof(reply), &written, nullptr) &&
                     written == sizeof(reply)) {
@@ -469,7 +475,7 @@ extern "C" int mrdesk_gate_serve_activity() {
 
 // 0 = observed idle, 2 = active/admission underway, 1 = unknown.
 // This result controls optional background work only, never installation.
-extern "C" int mrdesk_gate_query_activity(DWORD pid) {
+static int query_activity(DWORD pid, bool readiness) {
     if (!pid) return 1;
     Handle process;
     process.value = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
@@ -488,10 +494,13 @@ extern "C" int mrdesk_gate_query_activity(DWORD pid) {
     ULONG actual_pid = 0;
     if (!GetNamedPipeServerProcessId(pipe.value, &actual_pid) || actual_pid != pid ||
         !read_reply(pipe.value, actual) || !same_reply(expected, actual.gate) ||
-        actual.protocol != 1 || actual.sessions < 0 ||
+        actual.protocol != 2 || actual.sessions < 0 ||
+        (actual.ui_ready != 0 && actual.ui_ready != 1) ||
         WaitForSingleObject(process.value, 0) != WAIT_TIMEOUT) return 1;
-    return actual.sessions == 0 ? 0 : 2;
+    return readiness ? (actual.ui_ready == 1 ? 0 : 2) : (actual.sessions == 0 ? 0 : 2);
 }
+extern "C" int mrdesk_gate_query_activity(DWORD pid) { return query_activity(pid, false); }
+extern "C" int mrdesk_gate_query_ui_ready(DWORD pid) { return query_activity(pid, true); }
 
 // Ephemeral, session-local close request. Ordinary users may observe but
 // cannot signal or create a trusted request. No persisted shutdown command.

@@ -120,27 +120,28 @@ LRESULT CALLBACK proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
         const wchar_t* heading = result == 0 ? L"Atualiza\u00e7\u00e3o confirmada" :
             result == 2 ? L"Atualiza\u00e7\u00e3o cancelada" :
             result == 3 ? L"Instala\u00e7\u00e3o conclu\u00edda com pend\u00eancia" :
+            result == 4 ? L"Reabertura n\u00e3o confirmada" :
             result >= 0 ? L"Atualiza\u00e7\u00e3o n\u00e3o confirmada" : stages[p];
-        const wchar_t* description = result == 0 ? L"Vers\u00e3o instalada e validada. Abra o MRDesk pelo menu Iniciar." :
+        const wchar_t* description = result == 0 ? L"Vers\u00e3o instalada, validada e reaberta na sua sess\u00e3o." :
             result == 2 ? L"Nenhuma instala\u00e7\u00e3o foi iniciada." :
             result == 3 ? L"A instala\u00e7\u00e3o foi validada, mas a limpeza requer revis\u00e3o." :
+            result == 4 ? L"Instala\u00e7\u00e3o validada. Se a janela n\u00e3o abrir, inicie o MRDesk pelo menu Iniciar." :
             result >= 0 ? L"Verifique o estado do MRDesk antes de tentar novamente. Se necess\u00e1rio, solicite suporte." : detail[p];
         text(dc, heading, {x, 80, x+width, 118}, 16,
             result == 0 ? green : result >= 0 ? amber : white, FW_SEMIBOLD);
         text(dc, description, {x, 120, x+width, 176}, 11, muted);
         // Show completed phases, never an invented percentage or ETA.
-        // Reopen stays pending until that feature has an actual execution.
-        for (int i = 0; i < 6; ++i) {
+        for (int i = 0; i < 7; ++i) {
             const int y = 182 + i * 30;
-            const bool done = i < p || (result == 0 && i <= MRDESK_UI_CLEANUP);
+            const bool done = i < p || (result == 0 && i <= MRDESK_UI_REOPEN);
             const bool current = result < 0 && i == p;
             fill(dc, {x, y+4, x+10, y+14}, done ? green : current ? blue : RGB(72,80,96));
             text(dc, stages[i], {x+22, y, x+width, y+27}, 11,
                 done || current ? white : muted, current ? FW_SEMIBOLD : FW_NORMAL);
         }
-        fill(dc, {x, 374, x+width, 375}, RGB(52,58,70));
+        fill(dc, {x, 404, x+width, 405}, RGB(52,58,70));
         text(dc, result < 0 ? L"Aguarde. N\u00e3o desligue o computador." :
-            L"Voc\u00ea pode fechar esta janela.", {x, 392, x+width-110, 448}, 10, muted);
+            L"Voc\u00ea pode fechar esta janela.", {x, 422, x+width-110, 478}, 10, muted);
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -165,7 +166,7 @@ DWORD WINAPI window_thread(void* context) {
     const ATOM registered = RegisterClassW(&wc);
     HWND hwnd = nullptr;
     if (registered) {
-        RECT box = {0, 0, 470, 450};
+        RECT box = {0, 0, 470, 480};
         const DWORD style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
         AdjustWindowRectEx(&box, style, FALSE, 0);
         RECT work = {};
@@ -179,7 +180,7 @@ DWORD WINAPI window_thread(void* context) {
     if (hwnd) {
         HWND button = CreateWindowExW(0, L"BUTTON", L"Fechar",
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_DISABLED,
-            350, 394, 96, 32, hwnd,
+            350, 424, 96, 32, hwnd,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(close_id)), instance, nullptr);
         if (!button) { DestroyWindow(hwnd); hwnd = nullptr; }
         else {
@@ -245,7 +246,9 @@ extern "C" void mrdesk_worker_ui_metric(int metric, unsigned long long value) {
         L"MRDESK_WORKER_CACHE_HIT",
         L"MRDESK_WORKER_STAGE_CLEANUP_STATUS",
         L"MRDESK_WORKER_MSI_RESULT",
-        L"MRDESK_WORKER_INSTALLED_PAYLOAD_MATCH_COUNT"
+        L"MRDESK_WORKER_INSTALLED_PAYLOAD_MATCH_COUNT",
+        L"MRDESK_WORKER_REOPEN_RESULT",
+        L"MRDESK_WORKER_TIMING_REOPEN_MS"
     };
     if (!ui_thread || metric < 0 || metric >= static_cast<int>(_countof(keys))) return;
     diagnostic(keys[metric], value, EVENTLOG_INFORMATION_TYPE);

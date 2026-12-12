@@ -11,6 +11,10 @@
 #include <cstring>
 #include <vector>
 #include <memory>
+#ifdef MRDESK_WORKER_RUST_BRIDGE
+#include <userenv.h>
+#pragma comment(lib, "Userenv.lib")
+#endif
 
 extern "C" int mrdesk_verify_authenticode(const wchar_t*, HANDLE, unsigned char*);
 
@@ -126,6 +130,82 @@ bool version_arg(const wchar_t* value) {
     return parts[0] != 0 || parts[1] != 0 || parts[2] != 0;
 }
 
+// Restrict relaunch to the ordinary interactive shell in the same Windows
+// session. Never use the elevated Worker's token or arbitrary caller PID.
+bool ordinary_token(HANDLE token) {
+    TOKEN_ELEVATION elevation = {};
+    DWORD bytes = 0;
+    if (!GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &bytes)
+        || elevation.TokenIsElevated) return false;
+    alignas(DWORD) BYTE integrity[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE] = {};
+    if (!GetTokenInformation(token, TokenIntegrityLevel, integrity, sizeof(integrity), &bytes))
+        return false;
+    PSID sid = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(integrity)->Label.Sid;
+    if (!IsValidSid(sid) || !*GetSidSubAuthorityCount(sid)) return false;
+    DWORD rid = *GetSidSubAuthority(sid, *GetSidSubAuthorityCount(sid)-1);
+    if (rid < SECURITY_MANDATORY_MEDIUM_RID || rid >= SECURITY_MANDATORY_HIGH_RID) return false;
+    if (GetTokenInformation(token, TokenGroups, nullptr, 0, &bytes) ||
+        GetLastError() != ERROR_INSUFFICIENT_BUFFER || !bytes || bytes > 65536) return false;
+    std::vector<BYTE> storage(bytes);
+    if (!GetTokenInformation(token, TokenGroups, storage.data(), bytes, &bytes)) return false;
+    auto* groups = reinterpret_cast<TOKEN_GROUPS*>(storage.data());
+    for (DWORD i = 0; i < groups->GroupCount; ++i)
+        if (IsWellKnownSid(groups->Groups[i].Sid, WinBuiltinAdministratorsSid) &&
+            (groups->Groups[i].Attributes & SE_GROUP_ENABLED)) return false;
+    alignas(TOKEN_USER) BYTE user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE] = {};
+    if (!GetTokenInformation(token, TokenUser, user, sizeof(user), &bytes)) return false;
+    sid = reinterpret_cast<TOKEN_USER*>(user)->User.Sid;
+    return IsValidSid(sid) && !IsWellKnownSid(sid, WinLocalSystemSid) &&
+        !IsWellKnownSid(sid, WinLocalServiceSid) && !IsWellKnownSid(sid, WinNetworkServiceSid);
+}
+bool same_interactive_identity(HANDLE a, HANDLE b) {
+    alignas(TOKEN_USER) BYTE ua[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE] = {},
+        ub[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE] = {};
+    DWORD n = 0, sa = 0, sb = 0;
+    TOKEN_STATISTICS ta = {}, tb = {};
+    return GetTokenInformation(a, TokenUser, ua, sizeof(ua), &n) &&
+        GetTokenInformation(b, TokenUser, ub, sizeof(ub), &n) &&
+        EqualSid(reinterpret_cast<TOKEN_USER*>(ua)->User.Sid,
+                 reinterpret_cast<TOKEN_USER*>(ub)->User.Sid) &&
+        GetTokenInformation(a, TokenSessionId, &sa, sizeof(sa), &n) &&
+        GetTokenInformation(b, TokenSessionId, &sb, sizeof(sb), &n) &&
+        sa != 0 && sa == sb &&
+        GetTokenInformation(a, TokenStatistics, &ta, sizeof(ta), &n) &&
+        GetTokenInformation(b, TokenStatistics, &tb, sizeof(tb), &n) &&
+        ta.AuthenticationId.HighPart == tb.AuthenticationId.HighPart &&
+        ta.AuthenticationId.LowPart == tb.AuthenticationId.LowPart;
+}
+bool shell_token(Handle& token, DWORD access) {
+    DWORD pid = 0, shell_session = 0, our_session = 0;
+    HWND shell = GetShellWindow();
+    if (!shell || !GetWindowThreadProcessId(shell, &pid) || !pid ||
+        !ProcessIdToSessionId(pid, &shell_session) ||
+        !ProcessIdToSessionId(GetCurrentProcessId(), &our_session) ||
+        !our_session || shell_session != our_session) return false;
+    Handle process;
+    process.h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
+    if (!process.h || WaitForSingleObject(process.h, 0) != WAIT_TIMEOUT) return false;
+    wchar_t image[MAX_PATH] = {}, windows[MAX_PATH] = {};
+    DWORD length = MAX_PATH;
+    UINT count = GetWindowsDirectoryW(windows, MAX_PATH);
+    if (!count || count >= MAX_PATH ||
+        !QueryFullProcessImageNameW(process.h, 0, image, &length) ||
+        _wcsicmp(image, (std::wstring(windows)+L"\\explorer.exe").c_str()) != 0 ||
+        !OpenProcessToken(process.h, access, &token.h) || !ordinary_token(token.h))
+        return false;
+    DWORD session = 0, bytes = 0;
+    DWORD current_pid = 0;
+    return GetTokenInformation(token.h, TokenSessionId, &session, sizeof(session), &bytes) &&
+        session == our_session && GetWindowThreadProcessId(GetShellWindow(), &current_pid) &&
+        current_pid == pid && WaitForSingleObject(process.h, 0) == WAIT_TIMEOUT;
+}
+bool origin_is_shell_user() {
+    Handle own, shell;
+    return OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &own.h) &&
+        ordinary_token(own.h) && shell_token(shell, TOKEN_QUERY) &&
+        same_interactive_identity(own.h, shell.h);
+}
+
 struct WorkerFiles {
     std::wstring dir, exe;
     Handle root_h, app_h, dir_h, exe_h;
@@ -181,7 +261,7 @@ extern "C" int mrdesk_elevate_worker(const wchar_t* version,
     const unsigned char* expected_signer, HANDLE* process) {
     if (!process) return 1;
     *process = nullptr;
-    if (!version_arg(version) || !expected_signer) return 3;
+    if (!version_arg(version) || !expected_signer || !origin_is_shell_user()) return 3;
     WorkerFiles files;
     if (!open_signed_worker(expected_signer, files)) return 4;
     // Only a canonical numeric version crosses the privilege boundary.
@@ -635,3 +715,93 @@ extern "C" int mrdesk_scan_installed_payload(wchar_t* output, unsigned capacity,
 extern "C" void mrdesk_close_payload_tree(void* guard) {
     delete static_cast<PayloadTreeGuard*>(guard);
 }
+
+
+#ifdef MRDESK_WORKER_RUST_BRIDGE
+extern "C" int mrdesk_worker_transaction_lab();
+extern "C" int mrdesk_gate_query_ui_ready(DWORD);
+extern "C" int mrdesk_gate_query_participant(DWORD);
+
+// Capture before closing any UI. No token handle or account name comes from
+// the caller. The shell must still have the same logon identity at relaunch.
+extern "C" int mrdesk_worker_capture_reopen_token(HANDLE* output) {
+    if (!output) return 1;
+    *output = INVALID_HANDLE_VALUE;
+    if (mrdesk_worker_transaction_lab() != 1) return 1;
+    Handle shell, primary;
+    if (!shell_token(shell, TOKEN_QUERY | TOKEN_DUPLICATE) ||
+        !DuplicateTokenEx(shell.h, TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY,
+            nullptr, SecurityImpersonation, TokenPrimary, &primary.h) ||
+        !ordinary_token(primary.h) || !same_interactive_identity(shell.h, primary.h)) return 2;
+    *output = primary.h;
+    primary.h = INVALID_HANDLE_VALUE;
+    return 0;
+}
+
+namespace {
+struct VisibleWindow { DWORD pid; bool found; };
+BOOL CALLBACK find_reopened_window(HWND hwnd, LPARAM param) {
+    auto* state = reinterpret_cast<VisibleWindow*>(param);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == state->pid && IsWindowVisible(hwnd) && !GetWindow(hwnd, GW_OWNER)) {
+        wchar_t title[128] = {};
+        if (GetWindowTextW(hwnd, title, _countof(title)) > 0 &&
+            _wcsicmp(title, L"MRDesk") == 0) {
+            state->found = true;
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+}
+
+// Caller retains the authenticated installed payload tree and releases its
+// Gate before this presentation-only action. No elevated fallback.
+extern "C" int mrdesk_worker_reopen(HANDLE token) {
+    if (mrdesk_worker_transaction_lab() != 1 || !token || token == INVALID_HANDLE_VALUE ||
+        !ordinary_token(token)) return 1;
+    Handle shell;
+    if (!shell_token(shell, TOKEN_QUERY) || !same_interactive_identity(token, shell.h)) return 2;
+    wchar_t root[MAX_PATH] = {};
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_PROGRAM_FILES, nullptr,
+        SHGFP_TYPE_CURRENT, root))) return 3;
+    const std::wstring dir = std::wstring(root)+L"\\MRDesk";
+    const std::wstring exe = dir+L"\\MRDesk.exe";
+    Handle file;
+    DWORD volume = 0;
+    if (!open_protected(exe, false, file, volume)) return 3;
+    void* environment = nullptr;
+    if (!CreateEnvironmentBlock(&environment, token, FALSE)) return 4;
+    struct Environment { void* p; ~Environment() { DestroyEnvironmentBlock(p); } } env{environment};
+    std::wstring command = L"\"" + exe + L"\"";
+    wchar_t desktop[] = L"winsta0\\default";
+    STARTUPINFOW start = {};
+    start.cb = sizeof(start);
+    start.lpDesktop = desktop;
+    PROCESS_INFORMATION child = {};
+    if (!CreateProcessWithTokenW(token, 0, exe.c_str(), &command[0],
+        CREATE_UNICODE_ENVIRONMENT, environment, dir.c_str(), &start, &child)) return 5;
+    Handle process, thread, actual;
+    process.h = child.hProcess;
+    thread.h = child.hThread;
+    if (!OpenProcessToken(process.h, TOKEN_QUERY, &actual.h) ||
+        !ordinary_token(actual.h) || !same_interactive_identity(token, actual.h)) return 6;
+    wchar_t image[MAX_PATH] = {};
+    DWORD length = MAX_PATH;
+    if (!QueryFullProcessImageNameW(process.h, 0, image, &length) ||
+        _wcsicmp(image, exe.c_str()) != 0) return 6;
+    const ULONGLONG start_time = GetTickCount64();
+    do {
+        if (WaitForSingleObject(process.h, 0) != WAIT_TIMEOUT) return 7;
+        VisibleWindow visible{child.dwProcessId, false};
+        EnumWindows(find_reopened_window, reinterpret_cast<LPARAM>(&visible));
+        if (visible.found && mrdesk_gate_query_participant(child.dwProcessId) == 0 &&
+            mrdesk_gate_query_ui_ready(child.dwProcessId) == 0 &&
+            WaitForSingleObject(process.h, 0) == WAIT_TIMEOUT) return 0;
+        Sleep(200);
+    } while (GetTickCount64() - start_time < 30000ULL);
+    // Do not kill or retry the new process. It may become ready later.
+    return 8;
+}
+#endif

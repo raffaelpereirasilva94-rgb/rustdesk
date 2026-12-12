@@ -23,6 +23,7 @@ extern "C" {
     fn mrdesk_gate_serve_activity() -> i32;
     fn mrdesk_gate_query_activity(pid: u32) -> i32;
     fn mrdesk_gate_close_requested() -> i32;
+    fn mrdesk_gate_mark_ui_ready();
 }
 
 // Observe admission attempts as well as successful sessions. The guard
@@ -79,6 +80,12 @@ pub(crate) fn start_participant() {
             hbb_common::log::warn!("MRDesk activity listener unavailable: {err}");
         }
     });
+}
+
+pub(crate) fn mark_ui_ready() {
+    if enabled() && super::installed_technician() {
+        unsafe { mrdesk_gate_mark_ui_ready() };
+    }
 }
 
 pub(crate) fn close_requested() -> bool {
