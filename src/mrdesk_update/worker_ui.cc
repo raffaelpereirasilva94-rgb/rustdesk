@@ -161,8 +161,9 @@ DWORD WINAPI window_thread(void* context) {
     wc.lpfnWndProc = proc;
     wc.hInstance = instance;
     wc.lpszClassName = window_class;
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    // Explicit wide resource identifiers: independent of the UNICODE macro.
+    wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)); // IDC_ARROW
+    wc.hIcon = LoadIconW(nullptr, MAKEINTRESOURCEW(32512)); // IDI_APPLICATION
     const ATOM registered = RegisterClassW(&wc);
     HWND hwnd = nullptr;
     if (registered) {
