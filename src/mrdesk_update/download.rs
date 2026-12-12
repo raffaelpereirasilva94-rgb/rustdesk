@@ -10,6 +10,7 @@ use std::{
     path::Path,
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
+    time::Instant,
 };
 
 use winapi::um::{
@@ -20,6 +21,47 @@ use winapi::um::{
     winnt::{DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_READ_ATTRIBUTES,
         FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GENERIC_READ, GENERIC_WRITE},
 };
+
+// Initial application-level pacing for ordinary (non-elevated) MSI reads.
+// This is not an OS network QoS guarantee: HTTP/TLS may buffer ahead.
+// Do not enable automatic startup jobs until machine-wide session observation
+// and metered-network policy are available.
+const DOWNLOAD_BYTES_PER_SECOND: u64 = 500_000;
+const DOWNLOAD_READ_CHUNK: usize = 16 * 1024;
+
+fn pacing_interval(bytes: usize) -> Duration {
+    // Round upward; no credit is accumulated while blocked or idle.
+    Duration::from_nanos((bytes as u64 * 1_000_000_000 + DOWNLOAD_BYTES_PER_SECOND - 1)
+        / DOWNLOAD_BYTES_PER_SECOND)
+}
+
+struct PacedReader<R> {
+    inner: R,
+    next_read: Instant,
+}
+
+impl<R> PacedReader<R> {
+    fn new(inner: R) -> Self {
+        Self { inner, next_read: Instant::now() }
+    }
+}
+
+impl<R: Read> Read for PacedReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if buffer.is_empty() { return Ok(0); }
+        // Bound each application read and avoid a catch-up burst after a
+        // slow read. The existing copy loop checks cancellation between reads.
+        loop {
+            let remaining = self.next_read.saturating_duration_since(Instant::now());
+            if remaining.is_zero() { break; }
+            std::thread::sleep(remaining);
+        }
+        let limit = buffer.len().min(DOWNLOAD_READ_CHUNK);
+        let n = self.inner.read(&mut buffer[..limit])?;
+        self.next_read = Instant::now() + pacing_interval(n);
+        Ok(n)
+    }
+}
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static JOB: Mutex<Option<Job>> = Mutex::new(None);
@@ -255,10 +297,11 @@ fn fetch_verified(requested: &str,
     }
     progress("downloading", 0, manifest.size)?;
     let download_client = http_client(Duration::from_secs(1800))?;
-    let mut response = download_client.get(&manifest.url).send()?.error_for_status()?;
+    let response = download_client.get(&manifest.url).send()?.error_for_status()?;
     if response.content_length().is_some_and(|len| len != manifest.size) {
         return Err(anyhow!("download content length mismatch"));
     }
+    let mut response = PacedReader::new(response);
     let mut temporary = temporary_file()?;
     copy_verified(&mut response, temporary.file()?, manifest.size, &manifest.sha256,
         |bytes, verifying| progress(if verifying {"verifying"} else {"downloading"},
@@ -291,6 +334,28 @@ mod tests {
     use super::*;
     use std::io::Cursor;
     const HASH: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    #[test]
+    fn pacing_uses_decimal_kilobytes_and_rounds_up() {
+        assert_eq!(pacing_interval(0), Duration::ZERO);
+        assert_eq!(pacing_interval(1), Duration::from_micros(2));
+        assert_eq!(pacing_interval(DOWNLOAD_READ_CHUNK), Duration::from_micros(32768));
+        assert_eq!(pacing_interval(500_000), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn paced_reader_limits_each_read_and_preserves_payload() {
+        let data = vec![0x5a; DOWNLOAD_READ_CHUNK + 7];
+        let mut reader = PacedReader::new(Cursor::new(data.clone()));
+        let mut buffer = vec![0u8; data.len()];
+        let first = reader.read(&mut buffer).unwrap();
+        assert_eq!(first, DOWNLOAD_READ_CHUNK);
+        assert_eq!(&buffer[..first], &data[..first]);
+        let second = reader.read(&mut buffer[first..]).unwrap();
+        assert_eq!(second, 7);
+        assert_eq!(buffer, data);
+        assert_eq!(reader.read(&mut [0u8; 1]).unwrap(), 0);
+    }
 
     #[test]
     fn downloads_and_verifies_exact_bytes() {
