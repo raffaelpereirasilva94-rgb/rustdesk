@@ -493,6 +493,81 @@ extern "C" int mrdesk_gate_query_activity(DWORD pid) {
     return actual.sessions == 0 ? 0 : 2;
 }
 
+// Ephemeral, session-local close request. Ordinary users may observe but
+// cannot signal or create a trusted request. No persisted shutdown command.
+namespace {
+constexpr wchar_t close_event_name[] = L"Local\\MRDesk-UpdateClose-v1";
+bool trusted_close_event(HANDLE event) {
+    PSID owner = nullptr;
+    PACL acl = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (GetSecurityInfo(event, SE_KERNEL_OBJECT,
+        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+        &owner, nullptr, &acl, nullptr, &sd) != ERROR_SUCCESS) return false;
+    LocalMemory memory;
+    memory.value = sd;
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    DWORD revision = 0;
+    if (!owner || !IsValidSid(owner) ||
+        !(IsWellKnownSid(owner, WinBuiltinAdministratorsSid) ||
+          IsWellKnownSid(owner, WinLocalSystemSid)) ||
+        !GetSecurityDescriptorControl(sd, &control, &revision) ||
+        !(control & SE_DACL_PROTECTED) || !acl || !IsValidAcl(acl) ||
+        acl->AceCount != 3) return false;
+    bool system = false, admins = false, users = false;
+    for (DWORD i = 0; i < acl->AceCount; ++i) {
+        void* raw = nullptr;
+        if (!GetAce(acl, i, &raw)) return false;
+        auto* ace = static_cast<ACCESS_ALLOWED_ACE*>(raw);
+        if (ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE || ace->Header.AceFlags != 0)
+            return false;
+        PSID sid = &ace->SidStart;
+        if (!IsValidSid(sid)) return false;
+        if (IsWellKnownSid(sid, WinLocalSystemSid) &&
+            ace->Mask == EVENT_ALL_ACCESS && !system) system = true;
+        else if (IsWellKnownSid(sid, WinBuiltinAdministratorsSid) &&
+            ace->Mask == EVENT_ALL_ACCESS && !admins) admins = true;
+        else if (IsWellKnownSid(sid, WinAuthenticatedUserSid) &&
+            ace->Mask == (READ_CONTROL | SYNCHRONIZE) && !users) users = true;
+        else return false;
+    }
+    return system && admins && users;
+}
+}
+
+extern "C" int mrdesk_gate_close_requested() {
+    // Never close an admitted session, even if the request is genuine.
+    if (InterlockedCompareExchange(&session_activity, 0, 0) != 0) return 0;
+    Handle event;
+    event.value = OpenEventW(READ_CONTROL | SYNCHRONIZE, FALSE, close_event_name);
+    if (!event.value) { event.value = INVALID_HANDLE_VALUE; return 0; }
+    return trusted_close_event(event.value) &&
+        WaitForSingleObject(event.value, 0) == WAIT_OBJECT_0 &&
+        InterlockedCompareExchange(&session_activity, 0, 0) == 0 ? 1 : 0;
+}
+
+#ifdef MRDESK_WORKER_RUST_BRIDGE
+// Only the verified runtime invokes this while holding its exclusive Gate.
+// A pre-existing named object is never adopted, even if its ACL matches.
+extern "C" int mrdesk_gate_create_close_request(HANDLE* output) {
+    if (!output || !administrator()) return 1;
+    *output = INVALID_HANDLE_VALUE;
+    LocalMemory sd;
+    SECURITY_ATTRIBUTES sa = {};
+    if (!attributes(L"O:BAD:P(A;;0x1f0003;;;SY)(A;;0x1f0003;;;BA)(A;;0x120000;;;AU)",
+        sd, sa)) return 1;
+    Handle event;
+    SetLastError(ERROR_SUCCESS);
+    event.value = CreateEventW(&sa, TRUE, FALSE, close_event_name);
+    const DWORD error = GetLastError();
+    if (!event.value) { event.value = INVALID_HANDLE_VALUE; return 1; }
+    if (error == ERROR_ALREADY_EXISTS || !trusted_close_event(event.value) ||
+        !SetEvent(event.value)) return 1;
+    *output = event.release();
+    return 0;
+}
+#endif
+
 #ifdef MRDESK_GATE_TOOL
 int wmain(int argc, wchar_t** argv) {
     if (argc == 3 && wcscmp(argv[1], L"--participant-query") == 0) {

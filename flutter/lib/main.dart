@@ -160,6 +160,34 @@ Future<void> initEnv(String appType) async {
   updateSystemWindowTheme();
 }
 
+// Only primary windows and connection-manager processes poll the local
+// protected request. Child windows are closed by their existing manager.
+Timer? _mrDeskClosePoll;
+bool _mrDeskClosingForUpdate = false;
+
+void _watchMrDeskUpdateClose({required bool mainWindow}) {
+  if (!isWindows || !const bool.fromEnvironment('MR_TECHNICIAN_PREVIEW') ||
+      !bind.mainIsInstalled() || _mrDeskClosePoll != null) return;
+  _mrDeskClosePoll = Timer.periodic(const Duration(milliseconds: 500), (_) async {
+    if (_mrDeskClosingForUpdate) return;
+    _mrDeskClosingForUpdate = true;
+    try {
+      if (bind.mainGetCommonSync(key: 'mrdesk-update-close-requested') != 'true') return;
+      if (mainWindow) {
+        await rustDeskWinManager.closeAllSubWindows();
+      }
+      // Recheck before the normal window close; never kill the process.
+      if (bind.mainGetCommonSync(key: 'mrdesk-update-close-requested') != 'true') return;
+      await windowManager.setPreventClose(false);
+      await windowManager.close();
+    } catch (err) {
+      debugPrint('MRDesk cooperative close: $err');
+    } finally {
+      _mrDeskClosingForUpdate = false;
+    }
+  });
+}
+
 void runMainApp(bool startService) async {
   // register uni links
   await initEnv(kAppTypeMain);
@@ -199,6 +227,7 @@ void runMainApp(bool startService) async {
     }
     windowManager.setOpacity(1);
     windowManager.setTitle(getWindowName());
+    _watchMrDeskUpdateClose(mainWindow: true);
     // Do not use `windowManager.setResizable()` here.
     if (!DesktopTabPage.usesMrClientWindow) {
       setResizable(!bind.isIncomingOnly());
@@ -330,6 +359,7 @@ void runConnectionManagerScreen() async {
     await showCmWindow(isStartup: true);
   }
   setResizable(false);
+  _watchMrDeskUpdateClose(mainWindow: false);
   // Start the uni links handler and redirect links to Native, not for Flutter.
   listenUniLinks(handleByFlutter: false);
 }

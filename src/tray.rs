@@ -192,6 +192,17 @@ fn make_tray() -> hbb_common::ResultType<()> {
             }
         }
 
+        // Reuse the normal independent tray exit. The protected request is
+        // observable only during a verified update, with no local sessions.
+        #[cfg(all(windows, feature = "flutter"))]
+        if crate::mrdesk_update::close_requested() {
+            if let Some(mut tray) = _tray_icon.lock().unwrap().take() {
+                let _ = tray.set_visible(false);
+            }
+            *control_flow = ControlFlow::Exit;
+            return;
+        }
+
         if let Ok(event) = menu_channel.try_recv() {
             #[cfg(windows)]
             if event.id == exit_i.id() {

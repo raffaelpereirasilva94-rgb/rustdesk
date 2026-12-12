@@ -56,7 +56,7 @@ extern "C" {
         file: *mut Raw, marker: *mut Raw, output: *mut u8,
         capacity: u32, written: *mut u32) -> i32;
     fn mrdesk_worker_handoff(requested: *const u16, interactive: i32) -> i32;
-    fn mrdesk_worker_confirm_desktop_close() -> i32;
+    fn mrdesk_worker_request_desktop_close() -> i32;
     fn mrdesk_worker_desktop_closed() -> i32;
     fn mrdesk_worker_show_ui_result(status: i32);
     fn mrdesk_worker_wait_origin(parent: usize) -> i32;
@@ -679,13 +679,6 @@ fn run() -> ResultType<Outcome> {
             return Err(anyhow!("worker origin exit not confirmed"));
         }
         println!("MRDESK_WORKER_ORIGIN_EXIT_CONFIRMED");
-        if interactive {
-            match unsafe { mrdesk_worker_confirm_desktop_close() } {
-                0 => (),
-                2 => return Ok(Outcome::Cancelled),
-                _ => return Err(anyhow!("desktop confirmation unavailable")),
-            }
-        }
     }
     // No lock inheritance: the runtime independently obtains the gate.
     // A session admitted in the handoff interval blocks this fresh attempt.
@@ -724,9 +717,16 @@ fn run() -> ResultType<Outcome> {
         if code != 0 { return Err(anyhow!("protected worker handoff rejected ({code})")); }
         return Ok(Outcome::HandoffStarted);
     }
+    if interactive && unsafe { mrdesk_worker_transaction_lab() } == 1 {
+        let close_start = std::time::Instant::now();
+        if unsafe { mrdesk_worker_request_desktop_close() } != 0 {
+            return Err(anyhow!("cooperative desktop closure not confirmed"));
+        }
+        println!("MRDESK_WORKER_TIMING_DESKTOP_CLOSE_MS={}", close_start.elapsed().as_millis());
+    }
     if unsafe { mrdesk_worker_transaction_lab() } == 1 &&
         unsafe { mrdesk_worker_desktop_closed() } != 0 {
-        return Err(anyhow!("close desktop and tray normally before updating"));
+        return Err(anyhow!("desktop and tray closure not confirmed"));
     }
     println!("MRDESK_WORKER_RUNTIME_ADMISSION_OK");
     let manifest_start = std::time::Instant::now();

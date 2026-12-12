@@ -1031,19 +1031,29 @@ extern "C" int mrdesk_worker_transaction_lab() {
     return transaction_lab_machine() ? 1 : 0;
 }
 
-// The runtime asks for explicit cooperative closure BEFORE taking its
-// final gate. No transaction or session lock is held during the dialog.
+// Cooperative closure runs only inside the authenticated runtime after
+// the Rust caller acquires its exclusive admission lease. Never terminate
+// processes or stop the service here. A timeout leaves MSI untouched.
 #pragma comment(lib, "User32.lib")
-extern "C" int mrdesk_worker_confirm_desktop_close() {
+extern "C" int mrdesk_gate_create_close_request(HANDLE*);
+extern "C" int mrdesk_worker_request_desktop_close() {
     if (!transaction_lab_machine() || !elevated() ||
         mrdesk_validate_runtime_worker_self(signer) != 0) return 1;
-    return MessageBoxW(nullptr,
-        L"Encerre normalmente as janelas e o \u00edcone da bandeja do MRDesk. "
-        L"N\u00e3o encerre atendimentos em andamento. Depois de fechar o aplicativo, "
-        L"clique em OK. A atualiza\u00e7\u00e3o ser\u00e1 bloqueada se houver conex\u00f5es "
-        L"ou processos incompat\u00edveis.",
-        L"MRDesk - Atualiza\u00e7\u00e3o", MB_OKCANCEL | MB_ICONINFORMATION |
-        MB_SETFOREGROUND | MB_DEFBUTTON2) == IDOK ? 0 : 2;
+    if (desktop_candidates_closed()) return 0;
+    unsigned count = 0;
+    if (mrdesk_worker_processes(&count) != 0) return 1;
+    Handle event;
+    if (mrdesk_gate_create_close_request(&event.h) != 0) return 1;
+    const ULONGLONG start = GetTickCount64();
+    do {
+        if (desktop_candidates_closed()) {
+            std::fprintf(stderr, "MRDESK_WORKER_COOPERATIVE_DESKTOP_CLOSED\n");
+            return 0;
+        }
+        Sleep(200);
+    } while (GetTickCount64() - start < 30000ULL);
+    std::fprintf(stderr, "MRDESK_WORKER_COOPERATIVE_CLOSE_TIMEOUT\n");
+    return 1;
 }
 
 extern "C" int mrdesk_worker_desktop_closed() {
