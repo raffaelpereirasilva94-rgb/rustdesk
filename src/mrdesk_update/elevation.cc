@@ -12,9 +12,17 @@
 #include <vector>
 #include <memory>
 #ifdef MRDESK_WORKER_RUST_BRIDGE
-#include <userenv.h>
+#include <objbase.h>
+#include <oleauto.h>
+#include <exdisp.h>
+#include <shldisp.h>
+#include <shobjidl.h>
+#include <shlguid.h>
+#include <servprov.h>
 #include "worker_ui.h"
-#pragma comment(lib, "Userenv.lib")
+#pragma comment(lib, "Ole32.lib")
+#pragma comment(lib, "OleAut32.lib")
+#pragma comment(lib, "Uuid.lib")
 #endif
 
 extern "C" int mrdesk_verify_authenticode(const wchar_t*, HANDLE, unsigned char*);
@@ -729,29 +737,123 @@ extern "C" int mrdesk_worker_capture_reopen_token(HANDLE* output) {
     if (!output) return 1;
     *output = INVALID_HANDLE_VALUE;
     if (mrdesk_worker_transaction_lab() != 1) return 1;
-    Handle shell, primary;
-    if (!shell_token(shell, TOKEN_QUERY | TOKEN_DUPLICATE) ||
-        !DuplicateTokenEx(shell.h, TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY,
-            nullptr, SecurityImpersonation, TokenPrimary, &primary.h) ||
-        !ordinary_token(primary.h) || !same_interactive_identity(shell.h, primary.h)) return 2;
-    *output = primary.h;
-    primary.h = INVALID_HANDLE_VALUE;
+    // Identity observation only; no right to assign or duplicate this token.
+    Handle shell;
+    if (!shell_token(shell, TOKEN_QUERY)) return 2;
+    *output = shell.h;
+    shell.h = INVALID_HANDLE_VALUE;
     return 0;
 }
 
 namespace {
-struct VisibleWindow { DWORD pid; bool found; };
+// Use the desktop shell's automation object, not ShellExecute in the
+// elevated worker. No caller-supplied program, arguments or verb.
+template<class T> struct ComRef {
+    T* p = nullptr;
+    ~ComRef() { if (p) p->Release(); }
+};
+struct AutoVariant {
+    VARIANT v = {};
+    ~AutoVariant() { VariantClear(&v); }
+    bool set(const wchar_t* s) {
+        v.vt = VT_BSTR;
+        v.bstrVal = SysAllocString(s);
+        return v.bstrVal != nullptr;
+    }
+};
+HRESULT request_shell_open(HANDLE token, const std::wstring& exe,
+    const std::wstring& dir, FILETIME& not_before) {
+    const HRESULT initialized = CoInitializeEx(nullptr,
+        COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (FAILED(initialized)) return initialized;
+    struct Apartment { ~Apartment() { CoUninitialize(); } } apartment;
+    ComRef<IShellWindows> windows;
+    HRESULT hr = CoCreateInstance(CLSID_ShellWindows, nullptr,
+        CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(&windows.p));
+    if (FAILED(hr) || !windows.p) return FAILED(hr) ? hr : E_NOINTERFACE;
+    VARIANT location = {}, root = {};
+    location.vt = VT_I4;
+    location.lVal = CSIDL_DESKTOP;
+    long desktop_hwnd = 0;
+    ComRef<IDispatch> desktop;
+    hr = windows.p->FindWindowSW(&location, &root, SWC_DESKTOP,
+        &desktop_hwnd, SWFO_NEEDDISPATCH, &desktop.p);
+    if (FAILED(hr) || !desktop.p) return FAILED(hr) ? hr : E_FAIL;
+    DWORD desktop_pid = 0, shell_pid = 0;
+    const HWND desktop_window = reinterpret_cast<HWND>(LongToHandle(desktop_hwnd));
+    if (!GetWindowThreadProcessId(desktop_window, &desktop_pid) ||
+        !GetWindowThreadProcessId(GetShellWindow(), &shell_pid) ||
+        !desktop_pid || desktop_pid != shell_pid) return E_ACCESSDENIED;
+    ComRef<IServiceProvider> provider;
+    hr = desktop.p->QueryInterface(IID_PPV_ARGS(&provider.p));
+    if (FAILED(hr) || !provider.p) return FAILED(hr) ? hr : E_NOINTERFACE;
+    ComRef<IShellBrowser> browser;
+    hr = provider.p->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(&browser.p));
+    if (FAILED(hr) || !browser.p) return FAILED(hr) ? hr : E_NOINTERFACE;
+    ComRef<IShellView> view;
+    hr = browser.p->QueryActiveShellView(&view.p);
+    if (FAILED(hr) || !view.p) return FAILED(hr) ? hr : E_NOINTERFACE;
+    ComRef<IShellFolderViewDual> folder;
+    hr = view.p->GetItemObject(SVGIO_BACKGROUND, IID_PPV_ARGS(&folder.p));
+    if (FAILED(hr) || !folder.p) return FAILED(hr) ? hr : E_NOINTERFACE;
+    ComRef<IDispatch> application;
+    hr = folder.p->get_Application(&application.p);
+    if (FAILED(hr) || !application.p) return FAILED(hr) ? hr : E_NOINTERFACE;
+    ComRef<IShellDispatch2> dispatch;
+    hr = application.p->QueryInterface(IID_PPV_ARGS(&dispatch.p));
+    if (FAILED(hr) || !dispatch.p) return FAILED(hr) ? hr : E_NOINTERFACE;
+    AutoVariant file, arguments, directory, operation;
+    if (!file.set(exe.c_str()) || !arguments.set(L"") ||
+        !directory.set(dir.c_str()) || !operation.set(L"open")) return E_OUTOFMEMORY;
+    VARIANT show = {};
+    show.vt = VT_I4;
+    show.lVal = SW_SHOWNORMAL;
+    // Recheck the ordinary shell identity immediately before the request.
+    Handle current;
+    DWORD current_pid = 0;
+    if (!shell_token(current, TOKEN_QUERY) || !same_interactive_identity(token, current.h) ||
+        !GetWindowThreadProcessId(GetShellWindow(), &current_pid) || current_pid != desktop_pid)
+        return E_ACCESSDENIED;
+    GetSystemTimeAsFileTime(&not_before);
+    return dispatch.p->ShellExecute(file.v.bstrVal, arguments.v, directory.v,
+        operation.v, show);
+}
+
+// ShellExecute returns no trusted process handle. Observe a newly created
+// window owner, pin its process and independently verify identity and readiness.
+struct VisibleWindow {
+    HANDLE token;
+    const std::wstring* exe;
+    FILETIME not_before;
+    bool found;
+};
 BOOL CALLBACK find_reopened_window(HWND hwnd, LPARAM param) {
     auto* state = reinterpret_cast<VisibleWindow*>(param);
     DWORD pid = 0;
-    GetWindowThreadProcessId(hwnd, &pid);
-    if (pid == state->pid && IsWindowVisible(hwnd) && !GetWindow(hwnd, GW_OWNER)) {
-        wchar_t title[128] = {};
-        if (GetWindowTextW(hwnd, title, _countof(title)) > 0 &&
-            _wcsicmp(title, L"MRDesk") == 0) {
-            state->found = true;
-            return FALSE;
-        }
+    if (!GetWindowThreadProcessId(hwnd, &pid) || !pid ||
+        !IsWindowVisible(hwnd) || GetWindow(hwnd, GW_OWNER)) return TRUE;
+    wchar_t title[128] = {};
+    if (GetWindowTextW(hwnd, title, _countof(title)) <= 0 ||
+        _wcsicmp(title, L"MRDesk") != 0) return TRUE;
+    Handle process, actual;
+    process.h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
+    if (!process.h || WaitForSingleObject(process.h, 0) != WAIT_TIMEOUT) return TRUE;
+    FILETIME created = {}, exited = {}, kernel = {}, user = {};
+    wchar_t image[MAX_PATH] = {};
+    DWORD length = MAX_PATH;
+    if (!GetProcessTimes(process.h, &created, &exited, &kernel, &user) ||
+        CompareFileTime(&created, &state->not_before) < 0 ||
+        !QueryFullProcessImageNameW(process.h, 0, image, &length) ||
+        _wcsicmp(image, state->exe->c_str()) != 0 ||
+        !OpenProcessToken(process.h, TOKEN_QUERY, &actual.h) ||
+        !ordinary_token(actual.h) || !same_interactive_identity(state->token, actual.h))
+        return TRUE;
+    DWORD current_pid = 0;
+    if (mrdesk_gate_query_participant(pid) == 0 && mrdesk_gate_query_ui_ready(pid) == 0 &&
+        GetWindowThreadProcessId(hwnd, &current_pid) && current_pid == pid &&
+        IsWindowVisible(hwnd) && WaitForSingleObject(process.h, 0) == WAIT_TIMEOUT) {
+        state->found = true;
+        return FALSE;
     }
     return TRUE;
 }
@@ -772,38 +874,18 @@ extern "C" int mrdesk_worker_reopen(HANDLE token) {
     Handle file;
     DWORD volume = 0;
     if (!open_protected(exe, false, file, volume)) return 3;
-    void* environment = nullptr;
-    if (!CreateEnvironmentBlock(&environment, token, FALSE)) return 4;
-    struct Environment { void* p; ~Environment() { DestroyEnvironmentBlock(p); } } env{environment};
-    std::wstring command = L"\"" + exe + L"\"";
-    wchar_t desktop[] = L"winsta0\\default";
-    STARTUPINFOW start = {};
-    start.cb = sizeof(start);
-    start.lpDesktop = desktop;
-    PROCESS_INFORMATION child = {};
-    if (!CreateProcessWithTokenW(token, 0, exe.c_str(), &command[0],
-        CREATE_UNICODE_ENVIRONMENT, environment, dir.c_str(), &start, &child)) {
-        const DWORD error = GetLastError();
-        mrdesk_worker_ui_metric(17, error);
-        return 5;
-    }
-    Handle process, thread, actual;
-    process.h = child.hProcess;
-    thread.h = child.hThread;
-    if (!OpenProcessToken(process.h, TOKEN_QUERY, &actual.h) ||
-        !ordinary_token(actual.h) || !same_interactive_identity(token, actual.h)) return 6;
-    wchar_t image[MAX_PATH] = {};
-    DWORD length = MAX_PATH;
-    if (!QueryFullProcessImageNameW(process.h, 0, image, &length) ||
-        _wcsicmp(image, exe.c_str()) != 0) return 6;
+    FILETIME not_before = {};
+    const HRESULT requested = request_shell_open(token, exe, dir, not_before);
+    mrdesk_worker_ui_metric(18, static_cast<DWORD>(requested));
+    if (requested != S_OK) return 5;
     const ULONGLONG start_time = GetTickCount64();
     do {
-        if (WaitForSingleObject(process.h, 0) != WAIT_TIMEOUT) return 7;
-        VisibleWindow visible{child.dwProcessId, false};
+        Handle current;
+        if (!shell_token(current, TOKEN_QUERY) ||
+            !same_interactive_identity(token, current.h)) return 2;
+        VisibleWindow visible{token, &exe, not_before, false};
         EnumWindows(find_reopened_window, reinterpret_cast<LPARAM>(&visible));
-        if (visible.found && mrdesk_gate_query_participant(child.dwProcessId) == 0 &&
-            mrdesk_gate_query_ui_ready(child.dwProcessId) == 0 &&
-            WaitForSingleObject(process.h, 0) == WAIT_TIMEOUT) return 0;
+        if (visible.found) return 0;
         Sleep(200);
     } while (GetTickCount64() - start_time < 30000ULL);
     // Do not kill or retry the new process. It may become ready later.

@@ -11,6 +11,10 @@
 namespace {
 volatile LONG phase = MRDESK_UI_PREPARE;
 volatile LONG outcome = -1;
+// The window thread owns the start tick. Publish the finish tick before
+// the final outcome so the displayed duration stops at completion.
+ULONGLONG ui_started_at = 0;
+alignas(8) volatile LONG64 ui_finished_at = 0;
 HANDLE ui_thread = nullptr;
 constexpr wchar_t window_class[] = L"MRDeskUpdateProgressV1";
 constexpr UINT_PTR timer_id = 1;
@@ -26,7 +30,7 @@ const wchar_t* const detail[] = {
     L"Encerrando janelas e o \u00edcone da bandeja com seguran\u00e7a.",
     L"Conferindo assinatura e integridade do instalador.",
     L"O Windows Installer est\u00e1 aplicando a nova vers\u00e3o.",
-    L"Conferindo os arquivos, o servi\u00e7o e a libera\u00e7\u00e3o do instalador.",
+    L"Conferindo os arquivos, o servi\u00e7o e o estado do instalador.",
     L"Concluindo as verifica\u00e7\u00f5es e a limpeza.",
     L"Iniciando o aplicativo na sess\u00e3o do usu\u00e1rio."
 };
@@ -72,7 +76,8 @@ void fill(HDC dc, RECT box, COLORREF color) {
 LRESULT CALLBACK proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
     switch (message) {
     case WM_CREATE:
-        SetTimer(hwnd, timer_id, 200, nullptr);
+        ui_started_at = GetTickCount64();
+        if (!SetTimer(hwnd, timer_id, 200, nullptr)) return -1;
         return 0;
     case WM_TIMER:
         if (wp == timer_id) {
@@ -85,7 +90,9 @@ LRESULT CALLBACK proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             }
             static LONG last_phase = -1, last_outcome = -2;
             const LONG current = read(&phase);
-            if (last_phase != current || last_outcome != result) {
+            // Refresh activity and elapsed time while the transaction runs.
+            // The animation is not a measurement of installation progress.
+            if (result < 0 || last_phase != current || last_outcome != result) {
                 last_phase = current; last_outcome = result;
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
@@ -107,12 +114,23 @@ LRESULT CALLBACK proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
         return 1;
     case WM_PAINT: {
         PAINTSTRUCT ps = {};
-        HDC dc = BeginPaint(hwnd, &ps);
+        HDC target = BeginPaint(hwnd, &ps);
         RECT area = {};
         GetClientRect(hwnd, &area);
+        // Buffer the complete frame to avoid flicker during animation.
+        // Fall back to the paint DC if GDI cannot allocate a buffer.
+        HDC buffer = CreateCompatibleDC(target);
+        HBITMAP bitmap = buffer && area.right > 0 && area.bottom > 0 ?
+            CreateCompatibleBitmap(target, area.right, area.bottom) : nullptr;
+        HGDIOBJ previous = bitmap ? SelectObject(buffer, bitmap) : nullptr;
+        const bool buffered = previous && previous != HGDI_ERROR;
+        HDC dc = buffered ? buffer : target;
         fill(dc, area, bg);
         const int x = 24, width = area.right - 48;
         const LONG p = read(&phase), result = read(&outcome);
+        const ULONGLONG end = result < 0 ? GetTickCount64() :
+            static_cast<ULONGLONG>(InterlockedCompareExchange64(&ui_finished_at, 0, 0));
+        const ULONGLONG elapsed = end >= ui_started_at ? end - ui_started_at : 0;
         text(dc, L"MR", {x, 18, x+54, 53}, 21, blue, FW_BOLD);
         text(dc, L"Desk", {x+49, 18, x+150, 53}, 21, white, FW_BOLD);
         text(dc, L"Atualiza\u00e7\u00e3o", {x+155, 25, area.right-x, 52}, 11, muted, FW_NORMAL, DT_RIGHT);
@@ -130,18 +148,39 @@ LRESULT CALLBACK proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
         text(dc, heading, {x, 80, x+width, 118}, 16,
             result == 0 ? green : result >= 0 ? amber : white, FW_SEMIBOLD);
         text(dc, description, {x, 120, x+width, 176}, 11, muted);
+        // Indeterminate activity only. Hide the moving bar on every final
+        // outcome; never infer a percentage from the passage of time.
+        if (result < 0 && width >= 8) {
+            const int segment = width / 4;
+            const int travel = width - segment;
+            const int step = static_cast<int>((elapsed / 8) % (2 * travel));
+            const int offset = step <= travel ? step : 2 * travel - step;
+            fill(dc, {x, 182, x+width, 188}, RGB(52,58,70));
+            fill(dc, {x+offset, 182, x+offset+segment, 188}, blue);
+        }
         // Show completed phases, never an invented percentage or ETA.
         for (int i = 0; i < 7; ++i) {
-            const int y = 182 + i * 30;
+            const int y = 200 + i * 30;
             const bool done = i < p || (result == 0 && i <= MRDESK_UI_REOPEN);
             const bool current = result < 0 && i == p;
             fill(dc, {x, y+4, x+10, y+14}, done ? green : current ? blue : RGB(72,80,96));
             text(dc, stages[i], {x+22, y, x+width, y+27}, 11,
                 done || current ? white : muted, current ? FW_SEMIBOLD : FW_NORMAL);
         }
-        fill(dc, {x, 404, x+width, 405}, RGB(52,58,70));
+        fill(dc, {x, 422, x+width, 423}, RGB(52,58,70));
+        const ULONGLONG seconds = elapsed / 1000;
+        wchar_t duration[96] = {};
+        if (swprintf_s(duration, _countof(duration), L"Tempo decorrido: %02llu:%02llu",
+            seconds / 60, seconds % 60) >= 0)
+            text(dc, duration, {x, 434, x+width-110, 456}, 11, white, FW_SEMIBOLD);
         text(dc, result < 0 ? L"Aguarde. N\u00e3o desligue o computador." :
-            L"Voc\u00ea pode fechar esta janela.", {x, 422, x+width-110, 478}, 10, muted);
+            L"Voc\u00ea pode fechar esta janela.", {x, 458, x+width-110, 498}, 10, muted);
+        if (buffered) {
+            BitBlt(target, 0, 0, area.right, area.bottom, buffer, 0, 0, SRCCOPY);
+            SelectObject(buffer, previous);
+        }
+        if (bitmap) DeleteObject(bitmap);
+        if (buffer) DeleteDC(buffer);
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -167,8 +206,8 @@ DWORD WINAPI window_thread(void* context) {
     const ATOM registered = RegisterClassW(&wc);
     HWND hwnd = nullptr;
     if (registered) {
-        RECT box = {0, 0, 470, 480};
-        const DWORD style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        RECT box = {0, 0, 470, 510};
+        const DWORD style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
         AdjustWindowRectEx(&box, style, FALSE, 0);
         RECT work = {};
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
@@ -181,7 +220,7 @@ DWORD WINAPI window_thread(void* context) {
     if (hwnd) {
         HWND button = CreateWindowExW(0, L"BUTTON", L"Fechar",
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_DISABLED,
-            350, 424, 96, 32, hwnd,
+            350, 446, 96, 32, hwnd,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(close_id)), instance, nullptr);
         if (!button) { DestroyWindow(hwnd); hwnd = nullptr; }
         else {
@@ -250,7 +289,8 @@ extern "C" void mrdesk_worker_ui_metric(int metric, unsigned long long value) {
         L"MRDESK_WORKER_INSTALLED_PAYLOAD_MATCH_COUNT",
         L"MRDESK_WORKER_REOPEN_RESULT",
         L"MRDESK_WORKER_TIMING_REOPEN_MS",
-        L"MRDESK_WORKER_REOPEN_WIN32_ERROR"
+        L"MRDESK_WORKER_REOPEN_WIN32_ERROR",
+        L"MRDESK_WORKER_REOPEN_SHELL_HRESULT"
     };
     if (!ui_thread || metric < 0 || metric >= static_cast<int>(_countof(keys))) return;
     diagnostic(keys[metric], value, EVENTLOG_INFORMATION_TYPE);
@@ -260,6 +300,7 @@ extern "C" int mrdesk_worker_ui_finish(int result) {
     if (!ui_thread) return 1;
     diagnostic(L"MRDESK_WORKER_UI_RESULT", result,
         result == 0 ? EVENTLOG_INFORMATION_TYPE : EVENTLOG_WARNING_TYPE);
+    InterlockedExchange64(&ui_finished_at, static_cast<LONG64>(GetTickCount64()));
     InterlockedExchange(&outcome, result);
     WaitForSingleObject(ui_thread, INFINITE);
     CloseHandle(ui_thread); ui_thread = nullptr;

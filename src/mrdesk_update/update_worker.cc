@@ -891,6 +891,80 @@ bool verify_completed_registration(const mrdesk::InstallRecord& record,
         pending.durable();
 }
 
+// Only for the live transaction after MsiInstallProductW returned success
+// and the signed installed payload was verified. Never use this observation
+// for preflight, recovery, or starting another installation.
+int post_install_ready() {
+    const int strict = mrdesk_worker_installer_idle();
+    if (strict != 2) return strict;
+
+    // A resident installer service can accept STOP without being stopped.
+    // Observe only; never send a service control or terminate a process.
+    ServiceHandle scm, svc;
+    scm.h = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm.h) return 2;
+    svc.h = OpenServiceW(scm.h, L"msiserver", SERVICE_QUERY_STATUS);
+    SERVICE_STATUS_PROCESS before = {}, after = {};
+    if (!svc.h || !service_status(svc.h, before) ||
+        before.dwCurrentState != SERVICE_RUNNING ||
+        before.dwServiceType != SERVICE_WIN32_OWN_PROCESS ||
+        // SERVICE_ACCEPT_SHUTDOWN is a documented installer-running signal.
+        // Treat it as a veto, never as proof of a particular transaction.
+        (before.dwControlsAccepted & SERVICE_ACCEPT_SHUTDOWN) ||
+        !(before.dwControlsAccepted & SERVICE_ACCEPT_STOP) || !before.dwProcessId)
+        return 2;
+
+    Handle process, token;
+    process.h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+        FALSE, before.dwProcessId);
+    DWORD session = 0, length = 0;
+    wchar_t system[MAX_PATH] = {}, image[32768] = {};
+    const UINT n = GetSystemDirectoryW(system, _countof(system));
+    if (!process.h || !n || n >= _countof(system) ||
+        !ProcessIdToSessionId(before.dwProcessId, &session) || session != 0 ||
+        WaitForSingleObject(process.h, 0) != WAIT_TIMEOUT ||
+        !OpenProcessToken(process.h, TOKEN_QUERY, &token.h)) return 2;
+    length = _countof(image);
+    if (!QueryFullProcessImageNameW(process.h, 0, image, &length) ||
+        _wcsicmp(image, (std::wstring(system) + L"\\msiexec.exe").c_str()) != 0)
+        return 2;
+    alignas(TOKEN_USER) BYTE user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE] = {};
+    if (!GetTokenInformation(token.h, TokenUser, user, sizeof(user), &length) ||
+        !IsWellKnownSid(reinterpret_cast<TOKEN_USER*>(user)->User.Sid, WinLocalSystemSid))
+        return 2;
+
+    Handle snapshot;
+    snapshot.h = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    PROCESSENTRY32W entry = {};
+    entry.dwSize = sizeof(entry);
+    if (snapshot.h == INVALID_HANDLE_VALUE || !Process32FirstW(snapshot.h, &entry))
+        return 2;
+    bool seen = false;
+    do {
+        if (_wcsicmp(entry.szExeFile, L"msiexec.exe") != 0) continue;
+        if (entry.th32ProcessID != before.dwProcessId || seen) return 2;
+        seen = true;
+    } while (Process32NextW(snapshot.h, &entry));
+    if (GetLastError() != ERROR_NO_MORE_FILES || !seen) return 2;
+
+    // The mutex covers only execution sequences, not all MSI activity.
+    // Treat even an existing unowned mutex or an uncertain query as a veto.
+    // Do not acquire, create, or modify Windows Installer synchronization.
+    for (const auto* name : {L"Global\\_MSIExecute", L"_MSIExecute"}) {
+        Handle mutex;
+        mutex.h = OpenMutexW(SYNCHRONIZE, FALSE, name);
+        if (mutex.h || GetLastError() != ERROR_FILE_NOT_FOUND) return 2;
+    }
+    // This is not a global reservation. Require consistent observations.
+    if (!service_status(svc.h, after) ||
+        after.dwCurrentState != SERVICE_RUNNING ||
+        after.dwServiceType != before.dwServiceType ||
+        after.dwProcessId != before.dwProcessId ||
+        after.dwControlsAccepted != before.dwControlsAccepted ||
+        WaitForSingleObject(process.h, 0) != WAIT_TIMEOUT) return 2;
+    return 0;
+}
+
 // The caller must retain its live exclusive Gate, exact verified stage
 // handle and signed manifest throughout this function. The digest must have
 // been recomputed against that held handle by Rust immediately before entry.
@@ -984,9 +1058,9 @@ bool verify_completed_registration(const mrdesk::InstallRecord& record,
         static_cast<unsigned long long>(GetTickCount64() - payload_start));
     mrdesk_worker_ui_metric(8, GetTickCount64() - payload_start);
 
-    // MsiInstallProductW can return success while msiserver remains active.
-    // Keep the original exclusive Gate, durable marker, stage and payload
-    // guards; observe natural shutdown only. Never stop the installer.
+    // The live MSI returned success and the signed payload matched. Allow
+    // a conservatively observed resident service; otherwise retain the
+    // original natural-shutdown wait. Keep every transaction guard.
     constexpr ULONGLONG installer_wait_ms = 600000ULL;
     const ULONGLONG wait_start = GetTickCount64();
     bool waiting = false;
@@ -995,7 +1069,7 @@ bool verify_completed_registration(const mrdesk::InstallRecord& record,
             std::fprintf(stderr, "MRDESK_WORKER_POSTCHECK_REJECTED=pending_marker\n");
             return TransactionResult::product_and_service_confirmed_pending_integrity;
         }
-        const int idle = mrdesk_worker_installer_idle();
+        const int idle = post_install_ready();
         if (idle == 0) break;
         if (idle != 2) {
             std::fprintf(stderr, "MRDESK_WORKER_POSTCHECK_REJECTED=installer_observation_%d\n", idle);
@@ -1014,7 +1088,7 @@ bool verify_completed_registration(const mrdesk::InstallRecord& record,
     std::fprintf(stderr, "MRDESK_WORKER_TIMING_INSTALLER_IDLE_WAIT_MS=%llu\n",
         static_cast<unsigned long long>(GetTickCount64() - wait_start));
     mrdesk_worker_ui_metric(9, GetTickCount64() - wait_start);
-    std::fprintf(stderr, "MRDESK_WORKER_POSTCHECK_INSTALLER_IDLE_CONFIRMED\n");
+    std::fprintf(stderr, "MRDESK_WORKER_POSTCHECK_INSTALLER_POSTCHECK_CONFIRMED\n");
     if (!pending.durable()) {
         std::fprintf(stderr, "MRDESK_WORKER_POSTCHECK_REJECTED=pending_marker\n");
         return TransactionResult::product_and_service_confirmed_pending_integrity;
@@ -1029,7 +1103,7 @@ bool verify_completed_registration(const mrdesk::InstallRecord& record,
     mrdesk_worker_ui_metric(10, GetTickCount64() - final_registration_start);
     // The read-only observation is not a global MSI reservation. Recheck
     // immediately before finalization; a new busy/unknown state fails closed.
-    const int final_idle = mrdesk_worker_installer_idle();
+    const int final_idle = post_install_ready();
     if (final_idle != 0 || !pending.durable()) {
         std::fprintf(stderr, "MRDESK_WORKER_POSTCHECK_REJECTED=final_installer_or_marker_%d\n", final_idle);
         return TransactionResult::product_and_service_confirmed_pending_integrity;
