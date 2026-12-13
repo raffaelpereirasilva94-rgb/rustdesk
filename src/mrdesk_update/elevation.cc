@@ -13,6 +13,7 @@
 #include <memory>
 #ifdef MRDESK_WORKER_RUST_BRIDGE
 #include <userenv.h>
+#include "worker_ui.h"
 #pragma comment(lib, "Userenv.lib")
 #endif
 
@@ -781,7 +782,11 @@ extern "C" int mrdesk_worker_reopen(HANDLE token) {
     start.lpDesktop = desktop;
     PROCESS_INFORMATION child = {};
     if (!CreateProcessWithTokenW(token, 0, exe.c_str(), &command[0],
-        CREATE_UNICODE_ENVIRONMENT, environment, dir.c_str(), &start, &child)) return 5;
+        CREATE_UNICODE_ENVIRONMENT, environment, dir.c_str(), &start, &child)) {
+        const DWORD error = GetLastError();
+        mrdesk_worker_ui_metric(17, error);
+        return 5;
+    }
     Handle process, thread, actual;
     process.h = child.hProcess;
     thread.h = child.hThread;

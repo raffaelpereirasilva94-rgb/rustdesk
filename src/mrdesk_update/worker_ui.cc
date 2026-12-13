@@ -249,7 +249,8 @@ extern "C" void mrdesk_worker_ui_metric(int metric, unsigned long long value) {
         L"MRDESK_WORKER_MSI_RESULT",
         L"MRDESK_WORKER_INSTALLED_PAYLOAD_MATCH_COUNT",
         L"MRDESK_WORKER_REOPEN_RESULT",
-        L"MRDESK_WORKER_TIMING_REOPEN_MS"
+        L"MRDESK_WORKER_TIMING_REOPEN_MS",
+        L"MRDESK_WORKER_REOPEN_WIN32_ERROR"
     };
     if (!ui_thread || metric < 0 || metric >= static_cast<int>(_countof(keys))) return;
     diagnostic(keys[metric], value, EVENTLOG_INFORMATION_TYPE);
