@@ -793,8 +793,11 @@ HRESULT request_shell_open(HANDLE token, const std::wstring& exe,
     ComRef<IShellView> view;
     hr = browser.p->QueryActiveShellView(&view.p);
     if (FAILED(hr) || !view.p) return FAILED(hr) ? hr : E_NOINTERFACE;
+    ComRef<IDispatch> background;
+    hr = view.p->GetItemObject(SVGIO_BACKGROUND, IID_PPV_ARGS(&background.p));
+    if (FAILED(hr) || !background.p) return FAILED(hr) ? hr : E_NOINTERFACE;
     ComRef<IShellFolderViewDual> folder;
-    hr = view.p->GetItemObject(SVGIO_BACKGROUND, IID_PPV_ARGS(&folder.p));
+    hr = background.p->QueryInterface(IID_PPV_ARGS(&folder.p));
     if (FAILED(hr) || !folder.p) return FAILED(hr) ? hr : E_NOINTERFACE;
     ComRef<IDispatch> application;
     hr = folder.p->get_Application(&application.p);

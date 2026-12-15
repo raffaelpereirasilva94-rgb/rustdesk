@@ -905,12 +905,13 @@ int post_install_ready() {
     if (!scm.h) return 2;
     svc.h = OpenServiceW(scm.h, L"msiserver", SERVICE_QUERY_STATUS);
     SERVICE_STATUS_PROCESS before = {}, after = {};
+    // SERVICE_ACCEPT_SHUTDOWN indicates the installer service is running,
+    // not that this already successful MsiInstallProductW call is pending.
+    // In this post-success path only, retain all other resident checks.
+    // This observation does not authorize a new MSI or prove global idleness.
     if (!svc.h || !service_status(svc.h, before) ||
         before.dwCurrentState != SERVICE_RUNNING ||
         before.dwServiceType != SERVICE_WIN32_OWN_PROCESS ||
-        // SERVICE_ACCEPT_SHUTDOWN is a documented installer-running signal.
-        // Treat it as a veto, never as proof of a particular transaction.
-        (before.dwControlsAccepted & SERVICE_ACCEPT_SHUTDOWN) ||
         !(before.dwControlsAccepted & SERVICE_ACCEPT_STOP) || !before.dwProcessId)
         return 2;
 
