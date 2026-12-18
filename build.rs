@@ -1,5 +1,5 @@
-// Production preparation is not authorization to generate a candidate.
-const STABLE_UPDATE_BUILD_AUTHORIZED: bool = false;
+// Local stable candidate compilation authorized; packaging, signing and distribution remain separate.
+const STABLE_UPDATE_BUILD_AUTHORIZED: bool = true;
 
 fn stable_update_build_requested() -> bool {
     std::env::var("MRDESK_UPDATE_HOMOLOGATION").as_deref() == Ok("0")
