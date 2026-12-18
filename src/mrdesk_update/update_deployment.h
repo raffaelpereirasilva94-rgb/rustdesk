@@ -1,0 +1,39 @@
+#pragma once
+#include <windows.h>
+#include <cwchar>
+
+#if defined(MRDESK_NATIVE_UPDATE_STABLE) && defined(MRDESK_UPDATE_WORKER_HOMOLOGATION)
+#error Conflicting MRDesk native update profiles
+#endif
+
+namespace mrdesk {
+namespace update_deployment {
+
+#ifdef MRDESK_NATIVE_UPDATE_STABLE
+constexpr unsigned char signer[32] = {
+    0xbb,0x59,0xfb,0x9e,0x67,0x0d,0xe2,0x27,0x8a,0x78,0xe4,0x8a,0x4c,0x4c,0x3e,0x2c,
+    0xcc,0x02,0x9f,0x53,0x82,0x00,0xaa,0xed,0xb8,0x3f,0xcb,0x32,0x74,0xd8,0x7e,0xa4
+};
+
+// Production has no fixed computer name, but provisioning its identity
+// is not authorization to execute a transaction.
+constexpr bool stable_authorized = false;
+inline bool machine_allowed() {
+    return stable_authorized;
+}
+#else
+constexpr unsigned char signer[32] = {
+    0x90,0x37,0xa3,0x42,0xab,0x6a,0x32,0x5b,0x61,0xce,0x69,0x7e,0x25,0x08,0xe2,0xff,
+    0x49,0x33,0xf7,0x97,0x4b,0xac,0x87,0x1a,0x1d,0x39,0xe7,0x2a,0x10,0xd6,0x39,0x3c
+};
+
+inline bool machine_allowed() {
+    wchar_t machine[MAX_COMPUTERNAME_LENGTH + 1] = {};
+    DWORD count = MAX_COMPUTERNAME_LENGTH + 1;
+    return GetComputerNameW(machine, &count) &&
+        _wcsicmp(machine, L"DESKTOP-2LPU914") == 0;
+}
+#endif
+
+} // namespace update_deployment
+} // namespace mrdesk

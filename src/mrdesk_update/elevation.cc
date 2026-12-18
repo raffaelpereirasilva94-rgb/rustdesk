@@ -11,6 +11,7 @@
 #include <cstring>
 #include <vector>
 #include <memory>
+#include "update_deployment.h"
 #ifdef MRDESK_WORKER_RUST_BRIDGE
 #include <objbase.h>
 #include <oleauto.h>
@@ -255,10 +256,7 @@ bool open_signed_worker(const unsigned char* expected_signer, WorkerFiles& files
 // check and fixed installed path, never accept a UI-provided file name.
 extern "C" int mrdesk_worker_ui_probe(const unsigned char* expected_signer) {
     if (!expected_signer) return 1;
-    wchar_t machine[MAX_COMPUTERNAME_LENGTH + 1] = {};
-    DWORD count = MAX_COMPUTERNAME_LENGTH + 1;
-    if (!GetComputerNameW(machine, &count) ||
-        _wcsicmp(machine, L"DESKTOP-2LPU914") != 0) return 2;
+    if (!mrdesk::update_deployment::machine_allowed()) return 2;
     WorkerFiles files;
     return open_signed_worker(expected_signer, files) ? 0 : 3;
 }

@@ -8,13 +8,23 @@ fn build_windows() {
         println!("cargo:rerun-if-changed=flutter/windows/runner/service_control.h");
     }
     build.file(file).file(file2).compile("windows");
+    // Explicit production profile only; main still rejects production Gate builds.
+    let stable_native_profile =
+        std::env::var("MRDESK_UPDATE_HOMOLOGATION").as_deref() == Ok("0")
+        && std::env::var("MRDESK_UPDATE_SESSION_GATE").as_deref() == Ok("1")
+        && std::env::var("MRDESK_RELEASE_PROFILE").as_deref() == Ok("technician");
     if cfg!(feature = "flutter") {
         let auth = "src/mrdesk_update/authenticode.cc";
         let gate = "src/mrdesk_update/session_lock.cc";
         let staging = "src/mrdesk_update/staging.cc";
         let elevation = "src/mrdesk_update/elevation.cc";
         let network = "src/mrdesk_update/network_cost.cc";
-        cc::Build::new().cpp(true).file(auth).file(gate).file(staging).file(elevation).file(network).compile("mrdesk_authenticode");
+        let mut updater = cc::Build::new();
+        if stable_native_profile {
+            updater.define("MRDESK_NATIVE_UPDATE_STABLE", None);
+        }
+        updater.cpp(true).file(auth).file(gate).file(staging).file(elevation).file(network).compile("mrdesk_authenticode");
+        println!("cargo:rerun-if-changed=src/mrdesk_update/update_deployment.h");
         println!("cargo:rerun-if-changed={}", network);
         println!("cargo:rustc-link-lib=ole32");
         println!("cargo:rerun-if-changed={}", elevation);
@@ -37,6 +47,10 @@ fn build_windows() {
         let mut worker = cc::Build::new();
         worker.cpp(true).std("c++17").static_crt(true)
             .define("MRDESK_WORKER_RUST_BRIDGE", None).cargo_metadata(false);
+        if stable_native_profile {
+            worker.define("MRDESK_NATIVE_UPDATE_STABLE", None);
+        }
+        println!("cargo:rerun-if-changed=src/mrdesk_update/update_deployment.h");
         for source in sources {
             let path = format!("src/mrdesk_update/{source}");
             worker.file(&path);

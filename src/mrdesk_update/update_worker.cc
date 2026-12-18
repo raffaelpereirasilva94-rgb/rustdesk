@@ -17,6 +17,7 @@
 #include <cwchar>
 #include <cstdio>
 #include "install_state.h"
+#include "update_deployment.h"
 #ifdef MRDESK_WORKER_RUST_BRIDGE
 #include "worker_ui.h"
 #endif
@@ -39,10 +40,7 @@ struct Gate {
 };
 
 #if defined(MRDESK_UPDATE_WORKER_HOMOLOGATION) || defined(MRDESK_WORKER_RUST_BRIDGE)
-constexpr unsigned char signer[32] = {
-    0x90,0x37,0xa3,0x42,0xab,0x6a,0x32,0x5b,0x61,0xce,0x69,0x7e,0x25,0x08,0xe2,0xff,
-    0x49,0x33,0xf7,0x97,0x4b,0xac,0x87,0x1a,0x1d,0x39,0xe7,0x2a,0x10,0xd6,0x39,0x3c
-};
+constexpr auto& signer = mrdesk::update_deployment::signer;
 constexpr wchar_t upgrade_code[] = L"{5647C299-605B-5472-8FBC-183CD4249004}";
 
 bool elevated() {
@@ -780,10 +778,7 @@ using VerifyInstalled = int (*)(void* context);
 // Same isolated Windows VM boundary already used in Block 1.
 // The ordinary diagnostic path has no invocation of this bridge.
 bool transaction_lab_machine() {
-    wchar_t machine[MAX_COMPUTERNAME_LENGTH + 1] = {};
-    DWORD count = MAX_COMPUTERNAME_LENGTH + 1;
-    return GetComputerNameW(machine, &count) &&
-        _wcsicmp(machine, L"DESKTOP-2LPU914") == 0;
+    return mrdesk::update_deployment::machine_allowed();
 }
 
 // Refuse to start a transaction while any named candidate runs with a
