@@ -1,3 +1,12 @@
+// Production preparation is not authorization to generate a candidate.
+const STABLE_UPDATE_BUILD_AUTHORIZED: bool = false;
+
+fn stable_update_build_requested() -> bool {
+    std::env::var("MRDESK_UPDATE_HOMOLOGATION").as_deref() == Ok("0")
+        && std::env::var("MRDESK_UPDATE_SESSION_GATE").as_deref() == Ok("1")
+        && std::env::var("MRDESK_RELEASE_PROFILE").as_deref() == Ok("technician")
+}
+
 #[cfg(windows)]
 fn build_windows() {
     let file = "src/platform/windows.cc";
@@ -8,11 +17,7 @@ fn build_windows() {
         println!("cargo:rerun-if-changed=flutter/windows/runner/service_control.h");
     }
     build.file(file).file(file2).compile("windows");
-    // Explicit production profile only; main still rejects production Gate builds.
-    let stable_native_profile =
-        std::env::var("MRDESK_UPDATE_HOMOLOGATION").as_deref() == Ok("0")
-        && std::env::var("MRDESK_UPDATE_SESSION_GATE").as_deref() == Ok("1")
-        && std::env::var("MRDESK_RELEASE_PROFILE").as_deref() == Ok("technician");
+    let stable_native_profile = stable_update_build_requested();
     if cfg!(feature = "flutter") {
         let auth = "src/mrdesk_update/authenticode.cc";
         let gate = "src/mrdesk_update/session_lock.cc";
@@ -156,8 +161,12 @@ fn main() {
     if let Ok(flag) = std::env::var("MRDESK_UPDATE_SESSION_GATE") {
         assert!(flag == "0" || flag == "1", "Invalid MRDesk session gate flag");
         if flag == "1" {
-            assert_eq!(std::env::var("MRDESK_UPDATE_HOMOLOGATION").as_deref(), Ok("1"));
             assert_eq!(std::env::var("MRDESK_RELEASE_PROFILE").as_deref(), Ok("technician"));
+            let stable = stable_update_build_requested();
+            assert!(std::env::var("MRDESK_UPDATE_HOMOLOGATION").as_deref() == Ok("1") || stable,
+                "MRDesk Session Gate requires an explicit update channel");
+            assert!(!stable || STABLE_UPDATE_BUILD_AUTHORIZED,
+                "MRDesk production update build is not authorized");
         }
     }
     if let Ok(profile) = std::env::var("MRDESK_RELEASE_PROFILE") {
@@ -166,8 +175,13 @@ fn main() {
         if profile == "technician" {
             // Public key only, pinned to the offline key ceremony. Fail closed
             // on an absent or mistyped CI value; rotation requires review.
+            let expected_update_key = if stable_update_build_requested() {
+                "EsymPK3Z4nzyWRfBaD+mBND2caqAN8j0YswRVp8OaRc="
+            } else {
+                "NcRbruV6U2gDmb+aghJ2iT28gduJ6AQWbNw2uWU3h58="
+            };
             assert!(std::env::var("MRDESK_UPDATE_PUBLIC_KEY").as_deref() ==
-                Ok("NcRbruV6U2gDmb+aghJ2iT28gduJ6AQWbNw2uWU3h58="),
+                Ok(expected_update_key),
                 "MRDesk update public key missing or does not match approved signing key");
         }
         for (key, port) in [("MRDESK_ID_SERVER", ":21116"), ("MRDESK_RELAY_SERVER", ":21117")] {

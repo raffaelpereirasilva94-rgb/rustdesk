@@ -5,10 +5,24 @@ param(
     [ValidatePattern('^\d+\.\d+\.\d+$')][string]$MsiVersion = '0.2.0',
     [ValidatePattern('^[a-f0-9]{40}$')][string]$RepackSourceCommit,
     [ValidatePattern('^[a-f0-9]{40}$')][string]$ClientSourceCommit,
-    [string]$HomologationWorker
+    [string]$HomologationWorker,
+    [string]$ProductionWorker
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+if ($HomologationWorker -and $ProductionWorker) { throw 'Choose only one Worker update channel.' }
+$CooperativeWorker = $null
+$BuildProfile = $null
+if ($HomologationWorker -or $ProductionWorker) {
+    if ($Role -ne 'technician' -or $RepackSourceCommit -or $ClientSourceCommit) {
+        throw 'Worker is restricted to the fresh cooperative technician MSI.'
+    }
+    . (Join-Path $PSScriptRoot 'update-build-profile.ps1')
+    $Channel = if ($ProductionWorker) { 'stable' } else { 'homologation' }
+    $BuildProfile = Get-MRDeskUpdateBuildProfile -Channel $Channel
+    if (-not $BuildProfile.Authorized) { throw 'Production packaging is not authorized.' }
+    $CooperativeWorker = if ($ProductionWorker) { $ProductionWorker } else { $HomologationWorker }
+}
 function Assert-Exit([string]$Action) {
     if ($LASTEXITCODE -ne 0) { throw "$Action failed (exit $LASTEXITCODE)" }
 }
@@ -49,37 +63,34 @@ if ($Role -eq 'technician' -and -not $RepackSourceCommit) {
 # Opt-in variant only. Existing portable, preview and ordinary candidate
 # packaging are unchanged. Never sign the worker after catalog generation.
 $workerHash = $null
-if ($HomologationWorker) {
-    if ($Role -ne 'technician' -or $RepackSourceCommit -or $ClientSourceCommit) {
-        throw 'Worker is restricted to the fresh cooperative technician MSI.'
-    }
-    $HomologationWorker = (Resolve-Path -LiteralPath $HomologationWorker).Path
-    Assert-File $HomologationWorker
-    if ([IO.Path]::GetFileName($HomologationWorker) -cne 'MRDesk-UpdateWorker.exe') {
+if ($CooperativeWorker) {
+    $CooperativeWorker = (Resolve-Path -LiteralPath $CooperativeWorker).Path
+    Assert-File $CooperativeWorker
+    if ([IO.Path]::GetFileName($CooperativeWorker) -cne 'MRDesk-UpdateWorker.exe') {
         throw 'Unexpected Worker file name.'
     }
-    $worker = Get-Item -LiteralPath $HomologationWorker
+    $worker = Get-Item -LiteralPath $CooperativeWorker
     if ($worker.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Worker reparse object rejected.' }
-    $workerHash = (Get-FileHash -LiteralPath $HomologationWorker -Algorithm SHA256).Hash
-    $sig = Get-AuthenticodeSignature -LiteralPath $HomologationWorker
+    $workerHash = (Get-FileHash -LiteralPath $CooperativeWorker -Algorithm SHA256).Hash
+    $sig = Get-AuthenticodeSignature -LiteralPath $CooperativeWorker
     if ($sig.Status -ne 'Valid' -or -not $sig.SignerCertificate) {
-        throw 'Worker must already carry a trusted homologation signature.'
+        throw "Worker must already carry a trusted $($BuildProfile.Channel) signature."
     }
     $sha = [Security.Cryptography.SHA256]::Create()
     try { $pin = [BitConverter]::ToString($sha.ComputeHash($sig.SignerCertificate.RawData)).Replace('-','') }
     finally { $sha.Dispose() }
-    if ($pin -cne '9037A342AB6A325B61CE697E2508E2FF4933F7974BAC871A1D39E72A10D6393C') {
-        throw 'Worker signer does not match the approved homologation certificate.'
+    if ($pin -cne $BuildProfile.SignerSha256) {
+        throw "Worker signer does not match the approved $($BuildProfile.Channel) certificate."
     }
     $desktopProfile = (& python -c "import subprocess,sys; r=subprocess.run([sys.argv[1],'--mrdesk-updater-build-profile'],capture_output=True,text=True,timeout=30,check=True,cwd=sys.argv[2]); print(r.stdout.strip())" $exe $App | Out-String).Trim()
     Assert-Exit 'Desktop updater profile'
-    if ($desktopProfile -cne "MRDESK_UPDATER_PROFILE=technician;VERSION=$MsiVersion;ARCH=x86_64;CHANNEL=homologation;GATE=true") {
-        throw 'Desktop and updater homologation profile mismatch.'
+    if ($desktopProfile -cne "MRDESK_UPDATER_PROFILE=technician;VERSION=$MsiVersion;ARCH=x86_64;CHANNEL=$($BuildProfile.Channel);GATE=true") {
+        throw "Desktop and updater $($BuildProfile.Channel) profile mismatch."
     }
-    $workerProfile = (& python -c "import subprocess,sys; r=subprocess.run([sys.argv[1],'--mrdesk-worker-build-profile'],capture_output=True,text=True,timeout=30,check=True); print(r.stdout.strip())" $HomologationWorker | Out-String).Trim()
+    $workerProfile = (& python -c "import subprocess,sys; r=subprocess.run([sys.argv[1],'--mrdesk-worker-build-profile'],capture_output=True,text=True,timeout=30,check=True); print(r.stdout.strip())" $CooperativeWorker | Out-String).Trim()
     Assert-Exit 'Worker updater profile'
-    if ($workerProfile -cne "MRDESK_WORKER_PROFILE=technician;VERSION=$MsiVersion;ARCH=x86_64;CHANNEL=homologation;GATE=true" -or
-        (Get-FileHash -LiteralPath $HomologationWorker -Algorithm SHA256).Hash -cne $workerHash) {
+    if ($workerProfile -cne "MRDESK_WORKER_PROFILE=technician;VERSION=$MsiVersion;ARCH=x86_64;CHANNEL=$($BuildProfile.Channel);GATE=true" -or
+        (Get-FileHash -LiteralPath $CooperativeWorker -Algorithm SHA256).Hash -cne $workerHash) {
         throw 'Worker profile or bytes mismatch.'
     }
     if (Test-Path -LiteralPath (Join-Path $App 'Updater')) {
@@ -115,7 +126,7 @@ if ($Role -eq 'technician') {
         Copy-Item -LiteralPath (Join-Path $repo 'flutter\windows\runner\resources\app_icon.ico') -Destination (Join-Path $temp 'icon.ico')
         $msi = Join-Path $temp 'msi'
         $packageApp = $App
-        if ($HomologationWorker) {
+        if ($CooperativeWorker) {
             # Work only on the disposable copy. The already built desktop
             # distribution is not changed by adding the Worker.
             $packageApp = Join-Path $temp 'app'
@@ -123,7 +134,7 @@ if ($Role -eq 'technician') {
             $workerDir = Join-Path $packageApp 'Updater'
             New-Item -ItemType Directory -Path $workerDir | Out-Null
             $workerTarget = Join-Path $workerDir 'MRDesk-UpdateWorker.exe'
-            [IO.File]::Copy($HomologationWorker, $workerTarget, $false)
+            [IO.File]::Copy($CooperativeWorker, $workerTarget, $false)
             if ((Get-FileHash -LiteralPath $workerTarget -Algorithm SHA256).Hash -cne $workerHash) {
                 throw 'Signed Worker copy changed.'
             }
@@ -136,7 +147,7 @@ if ($Role -eq 'technician') {
             # PowerShell 5.1 may decode UTF-8 scripts without BOM as ANSI.
             $manufacturer = 'MR Automa' + [char]0x00E7 + [char]0x00E3 + 'o Comercial'
             $preprocessArgs = @('preprocess.py','--dist-dir',$packageApp,'--app-name','MRDesk','--manufacturer',$manufacturer,'--version',$MsiVersion,'--revision-version','0')
-            if ($HomologationWorker) { $preprocessArgs += '--mrdesk-cooperative-msi' }
+            if ($CooperativeWorker) { $preprocessArgs += '--mrdesk-cooperative-msi' }
             & python @preprocessArgs
             Assert-Exit 'WiX preprocessing'
             & nuget.exe restore msi.sln -NonInteractive
@@ -145,7 +156,7 @@ if ($Role -eq 'technician') {
             Assert-Exit 'WiX MSI build'
             $found = @(Get-ChildItem -Path 'Package\bin\*\Release\en-us\Package.msi' -File)
             if ($found.Count -ne 1) { throw 'Expected exactly one x64 MSI.' }
-            if ($HomologationWorker) {
+            if ($CooperativeWorker) {
                 & python verify_mrdesk_payload.py $found[0].FullName $packageApp $MsiVersion
                 Assert-Exit 'Cooperative MSI content validation'
             }
@@ -247,8 +258,8 @@ $hash = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInva
 "$hash *$([IO.Path]::GetFileName($artifact))" | Set-Content -LiteralPath "$artifact.sha256" -Encoding ASCII
 $provenance = @("source_commit=$revision","role=$Role","native_profile=$expected","artifact_sha256=$hash","status=unsigned candidate; not approved for production")
 if ($Role -eq 'technician' -and -not $RepackSourceCommit) { $provenance += "msi_version=$MsiVersion" }
-if ($HomologationWorker) {
-    $provenance += @('variant=cooperative homologation only',"worker_signed_sha256=$workerHash",'worker_signer_sha256=9037A342AB6A325B61CE697E2508E2FF4933F7974BAC871A1D39E72A10D6393C','payload_catalog=embedded in MSI; package still unsigned')
+if ($CooperativeWorker) {
+    $provenance += @("variant=$($BuildProfile.Variant)","worker_signed_sha256=$workerHash","worker_signer_sha256=$($BuildProfile.SignerSha256)",'payload_catalog=embedded in MSI; package still unsigned')
 }
 if ($RepackSourceCommit) {
     $provenance += @("packaging_commit=$packagingRevision","msi_version=$MsiVersion","source_pipeline=39","source_job=129","source_zip_sha256=577f8448d6d26fa8fcf8ea2d8c7bf43fc47e0f4a91820fdd3749caa640deebee","purpose=MSI upgrade test only; application binaries unchanged")
