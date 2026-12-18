@@ -1,5 +1,5 @@
 //! Experimental machine-wide admission lock; no MSI launch. Activation is
-//! restricted to an explicit homologation build. Provisioning and validating
+//! restricted to an explicit authorized update profile. Provisioning and validating
 //! the machine-owned directory/ACLs and all participating builds is required
 //! before activating it.
 use super::*;
@@ -52,9 +52,7 @@ impl Drop for Lease {
 }
 
 pub(super) fn enabled() -> bool {
-    authenticode::homologation()
-        && option_env!("MRDESK_UPDATE_SESSION_GATE") == Some("1")
-        && crate::common::mrdesk_release_profile() == Some("technician")
+    authenticode::execution_channel().is_some()
 }
 
 // Startup hook only for an explicitly enabled, installed technician. The

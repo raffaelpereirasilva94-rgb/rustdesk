@@ -125,11 +125,11 @@ pub fn core_main() -> Option<CoreMainAction> {
     }
     #[cfg(all(windows, feature = "flutter"))]
     if args.len() == 1 && args[0] == "--mrdesk-updater-build-profile" {
-        if !crate::mrdesk_update::homologation_build_ready() {
+        let Some(channel) = crate::mrdesk_update::updater_build_channel() else {
             return Some(CoreMainAction::ExitFailure(
-                hbb_common::anyhow::anyhow!("MRDesk updater homologation flags not compiled")));
-        }
-        println!("MRDESK_UPDATER_PROFILE=technician;VERSION={};ARCH=x86_64;CHANNEL=homologation;GATE=true",
+                hbb_common::anyhow::anyhow!("MRDesk updater authorized profile not compiled")));
+        };
+        println!("MRDESK_UPDATER_PROFILE=technician;VERSION={};ARCH=x86_64;CHANNEL={channel};GATE=true",
             crate::mrdesk_update::product_version());
         return None;
     }

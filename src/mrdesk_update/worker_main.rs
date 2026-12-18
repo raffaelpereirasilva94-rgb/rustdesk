@@ -653,10 +653,8 @@ fn ui_result(status: i32) {
 
 
 fn run() -> ResultType<Outcome> {
-    // Explicit compile-time homologation gates, no runtime trust toggle.
-    if !authenticode::homologation()
-        || option_env!("MRDESK_UPDATE_SESSION_GATE") != Some("1")
-        || option_env!("MRDESK_RELEASE_PROFILE") != Some("technician") {
+    // Explicit compile-time authorized profile, no runtime trust toggle.
+    if authenticode::execution_channel().is_none() {
         return Err(anyhow!("worker disabled"));
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -879,13 +877,13 @@ fn main() {
     // A profile reply is not a signature or proof of functional approval.
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() == 1 && args[0] == "--mrdesk-worker-build-profile" {
-        if !authenticode::homologation()
-            || option_env!("MRDESK_UPDATE_SESSION_GATE") != Some("1")
-            || option_env!("MRDESK_RELEASE_PROFILE") != Some("technician")
-            || !matches!(trusted_key(), Ok(Some(_))) {
+        let Some(channel) = authenticode::execution_channel() else {
+            std::process::exit(1);
+        };
+        if !matches!(trusted_key(), Ok(Some(_))) {
             std::process::exit(1);
         }
-        println!("MRDESK_WORKER_PROFILE=technician;VERSION={};ARCH=x86_64;CHANNEL=homologation;GATE=true", version());
+        println!("MRDESK_WORKER_PROFILE=technician;VERSION={};ARCH=x86_64;CHANNEL={channel};GATE=true", version());
         return;
     }
     let interactive = std::env::args().nth(1).is_some_and(|mode|

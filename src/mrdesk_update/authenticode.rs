@@ -34,9 +34,17 @@ fn trust_profile(homologation_mode: bool) -> &'static TrustProfile {
     if homologation_mode { &HOMOLOGATION_TRUST } else { &STABLE_TRUST }
 }
 
-fn configured_trust() -> Option<&'static TrustProfile> {
-    let profile = trust_profile(homologation());
+fn authorized_trust_for(mode: Option<&str>) -> Option<&'static TrustProfile> {
+    let profile = match mode {
+        Some("1") => trust_profile(true),
+        Some("0") => trust_profile(false),
+        _ => return None,
+    };
     if profile.authorized { Some(profile) } else { None }
+}
+
+fn configured_trust() -> Option<&'static TrustProfile> {
+    authorized_trust_for(option_env!("MRDESK_UPDATE_HOMOLOGATION"))
 }
 
 pub(super) fn homologation() -> bool {
@@ -45,6 +53,17 @@ pub(super) fn homologation() -> bool {
 
 pub(super) fn publisher_configured() -> bool {
     configured_trust().is_some()
+}
+
+// The Desktop and Worker must agree on the authorized execution channel.
+pub(super) fn execution_channel() -> Option<&'static str> {
+    if publisher_configured()
+        && option_env!("MRDESK_UPDATE_SESSION_GATE") == Some("1")
+        && option_env!("MRDESK_RELEASE_PROFILE") == Some("technician") {
+        Some(channel())
+    } else {
+        None
+    }
 }
 
 pub(super) fn approved_update_public_key() -> Option<&'static str> {
@@ -131,6 +150,14 @@ mod tests {
             0xcc,0x02,0x9f,0x53,0x82,0x00,0xaa,0xed,0xb8,0x3f,0xcb,0x32,0x74,0xd8,0x7e,0xa4];
         assert!(matches_publisher(&production, stable.signer_sha256));
         assert!(!matches_publisher(&production, homologation.signer_sha256));
+    }
+
+    #[test]
+    fn only_explicit_authorized_trust_is_configured() {
+        assert!(authorized_trust_for(Some("1")).is_some());
+        assert!(authorized_trust_for(Some("0")).is_none());
+        assert!(authorized_trust_for(None).is_none());
+        assert!(authorized_trust_for(Some("unexpected")).is_none());
     }
 
     #[test]

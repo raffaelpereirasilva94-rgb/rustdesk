@@ -97,12 +97,13 @@ pub(crate) fn ui_start(requested: &str) -> String {
 
 // Packaging-only observation of compiled flags; no installed-state probe,
 // session reservation, network request or UAC.
-pub(crate) fn homologation_build_ready() -> bool {
-    crate::common::mrdesk_release_profile() == Some("technician")
-        && cfg!(target_arch = "x86_64")
-        && authenticode::homologation()
-        && option_env!("MRDESK_UPDATE_SESSION_GATE") == Some("1")
-        && matches!(trusted_key(), Ok(Some(_)))
+pub(crate) fn updater_build_channel() -> Option<&'static str> {
+    let channel = authenticode::execution_channel()?;
+    if cfg!(target_arch = "x86_64") && matches!(trusted_key(), Ok(Some(_))) {
+        Some(channel)
+    } else {
+        None
+    }
 }
 
 pub(crate) fn ui_status() -> String {
