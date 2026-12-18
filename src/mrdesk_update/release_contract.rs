@@ -77,6 +77,10 @@ pub(super) fn verify_manifest(raw: &[u8], signature: &[u8], key: &PublicKey) -> 
 pub(super) fn trusted_key() -> ResultType<Option<PublicKey>> {
     let Some(encoded) = option_env!("MRDESK_UPDATE_PUBLIC_KEY") else { return Ok(None); };
     if encoded.is_empty() { return Ok(None); }
+    let Some(expected) = authenticode::approved_update_public_key() else { return Ok(None); };
+    if encoded != expected {
+        return Err(anyhow!("update signing public key does not match the authorized channel"));
+    }
     if Some(encoded) == option_env!("MRDESK_SERVER_KEY") {
         return Err(anyhow!("update signing key must be independent from server key"));
     }

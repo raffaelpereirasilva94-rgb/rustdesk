@@ -1,25 +1,63 @@
-//! Explicitly isolated homologation trust. No production signer is configured.
+//! Separate update trust identities. Production remains disabled pending approval.
 use super::*;
 use std::{ffi::c_void, fs::File, os::windows::{ffi::OsStrExt, io::AsRawHandle}, path::Path};
 
 const HOMOLOGATION_SIGNER_SHA256: &str =
     "9037a342ab6a325b61ce697e2508e2ff4933f7974bac871a1d39e72a10d6393c";
+const STABLE_SIGNER_SHA256: &str =
+    "bb59fb9e670de2278a78e48a4c4c3e2ccc029f538200aaedb83fcb3274d87ea4";
+const HOMOLOGATION_UPDATE_PUBLIC_KEY: &str =
+    "NcRbruV6U2gDmb+aghJ2iT28gduJ6AQWbNw2uWU3h58=";
+const STABLE_UPDATE_PUBLIC_KEY: &str =
+    "EsymPK3Z4nzyWRfBaD+mBND2caqAN8j0YswRVp8OaRc=";
+
+struct TrustProfile {
+    signer_sha256: &'static str,
+    update_public_key: &'static str,
+    authorized: bool,
+}
+
+static HOMOLOGATION_TRUST: TrustProfile = TrustProfile {
+    signer_sha256: HOMOLOGATION_SIGNER_SHA256,
+    update_public_key: HOMOLOGATION_UPDATE_PUBLIC_KEY,
+    authorized: true,
+};
+
+static STABLE_TRUST: TrustProfile = TrustProfile {
+    signer_sha256: STABLE_SIGNER_SHA256,
+    update_public_key: STABLE_UPDATE_PUBLIC_KEY,
+    // Provisioning the public identities does not authorize production.
+    authorized: false,
+};
+
+fn trust_profile(homologation_mode: bool) -> &'static TrustProfile {
+    if homologation_mode { &HOMOLOGATION_TRUST } else { &STABLE_TRUST }
+}
+
+fn configured_trust() -> Option<&'static TrustProfile> {
+    let profile = trust_profile(homologation());
+    if profile.authorized { Some(profile) } else { None }
+}
 
 pub(super) fn homologation() -> bool {
     option_env!("MRDESK_UPDATE_HOMOLOGATION") == Some("1")
 }
 
 pub(super) fn publisher_configured() -> bool {
-    homologation()
+    configured_trust().is_some()
+}
+
+pub(super) fn approved_update_public_key() -> Option<&'static str> {
+    configured_trust().map(|profile| profile.update_public_key)
 }
 
 // Reuse the exact same publisher pin for the dedicated worker. No
 // alternate signer or runtime-configurable trust source.
 pub(super) fn approved_signer() -> Option<[u8; 32]> {
-    if !publisher_configured() { return None; }
+    let profile = configured_trust()?;
     let mut bytes = [0u8; 32];
     for (i, byte) in bytes.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&HOMOLOGATION_SIGNER_SHA256[i * 2..i * 2 + 2], 16).ok()?;
+        *byte = u8::from_str_radix(&profile.signer_sha256[i * 2..i * 2 + 2], 16).ok()?;
     }
     Some(bytes)
 }
@@ -51,16 +89,16 @@ fn matches_publisher(fingerprint: &[u8; 32], expected: &str) -> bool {
 }
 
 pub(super) fn verify(path: &Path, file: &File) -> ResultType<()> {
-    if !publisher_configured() {
+    let Some(profile) = configured_trust() else {
         return Err(anyhow!("MRDesk production publisher not configured"));
-    }
+    };
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut fingerprint = [0u8; 32];
     // Windows provider verifies the same held file handle and returns the
     // certificate from the verified primary signer, not from arbitrary metadata.
     let result = unsafe { mrdesk_verify_authenticode(wide.as_ptr(), file.as_raw_handle(),
         fingerprint.as_mut_ptr()) };
-    if result != 0 || !matches_publisher(&fingerprint, HOMOLOGATION_SIGNER_SHA256) {
+    if result != 0 || !matches_publisher(&fingerprint, profile.signer_sha256) {
         return Err(anyhow!("Authenticode trust or approved signer verification failed"));
     }
     Ok(())
@@ -82,15 +120,32 @@ mod tests {
     }
 
     #[test]
+    fn trust_identities_are_separate_and_stable_is_disabled() {
+        let homologation = trust_profile(true);
+        let stable = trust_profile(false);
+        assert!(homologation.authorized);
+        assert!(!stable.authorized);
+        assert_ne!(homologation.signer_sha256, stable.signer_sha256);
+        assert_ne!(homologation.update_public_key, stable.update_public_key);
+        let production = [0xbb,0x59,0xfb,0x9e,0x67,0x0d,0xe2,0x27,0x8a,0x78,0xe4,0x8a,0x4c,0x4c,0x3e,0x2c,
+            0xcc,0x02,0x9f,0x53,0x82,0x00,0xaa,0xed,0xb8,0x3f,0xcb,0x32,0x74,0xd8,0x7e,0xa4];
+        assert!(matches_publisher(&production, stable.signer_sha256));
+        assert!(!matches_publisher(&production, homologation.signer_sha256));
+    }
+
+    #[test]
     fn channels_are_separate() {
         if homologation() {
             assert_eq!(channel(), "homologation");
             assert_eq!(release_tag("0.3.1"), "homologacao-v0.3.1");
             assert!(discovery_url().contains("/download/mrdesk-homologacao/"));
+            assert_eq!(approved_update_public_key(), Some(HOMOLOGATION_UPDATE_PUBLIC_KEY));
         } else {
             assert_eq!(channel(), "stable");
             assert_eq!(release_tag("0.3.1"), "v0.3.1");
             assert!(!publisher_configured());
+            assert!(approved_signer().is_none());
+            assert!(approved_update_public_key().is_none());
         }
     }
 }
