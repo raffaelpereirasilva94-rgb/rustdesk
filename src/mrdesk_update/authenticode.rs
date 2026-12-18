@@ -1,4 +1,4 @@
-//! Separate update trust identities. Production remains disabled pending approval.
+//! Separate update trust identities. Stable execution profile prepared; build authorization remains separate.
 use super::*;
 use std::{ffi::c_void, fs::File, os::windows::{ffi::OsStrExt, io::AsRawHandle}, path::Path};
 
@@ -26,8 +26,9 @@ static HOMOLOGATION_TRUST: TrustProfile = TrustProfile {
 static STABLE_TRUST: TrustProfile = TrustProfile {
     signer_sha256: STABLE_SIGNER_SHA256,
     update_public_key: STABLE_UPDATE_PUBLIC_KEY,
-    // Provisioning the public identities does not authorize production.
-    authorized: false,
+    // Stable trust is approved for the candidate profile; generation remains
+    // independently blocked by build.rs and the packaging build profile.
+    authorized: true,
 };
 
 fn trust_profile(homologation_mode: bool) -> &'static TrustProfile {
@@ -43,8 +44,18 @@ fn authorized_trust_for(mode: Option<&str>) -> Option<&'static TrustProfile> {
     if profile.authorized { Some(profile) } else { None }
 }
 
+fn configured_trust_for(mode: Option<&str>, gate: Option<&str>, role: Option<&str>) -> Option<&'static TrustProfile> {
+    // The stable trust profile must match the existing stable build contract.
+    // Preserve the previous homologation trust selection.
+    if mode == Some("0") && (gate != Some("1") || role != Some("technician")) {
+        return None;
+    }
+    authorized_trust_for(mode)
+}
+
 fn configured_trust() -> Option<&'static TrustProfile> {
-    authorized_trust_for(option_env!("MRDESK_UPDATE_HOMOLOGATION"))
+    configured_trust_for(option_env!("MRDESK_UPDATE_HOMOLOGATION"),
+        option_env!("MRDESK_UPDATE_SESSION_GATE"), option_env!("MRDESK_RELEASE_PROFILE"))
 }
 
 pub(super) fn homologation() -> bool {
@@ -139,11 +150,11 @@ mod tests {
     }
 
     #[test]
-    fn trust_identities_are_separate_and_stable_is_disabled() {
+    fn trust_identities_are_separate_and_stable_profile_is_authorized() {
         let homologation = trust_profile(true);
         let stable = trust_profile(false);
         assert!(homologation.authorized);
-        assert!(!stable.authorized);
+        assert!(stable.authorized);
         assert_ne!(homologation.signer_sha256, stable.signer_sha256);
         assert_ne!(homologation.update_public_key, stable.update_public_key);
         let production = [0xbb,0x59,0xfb,0x9e,0x67,0x0d,0xe2,0x27,0x8a,0x78,0xe4,0x8a,0x4c,0x4c,0x3e,0x2c,
@@ -155,9 +166,21 @@ mod tests {
     #[test]
     fn only_explicit_authorized_trust_is_configured() {
         assert!(authorized_trust_for(Some("1")).is_some());
-        assert!(authorized_trust_for(Some("0")).is_none());
+        assert!(authorized_trust_for(Some("0")).is_some());
         assert!(authorized_trust_for(None).is_none());
         assert!(authorized_trust_for(Some("unexpected")).is_none());
+    }
+
+    #[test]
+    fn stable_trust_requires_explicit_technician_session_gate_profile() {
+        assert!(configured_trust_for(Some("0"), Some("1"), Some("technician")).is_some());
+        assert!(configured_trust_for(Some("0"), Some("0"), Some("technician")).is_none());
+        assert!(configured_trust_for(Some("0"), None, Some("technician")).is_none());
+        assert!(configured_trust_for(Some("0"), Some("1"), Some("client")).is_none());
+        assert!(configured_trust_for(Some("0"), Some("1"), None).is_none());
+        assert!(configured_trust_for(None, Some("1"), Some("technician")).is_none());
+        assert!(configured_trust_for(Some("unexpected"), Some("1"), Some("technician")).is_none());
+        assert!(configured_trust_for(Some("1"), None, None).is_some());
     }
 
     #[test]
@@ -170,9 +193,18 @@ mod tests {
         } else {
             assert_eq!(channel(), "stable");
             assert_eq!(release_tag("0.3.1"), "v0.3.1");
-            assert!(!publisher_configured());
-            assert!(approved_signer().is_none());
-            assert!(approved_update_public_key().is_none());
+            if option_env!("MRDESK_UPDATE_HOMOLOGATION") == Some("0")
+                && option_env!("MRDESK_UPDATE_SESSION_GATE") == Some("1")
+                && option_env!("MRDESK_RELEASE_PROFILE") == Some("technician") {
+                assert!(publisher_configured());
+                let signer = approved_signer().unwrap();
+                assert!(matches_publisher(&signer, STABLE_SIGNER_SHA256));
+                assert_eq!(approved_update_public_key(), Some(STABLE_UPDATE_PUBLIC_KEY));
+            } else {
+                assert!(!publisher_configured());
+                assert!(approved_signer().is_none());
+                assert!(approved_update_public_key().is_none());
+            }
         }
     }
 }

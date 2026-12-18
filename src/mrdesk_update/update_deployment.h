@@ -15,9 +15,9 @@ constexpr unsigned char signer[32] = {
     0xcc,0x02,0x9f,0x53,0x82,0x00,0xaa,0xed,0xb8,0x3f,0xcb,0x32,0x74,0xd8,0x7e,0xa4
 };
 
-// Production has no fixed computer name, but provisioning its identity
-// is not authorization to execute a transaction.
-constexpr bool stable_authorized = false;
+// The stable candidate profile has no fixed computer name. Generation is
+// still independently blocked by build.rs and the packaging build profile.
+constexpr bool stable_authorized = true;
 inline bool machine_allowed() {
     return stable_authorized;
 }
