@@ -52,6 +52,14 @@ Write-Host 'MRDESK_NATIVE_PROFILE_OK'
 $revision = (& git -C $repo rev-parse HEAD | Out-String).Trim()
 Assert-Exit 'Source revision'
 $packagingRevision = $revision
+if ($ProductionWorker) {
+    # V0.4.0 binaries were built before the packaging authorization commit.
+    $compiledRevision = '1c2495b2220a13223e71f612a26130b2e9442000'
+    $parentRevision = (& git -C $repo rev-parse HEAD^ | Out-String).Trim()
+    Assert-Exit 'Compiled source revision'
+    if ($parentRevision -cne $compiledRevision) { throw 'Unexpected stable candidate source revision.' }
+    $revision = $compiledRevision
+}
 if ($Role -eq 'technician' -and -not $RepackSourceCommit) {
     $MsiVersion = (Get-Content -LiteralPath (Join-Path $repo 'res\mrdesk\technician-version.txt') -Raw).Trim()
     if ($MsiVersion -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid MRDesk product version.' }
@@ -260,6 +268,9 @@ $provenance = @("source_commit=$revision","role=$Role","native_profile=$expected
 if ($Role -eq 'technician' -and -not $RepackSourceCommit) { $provenance += "msi_version=$MsiVersion" }
 if ($CooperativeWorker) {
     $provenance += @("variant=$($BuildProfile.Variant)","worker_signed_sha256=$workerHash","worker_signer_sha256=$($BuildProfile.SignerSha256)",'payload_catalog=embedded in MSI; package still unsigned')
+}
+if ($ProductionWorker) {
+    $provenance += "packaging_commit=$packagingRevision"
 }
 if ($RepackSourceCommit) {
     $provenance += @("packaging_commit=$packagingRevision","msi_version=$MsiVersion","source_pipeline=39","source_job=129","source_zip_sha256=577f8448d6d26fa8fcf8ea2d8c7bf43fc47e0f4a91820fdd3749caa640deebee","purpose=MSI upgrade test only; application binaries unchanged")

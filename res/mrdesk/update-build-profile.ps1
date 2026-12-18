@@ -18,7 +18,7 @@ function Get-MRDeskUpdateBuildProfile {
             PublicKey = 'EsymPK3Z4nzyWRfBaD+mBND2caqAN8j0YswRVp8OaRc='
             SignerSha256 = 'BB59FB9E670DE2278A78E48A4C4C3E2CCC029F538200AAEDB83FCB3274D87EA4'
             Variant = 'cooperative stable candidate only'
-            Authorized = $false
+            Authorized = $true
         }
     }
     throw 'Unknown MRDesk update channel.'
