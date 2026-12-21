@@ -9,6 +9,60 @@ import sys
 from mrdesk_payload import inventory, HEADER
 
 
+def verify_upgrade_policy(rows, string, read_int, version):
+    """Enforce the actual MSI policy, not just the authoring template."""
+    q = lambda value: chr(96) + value + chr(96)
+    columns = ("UpgradeCode", "VersionMin", "VersionMax", "Attributes", "ActionProperty")
+    upgrades = rows(f"SELECT {', '.join(map(q, columns))} FROM {q('Upgrade')}",
+                    lambda r: (string(r, 1), string(r, 2), string(r, 3),
+                               read_int(r, 4), string(r, 5)))
+    by_property = {row[4]: row for row in upgrades}
+    expected = {"WIX_UPGRADE_DETECTED", "WIX_DOWNGRADE_DETECTED", "MRDESK_SAME_VERSION_FOUND"}
+    if len(upgrades) != 3 or set(by_property) != expected:
+        raise ValueError("unexpected MSI upgrade policy rows")
+    if len({row[0] for row in upgrades}) != 1:
+        raise ValueError("unexpected MSI upgrade identities")
+
+    def is_current(value):
+        return value in (version, version + ".0")
+
+    old = by_property["WIX_UPGRADE_DETECTED"]
+    newer = by_property["WIX_DOWNGRADE_DETECTED"]
+    same = by_property["MRDESK_SAME_VERSION_FOUND"]
+    # MSI upgrade attribute bits: OnlyDetect=2, VersionMinInclusive=256,
+    # VersionMaxInclusive=512. Never remove a same-version/newer product.
+    if old[1] or not is_current(old[2]) or old[3] & (2 | 512):
+        raise ValueError("older-version removal boundary is not exclusive")
+    if not is_current(newer[1]) or newer[2] or not newer[3] & 2 or newer[3] & 256:
+        raise ValueError("downgrade detection boundary is not exclusive")
+    if (not is_current(same[1]) or not is_current(same[2])
+            or (same[3] & (2 | 256 | 512)) != (2 | 256 | 512)):
+        raise ValueError("same-version detection is not detect-only and inclusive")
+
+    secure = rows(f"SELECT {q('Value')} FROM {q('Property')} WHERE {q('Property')} = 'SecureCustomProperties'",
+                  lambda r: string(r, 1))
+    if len(secure) != 1 or not expected.issubset(set(secure[0].split(";"))):
+        raise ValueError("upgrade detection properties are not secure")
+
+    conditions = rows(f"SELECT {q('Condition')} FROM {q('LaunchCondition')}", lambda r: string(r, 1))
+    if conditions.count("Installed OR NOT MRDESK_SAME_VERSION_FOUND") != 1:
+        raise ValueError("same-version launch block missing")
+
+    sequence = rows(f"SELECT {q('Action')}, {q('Condition')}, {q('Sequence')} FROM {q('InstallExecuteSequence')}",
+                    lambda r: (string(r, 1), string(r, 2), read_int(r, 3)))
+    actions = {row[0]: row for row in sequence}
+    required = ("FindRelatedProducts", "LaunchConditions", "InstallValidate",
+                "InstallInitialize", "RemoveExistingProducts", "InstallFinalize")
+    if any(name not in actions for name in required):
+        raise ValueError("required upgrade sequence action missing")
+    if any(actions[name][1] for name in required):
+        raise ValueError("required upgrade sequence action is conditional")
+    numbers = [actions[name][2] for name in required]
+    if numbers != sorted(set(numbers)) or any(number <= 0 for number in numbers):
+        raise ValueError("unexpected upgrade execution sequence")
+    print("MRDESK_COOPERATIVE_UPGRADE_TABLE_OK")
+
+
 def verify(msi_path, dist, version):
     api = ctypes.WinDLL("msi.dll", use_last_error=True)
     H = wintypes.UINT
@@ -107,6 +161,7 @@ def verify(msi_path, dist, version):
                   "CreateStartService", "TryDeleteStartupShortcut", "LaunchApp", "LaunchAppTray"}
         if any(a.split(".", 1)[0] in legacy for a in actions):
             raise ValueError("Legacy shutdown action remains scheduled")
+        verify_upgrade_policy(rows, string, read_int, version)
         print(f"MRDESK_COOPERATIVE_MSI_CONTENT_OK files={len(files)} version={version}")
     finally:
         close(db)
