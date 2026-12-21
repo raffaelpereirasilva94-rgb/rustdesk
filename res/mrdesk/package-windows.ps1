@@ -6,11 +6,25 @@ param(
     [ValidatePattern('^[a-f0-9]{40}$')][string]$RepackSourceCommit,
     [ValidatePattern('^[a-f0-9]{40}$')][string]$ClientSourceCommit,
     [string]$HomologationWorker,
-    [string]$ProductionWorker
+    [string]$ProductionWorker,
+    [switch]$V040WixDiagnostic
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 if ($HomologationWorker -and $ProductionWorker) { throw 'Choose only one Worker update channel.' }
+if ($V040WixDiagnostic) {
+    if (-not $ProductionWorker -or $Role -ne 'technician' -or $HomologationWorker -or $RepackSourceCommit -or $ClientSourceCommit) {
+        throw 'V040 WiX diagnostic requires the approved stable technician Worker.'
+    }
+    if ($env:COMPUTERNAME -ne 'DESKTOP-2TAO6GK') { throw 'Unexpected diagnostic build machine.' }
+    $diagnosticRoot = 'D:\MRDesk-Build\Audit-WiX-V040-Fix-f82be85'
+    if ([IO.Path]::GetFullPath($App) -ine (Join-Path $diagnosticRoot 'PackageInput') -or
+        [IO.Path]::GetFullPath($Output) -ine (Join-Path $diagnosticRoot 'DiagnosticMSI') -or
+        [IO.Path]::GetFullPath($ProductionWorker) -ine 'D:\MRDesk-Build\Worker-V040-Production-Signed-1c2495b\MRDesk-UpdateWorker.exe') {
+        throw 'V040 WiX diagnostic paths are not isolated.'
+    }
+    if (Test-Path -LiteralPath $Output) { throw 'Diagnostic output already exists.' }
+}
 $CooperativeWorker = $null
 $BuildProfile = $null
 if ($HomologationWorker -or $ProductionWorker) {
@@ -57,7 +71,18 @@ if ($ProductionWorker) {
     $compiledRevision = '1c2495b2220a13223e71f612a26130b2e9442000'
     $parentRevision = (& git -C $repo rev-parse HEAD^ | Out-String).Trim()
     Assert-Exit 'Compiled source revision'
-    if ($parentRevision -cne $compiledRevision) { throw 'Unexpected stable candidate source revision.' }
+    if ($V040WixDiagnostic) {
+        if ($parentRevision -cne 'f82be85981063803df55ffe15ea97aba47cac3a5') { throw 'Unexpected V040 diagnostic source parent.' }
+        $diagnosticChanges = @(& git -C $repo diff --name-only $parentRevision $packagingRevision --)
+        Assert-Exit 'Diagnostic scope'
+        if ($diagnosticChanges.Count -ne 1 -or $diagnosticChanges[0] -cne 'res/mrdesk/package-windows.ps1') { throw 'Unexpected diagnostic packaging scope.' }
+        $tracked = @(& git -C $repo status --porcelain --untracked-files=all)
+        Assert-Exit 'Diagnostic worktree status'
+        if ($tracked.Count -ne 0) { throw 'Diagnostic source worktree must be clean.' }
+        Write-Host 'MRDESK_V040_WIX_DIAGNOSTIC_SOURCE_OK'
+    } else {
+        if ($parentRevision -cne $compiledRevision) { throw 'Unexpected stable candidate source revision.' }
+    }
     $revision = $compiledRevision
 }
 if ($Role -eq 'technician' -and -not $RepackSourceCommit) {
@@ -80,6 +105,7 @@ if ($CooperativeWorker) {
     $worker = Get-Item -LiteralPath $CooperativeWorker
     if ($worker.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Worker reparse object rejected.' }
     $workerHash = (Get-FileHash -LiteralPath $CooperativeWorker -Algorithm SHA256).Hash
+    if ($V040WixDiagnostic -and $workerHash -cne '75B53E3F0C4DA9CD1E74D1699773519F777AF15CDA2762774FA1F1942CA3505B') { throw 'Diagnostic Worker hash mismatch.' }
     $sig = Get-AuthenticodeSignature -LiteralPath $CooperativeWorker
     if ($sig.Status -ne 'Valid' -or -not $sig.SignerCertificate) {
         throw "Worker must already carry a trusted $($BuildProfile.Channel) signature."
@@ -271,6 +297,9 @@ if ($CooperativeWorker) {
 }
 if ($ProductionWorker) {
     $provenance += "packaging_commit=$packagingRevision"
+}
+if ($V040WixDiagnostic) {
+    $provenance += 'purpose=V040 WiX warning diagnostic only; never distribute or sign'
 }
 if ($RepackSourceCommit) {
     $provenance += @("packaging_commit=$packagingRevision","msi_version=$MsiVersion","source_pipeline=39","source_job=129","source_zip_sha256=577f8448d6d26fa8fcf8ea2d8c7bf43fc47e0f4a91820fdd3749caa640deebee","purpose=MSI upgrade test only; application binaries unchanged")
