@@ -515,15 +515,16 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
     ]);
   }
   Widget _device(Peer peer, PeerTabIndex tab) {
-    final title = peer.alias.isNotEmpty ? peer.alias :
-        (peer.hostname.isNotEmpty ? peer.hostname : formatID(peer.id));
+    final identity = mrDeskDeviceIdentity(peer.id,
+        alias: peer.alias, hostname: peer.hostname);
+    final title = identity.title;
     final BasePeerCard menu = tab == PeerTabIndex.recent ? RecentPeerCard(peer: peer) :
         tab == PeerTabIndex.fav ? FavoritePeerCard(peer: peer) : DiscoveredPeerCard(peer: peer);
     final favorite = _favoriteIds.contains(peer.id);
     if (_deviceView == MrDeskDeviceView.list) {
-      return _deviceRow(peer, tab, title, menu, favorite);
+      return _deviceRow(peer, tab, title, identity.tooltip, menu, favorite);
     }
-    return Tooltip(message: title + ' • ' + formatID(peer.id),
+    return Tooltip(message: identity.tooltip,
       child: Material(color: _surface, borderRadius: BorderRadius.circular(8), clipBehavior: Clip.antiAlias,
         child: InkWell(
           onDoubleTap: () { if (!bind.isIncomingOnly()) connectInPeerTab(context, peer, tab); },
@@ -567,8 +568,8 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
       ));
   }
   Widget _deviceRow(Peer peer, PeerTabIndex tab, String title,
-      BasePeerCard menu, bool favorite) {
-    return Tooltip(message: '$title • ${formatID(peer.id)}',
+      String tooltip, BasePeerCard menu, bool favorite) {
+    return Tooltip(message: tooltip,
       child: Material(color: _surface, borderRadius: BorderRadius.circular(5),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
@@ -592,9 +593,6 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
                 crossAxisAlignment: CrossAxisAlignment.start, children: [
                   Text(title, maxLines: 1, overflow: TextOverflow.ellipsis,
                     style: TextStyle(color: _white, fontSize: 13, fontWeight: FontWeight.w600)),
-                  if (title != formatID(peer.id)) Text(formatID(peer.id),
-                    maxLines: 1, overflow: TextOverflow.ellipsis,
-                    style: TextStyle(color: _muted, fontSize: 12)),
                 ])),
               if (_visible(1)) MrDeskIconButton(
                 tooltip: favorite ? 'Remover dos favoritos' : 'Adicionar aos favoritos',

@@ -6,6 +6,19 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_hbb/desktop/widgets/mr_technician_chrome.dart';
 
 void main() {
+  test('device identity always uses the formatted remote ID', () {
+    const id = '1418504372';
+    final named = mrDeskDeviceIdentity(id, hostname: 'desktop-test');
+    expect(named.title, '1 418 504 372');
+    expect(named.tooltip, 'desktop-test • 1 418 504 372');
+    final alias = mrDeskDeviceIdentity(id,
+        alias: 'Cliente', hostname: 'desktop-test');
+    expect(alias.title, '1 418 504 372');
+    expect(alias.tooltip, 'Cliente • 1 418 504 372');
+    expect(mrDeskDeviceIdentity('914464930').title, '914 464 930');
+    expect(mrDeskDeviceIdentity('5100585').tooltip, '5 100 585');
+    expect(mrDeskDeviceIdentity('server.example').title, 'server.example');
+  });
   test('maps native server state and stopped service', () {
     expect(mrDeskServerState(1, stopped: false), MrDeskServerState.ready);
     expect(mrDeskServerState(0, stopped: false), MrDeskServerState.connecting);

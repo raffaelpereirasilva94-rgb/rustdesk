@@ -1,8 +1,21 @@
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
+import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter_hbb/common/widgets/mr_desk_icon_button.dart';
 
 const mrDeskRemoteTabsMethod = 'mrdesk_remote_tabs_v1';
+
+// The remote ID is always the primary device label. Names remain available
+// as secondary metadata without changing the ID used for connections.
+({String title, String tooltip}) mrDeskDeviceIdentity(String id,
+    {String alias = '', String hostname = ''}) {
+  final title = formatID(id);
+  final name = alias.isNotEmpty ? alias : hostname;
+  return (
+    title: title,
+    tooltip: name.isEmpty || name == title ? title : '$name • $title',
+  );
+}
 
 class MrDeskSession {
   const MrDeskSession(this.windowId, this.peerId);
