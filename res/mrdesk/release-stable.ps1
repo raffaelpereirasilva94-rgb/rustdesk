@@ -3,7 +3,7 @@
 param(
     [Parameter(Mandatory=$true)][ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version,
     [Parameter(Mandatory=$true)][ValidatePattern('^[a-f0-9]{40}$')][string]$Commit,
-    [ValidateSet('Plan','Prepare','Publish')][string]$Mode = 'Plan'
+    [ValidateSet('Plan','Preview','Prepare','Publish')][string]$Mode = 'Plan'
 )
 $ErrorActionPreference = 'Stop'
 $Root = 'D:\MRDesk-Build'
@@ -28,7 +28,7 @@ $SignTool = 'C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\signtoo
 $Security = 'D:\MRDesk-Security\Update-Signing-Production'
 $RootPath = "Cert:\CurrentUser\Root\$Thumb"
 $Names = @('MRDesk-Tecnico.msi','mrdesk-technician-update.json','mrdesk-technician-update.json.sig')
-$Steps = @('Core','Flutter','Worker','SignedWorker','Package','SignedMSI','Audit','Release')
+$Steps = @('Core','Flutter','Preview','PreviewApproval','Worker','SignedWorker','Package','SignedMSI','Audit','Release')
 function CheckExit($Task) { if ($LASTEXITCODE -ne 0) { throw "$Task (exit $LASTEXITCODE)" } }
 function Hash($Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash }
 function AssertHash($Path,$Expected) { if ((Hash $Path) -cne $Expected) { throw "Hash divergente: $Path" } }
@@ -43,6 +43,12 @@ function AssertSource {
     if ((git remote get-url origin) -cne "https://github.com/$Repository.git") { throw 'Repositorio divergente.' }
     $p = Get-Content -LiteralPath $Packager -Raw
     if ($p -notmatch 'CompiledSourceCommit') { throw 'Empacotador reutilizavel ausente.' }
+    foreach ($scriptPath in @($Packager,(Join-Path $Repo 'res\mrdesk\release-stable.ps1'))) {
+        $parseTokens = $null
+        $parseErrors = $null
+        [System.Management.Automation.Language.Parser]::ParseFile($scriptPath,[ref]$parseTokens,[ref]$parseErrors) | Out-Null
+        if (@($parseErrors).Count -ne 0) { throw "Sintaxe invalida: $scriptPath" }
+    }
 }
 function Inventory($Dir) {
     $item = Get-Item -LiteralPath $Dir -Force
@@ -116,6 +122,15 @@ function Step($Name,[scriptblock]$Action) {
     [IO.File]::Move($tmp,(Join-Path $Job "$Name.json"))
     Write-Host "STEP=$Name OK"
     return $dir
+}
+function AssertPreviewApproval {
+    $preview=ReadStep 'Preview'
+    $runner=ReadStep 'Flutter'
+    $approvalDir=ReadStep 'PreviewApproval'
+    if (-not $preview -or -not $runner -or -not $approvalDir) { throw 'Previa ou aprovacao ausente.' }
+    CompareInventory (Inventory $runner) $preview
+    $approved=Get-Content -LiteralPath (Join-Path $approvalDir 'approval.json') -Raw | ConvertFrom-Json
+    if ($approved.version -cne $Version -or $approved.commit -cne $Commit -or $approved.preview_receipt_sha256 -cne (Hash (Join-Path $Job 'Preview.json')) -or $approved.flutter_receipt_sha256 -cne (Hash (Join-Path $Job 'Flutter.json')) -or $approved.preview_exe_sha256 -cne (Hash (Join-Path $preview 'MRDesk.exe'))) { throw 'Aprovacao de previa divergente.' }
 }
 function WithTrust([scriptblock]$Action) {
     AssertHash $CertFile $Pin
@@ -263,6 +278,7 @@ Write-Host "VERSION=$Version COMMIT=$Commit MODE=$Mode"
 if ($Mode -eq 'Plan') {
     git diff --stat $Baseline $Commit
     CheckExit 'Diff'
+    Write-Host 'PREVIEW_GATE_CONFIGURED=True; PILOT_GATE_CONFIGURED=True'
     Write-Host 'PLAN_OK=True; NO_BUILD=True; NO_PUBLICATION=True'
     return
 }
@@ -271,9 +287,40 @@ New-Item -ItemType Directory -Path $Job -Force | Out-Null
 $mutex = New-Object Threading.Mutex($false,'Global\MRDeskStableReleasePipeline')
 if (-not $mutex.WaitOne(0)) { $mutex.Dispose(); throw 'Outra execucao em andamento.' }
 try {
-    if ($Mode -eq 'Prepare') {
+    if ($Mode -in @('Preview','Prepare')) {
         $previous=Latest
         if ($previous.tag_name -notmatch '^v\d+\.\d+\.\d+$' -or [version]($previous.tag_name.Substring(1)) -ge [version]$Version) { throw 'Versao nao superior a Latest.' }
+        # No prepare work may start without a verified preview of this exact commit.
+        if ($Mode -eq 'Prepare') {
+            foreach ($name in @('Core','Flutter','Preview')) {
+                if (-not (ReadStep $name)) { throw 'Previa ausente: execute Preview primeiro.' }
+            }
+            $preview = ReadStep 'Preview'
+            $runner = ReadStep 'Flutter'
+            CompareInventory (Inventory $runner) $preview
+            if (-not (ReadStep 'PreviewApproval')) {
+                $previewHash = Hash (Join-Path $preview 'MRDesk.exe')
+                Write-Host "PREVIEW_VERSION=$Version COMMIT=$Commit PREVIEW_EXE_SHA256=$previewHash"
+                Write-Host 'Confirme somente apos avaliar uma copia da previa na VM isolada.'
+                if ((Read-Host "Digite APROVAR PREVIA $Version para autorizar este candidato") -cne "APROVAR PREVIA $Version") {
+                    Write-Host 'PREVIEW_APPROVED=False; NO_PACKAGING=True; NO_PUBLICATION=True'
+                    return
+                }
+                $approval = Step 'PreviewApproval' {
+                    param($dir)
+                    [ordered]@{
+                        version=$Version
+                        commit=$Commit
+                        preview_receipt_sha256=(Hash (Join-Path $Job 'Preview.json'))
+                        flutter_receipt_sha256=(Hash (Join-Path $Job 'Flutter.json'))
+                        preview_exe_sha256=$previewHash
+                        approved_utc=([DateTime]::UtcNow.ToString('o'))
+                    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $dir 'approval.json') -Encoding UTF8
+                }
+            }
+            AssertPreviewApproval
+            Write-Host 'PREVIEW_APPROVED=True'
+        }
         BuildEnvironment
         $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
         $vs = & $vswhere -latest -products '*' -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
@@ -313,6 +360,18 @@ try {
             foreach ($n in @('librustdesk.dll','dylib_virtual_display.dll')) { AssertHash (Join-Path $built $n) (Hash (Join-Path $core $n)) }
             if (Test-Path (Join-Path $built 'Updater')) { throw 'Updater inesperado.' }
             CopyTree $built $dir
+        }
+        if ($Mode -eq 'Preview') {
+            $preview = Step 'Preview' {
+                param($dir)
+                CopyTree $runner $dir
+            }
+            CompareInventory (Inventory $runner) $preview
+            Write-Host "PREVIEW_OUTPUT=$preview"
+            Write-Host "PREVIEW_EXE_SHA256=$(Hash (Join-Path $preview 'MRDesk.exe'))"
+            Write-Host 'Copie a pasta completa para VM de testes isolada, desconectada da rede, sem MRDesk instalado ou em execucao. Abra a copia de MRDesk.exe sem instalar. Nao execute o checkpoint original.'
+            Write-Host 'PIPELINE_PREVIEW_OK=True; APPROVAL_PENDING=True; NO_SIGNING=True; NO_MSI=True; NO_PUBLICATION=True'
+            return
         }
         $worker = Step 'Worker' {
             param($dir)
@@ -371,7 +430,7 @@ try {
             if ((Inventory $dir).Count -ne 111) { throw 'Payload divergente.' }
             & python $Verifier (Join-Path $msiStep 'MRDesk-Tecnico.msi') $dir $Version; CheckExit 'Auditoria MSI'
         }
-        foreach ($n in @('Core','Flutter','Worker','SignedWorker','Package','SignedMSI','Audit')) { if (-not (ReadStep $n)) { throw 'Checkpoint ausente.' } }
+        foreach ($n in @('Core','Flutter','Preview','PreviewApproval','Worker','SignedWorker','Package','SignedMSI','Audit')) { if (-not (ReadStep $n)) { throw 'Checkpoint ausente.' } }
         $release = Step 'Release' { param($dir)
             ManifestTool 'sign' $dir (Join-Path $msiStep 'MRDesk-Tecnico.msi')
         }
@@ -379,9 +438,11 @@ try {
         AssertHash (Join-Path $release 'MRDesk-Tecnico.msi') (Hash (Join-Path $msiStep 'MRDesk-Tecnico.msi'))
         Write-Host "PIPELINE_PREPARE_OK=True; VERSION=$Version; PUBLISHED=False"
         Write-Host "RELEASE_OUTPUT=$release"
+        Write-Host 'PILOT_VALIDATION_PENDING=True; PUBLICATION_BLOCKED_UNTIL_APPROVAL=True'
         Write-Host "CHECKPOINT_DIR=$Job"
     } else {
-        foreach ($name in @('Core','Flutter','Worker','SignedWorker','Package','SignedMSI','Audit','Release')) { if (-not (ReadStep $name)) { throw "Checkpoint inexistente: $name" } }
+        foreach ($name in $Steps) { if (-not (ReadStep $name)) { throw "Checkpoint inexistente: $name" } }
+        AssertPreviewApproval
         $release=ReadStep 'Release'; $msiStep=ReadStep 'SignedMSI'; $audit=ReadStep 'Audit'
         ManifestTool 'verify' $release '-'
         AssertHash (Join-Path $release 'MRDesk-Tecnico.msi') (Hash (Join-Path $msiStep 'MRDesk-Tecnico.msi'))
@@ -400,6 +461,11 @@ try {
         CheckExit 'Releases remotas'
         $all = ($pages | Out-String | ConvertFrom-Json)
         foreach ($page in $all) { foreach ($entry in @($page)) { if ($entry.tag_name -ceq $Tag) { throw 'Release ja existente. Inspecione estado remoto.' } } }
+        Write-Host "PILOT_TEST_VERSION=$Version COMMIT=$Commit MSI_SHA256=$(Hash (Join-Path $release 'MRDesk-Tecnico.msi'))"
+        if ((Read-Host "Digite HOMOLOGADO $Version somente apos testar este MSI assinado na VM piloto") -cne "HOMOLOGADO $Version") {
+            Write-Host 'PILOT_APPROVED=False; NO_PUBLICATION=True'
+            return
+        }
         if ((Read-Host "Digite PUBLICAR $Version para tornar Latest (todos os tecnicos Stable)") -cne "PUBLICAR $Version") { return }
         $assets=@($Names | ForEach-Object {Join-Path $release $_})
         & gh release create $Tag @assets --repo $Repository --target $Commit --draft --latest=false --title "MRDesk $Version Stable" --notes "MRDesk Tecnico $Version. Atualizacao Stable autorizada."
