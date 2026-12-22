@@ -235,7 +235,7 @@ fn execute(path: PathBuf, args: Vec<String>, _ui: bool) {
     let exe = std::env::current_exe().unwrap_or_default();
     let exe_name = exe.file_name().unwrap_or_default();
     // run executable
-    let mut cmd = Command::new(path);
+    let mut cmd = Command::new(&path);
     cmd.args(args);
     #[cfg(windows)]
     {
@@ -246,6 +246,14 @@ fn execute(path: PathBuf, args: Vec<String>, _ui: bool) {
         }
     }
 
+    // The client may opt into starting the original portable executable at logon.
+    // Keep the extracted payload distinct from its distribution executable.
+    #[cfg(windows)]
+    if exe_name.eq_ignore_ascii_case("MRDesk-Cliente.exe")
+        && path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("MRDesk-Cliente.exe"))
+    {
+        cmd.env("MRDESK_CLIENT_PORTABLE_PATH", &exe);
+    }
     cmd.env(APPNAME_RUNTIME_ENV_KEY, exe_name);
     if use_null_stdio() {
         cmd.stdin(Stdio::null())
