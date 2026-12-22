@@ -31,7 +31,7 @@ const _white = Color(0xFFF2F5FA);
 const _secondary = Color(0xFFAAB8CF);
 const _corner = Radius.circular(14);
 
-void _quitClient() {
+void quitMrClient() {
   // Match the existing incoming-only Quit action and portable-service cleanup.
   bind.mainOnMainWindowClose();
   SystemNavigator.pop();
@@ -83,7 +83,7 @@ class MrClientHeader extends StatelessWidget {
             padding: EdgeInsets.zero,
             constraints: const BoxConstraints.tightFor(width: 36, height: 36),
             color: _white,
-            onPressed: _quitClient,
+            onPressed: quitMrClient,
             icon: const Icon(Icons.close, size: 21),
           ),
         ],
@@ -396,7 +396,7 @@ class _ExitButton extends StatelessWidget {
           borderRadius: BorderRadius.circular(12),
         ),
         child: TextButton(
-          onPressed: _quitClient,
+          onPressed: quitMrClient,
           style: TextButton.styleFrom(
             foregroundColor: _white,
             padding: EdgeInsets.zero,
