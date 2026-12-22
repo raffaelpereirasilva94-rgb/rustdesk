@@ -87,7 +87,7 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
         final connecting = !stopped && status == SvcStatus.connecting;
         final publicServer = ready && _svcIsUsingPublicServer.value;
         final color = ready && !publicServer
-            ? const Color(0xFF00E548)
+            ? const Color(0xFF16C784)
             : connecting || publicServer
                 ? const Color(0xFFFFC857)
                 : const Color(0xFFF87171);
@@ -96,7 +96,7 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
             : publicServer
                 ? 'Servidor público'
                 : ready
-                    ? (widget.mrTechnicianLayout ? 'Servidor pronto.' : 'Pronto para conectar')
+                    ? 'Pronto'
                     : connecting
                         ? 'Conectando...'
                         : 'Servidor indisponível';
@@ -113,9 +113,9 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
-                      color: Color(0xFFF8FAFC),
+                      color: Color(0xFFF2F5FA),
                       fontSize: 13,
-                      fontWeight: FontWeight.w600)),
+                      fontWeight: FontWeight.w500)),
             ),
             if (stopped)
               TextButton(
