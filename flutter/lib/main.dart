@@ -9,6 +9,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/widgets/overlay.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
 import 'package:flutter_hbb/desktop/widgets/mr_technician_windows.dart';
+import 'package:flutter_hbb/desktop/widgets/mr_client_panel.dart';
+import 'package:flutter_hbb/desktop/widgets/mr_client_startup.dart';
 import 'package:flutter_hbb/desktop/widgets/mr_technician_chrome.dart';
 import 'package:flutter_hbb/desktop/pages/install_page.dart';
 import 'package:flutter_hbb/desktop/pages/server_page.dart';
@@ -163,6 +165,15 @@ Future<void> initEnv(String appType) async {
 void runMainApp(bool startService) async {
   // register uni links
   await initEnv(kAppTypeMain);
+  if (isWindows && bind.isIncomingOnly()) {
+    mrClientStartupChannel.setMethodCallHandler((call) async {
+      if (call.method == 'quit') {
+        quitMrClient();
+        return;
+      }
+      throw MissingPluginException();
+    });
+  }
   checkUpdate();
   // trigger connection status updater
   await bind.mainCheckConnectStatus();
@@ -189,7 +200,19 @@ void runMainApp(bool startService) async {
     // Check the startup argument, if we successfully handle the argument, we keep the main window hidden.
     final handledByUniLinks = await initUniLinks();
     debugPrint("handled by uni links: $handledByUniLinks");
-    if (handledByUniLinks || handleUriLink(cmdArgs: kBootArgs)) {
+    final clientLogonLaunch = isWindows &&
+        bind.isIncomingOnly() &&
+        kBootArgs.contains('--mrdesk-client-autostart');
+    if (clientLogonLaunch) {
+      if (await requestMrClientTrayStart()) {
+        await windowManager.hide();
+      } else {
+        // Never leave the client hidden without a working tray icon.
+        await windowManager.show();
+        await windowManager.focus();
+        rustDeskWinManager.registerActiveWindow(kWindowMainId);
+      }
+    } else if (handledByUniLinks || handleUriLink(cmdArgs: kBootArgs)) {
       windowManager.hide();
     } else {
       windowManager.show();
