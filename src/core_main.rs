@@ -60,6 +60,8 @@ pub fn core_main() -> Option<CoreMainAction> {
     let mut _is_quick_support = false;
     let mut _is_flutter_invoke_new_connection = false;
     let mut no_server = false;
+    #[cfg(windows)]
+    let mut mrdesk_client_autostart = false;
     let mut arg_exe = Default::default();
     for arg in std::env::args() {
         if i == 0 {
@@ -93,6 +95,23 @@ pub fn core_main() -> Option<CoreMainAction> {
             }
         }
         i += 1;
+    }
+    #[cfg(windows)]
+    if args.iter().any(|arg| arg == "--mrdesk-client-autostart") {
+        if crate::common::mrdesk_release_profile() != Some("client")
+            || args.len() != 1
+            || _is_elevate
+            || _is_run_as_system
+            || _is_quick_support
+            || no_server
+            || _is_flutter_invoke_new_connection
+        {
+            return Some(CoreMainAction::ExitFailure(
+                hbb_common::anyhow::anyhow!("Invalid MRDesk Client logon launch")));
+        }
+        // Use the existing portable incoming-only startup path without elevation.
+        mrdesk_client_autostart = true;
+        args.clear();
     }
     #[cfg(windows)]
     if let Some(profile) = crate::common::mrdesk_release_profile() {
@@ -189,7 +208,8 @@ pub fn core_main() -> Option<CoreMainAction> {
     }
     #[cfg(windows)]
     {
-        _is_quick_support |= !crate::platform::is_installed()
+        _is_quick_support |= !mrdesk_client_autostart
+            && !crate::platform::is_installed()
             && args.is_empty()
             && (is_quick_support_exe(&arg_exe)
                 || config::LocalConfig::get_option("pre-elevate-service") == "Y"
