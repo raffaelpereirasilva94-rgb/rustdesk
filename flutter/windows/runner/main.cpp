@@ -11,6 +11,9 @@
 #include "flutter_window.h"
 #include "utils.h"
 #include "service_control.h"
+#ifdef MRDESK_CLIENT_RELEASE
+#include "mr_client_startup.h"
+#endif
 
 typedef char** (*FUNC_RUSTDESK_CORE_MAIN)(int*);
 typedef void (*FUNC_RUSTDESK_FREE_ARGS)( char**, int);
@@ -54,6 +57,20 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     argument.erase(argument.find_last_not_of(" \n\r\t"));
   }
 
+#ifdef MRDESK_CLIENT_RELEASE
+  const bool client_autostart = command_line_arguments.size() == 1 &&
+      command_line_arguments.front() == mr_client_startup::kLaunchArg;
+  if (client_autostart) {
+    // An old scheduled invocation must not start a client after opt-out.
+    if (mr_client_startup::GetStatus() != "enabled") {
+      return EXIT_SUCCESS;
+    }
+    if (::FindWindowW(getWindowClassName(), L"MRDesk-Cliente")) {
+      return EXIT_SUCCESS;
+    }
+  }
+#endif
+
   int args_len = 0;
   char** c_args = rustdesk_core_main(&args_len);
   if (!c_args)
@@ -96,6 +113,11 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   // Uri links dispatch
   HWND hwnd = ::FindWindowW(getWindowClassName(), app_name.c_str());
   if (hwnd != NULL) {
+#ifdef MRDESK_CLIENT_RELEASE
+    if (client_autostart) {
+      return EXIT_SUCCESS;
+    }
+#endif
     // Allow multiple flutter instances when being executed by parameters
     // contained in whitelists.
     bool allow_multiple_instances = false;
@@ -155,6 +177,11 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   project.set_dart_entrypoint_arguments(std::move(command_line_arguments));
 
   FlutterWindow window(project);
+#ifdef MRDESK_CLIENT_RELEASE
+  if (!is_cm_page && !is_install_page) {
+    window.EnableClientStartup(client_autostart);
+  }
+#endif
 
   // Get primary monitor's work area.
   Win32Window::Point workarea_origin(0, 0);
