@@ -5,6 +5,9 @@
 #include <flutter/flutter_view_controller.h>
 
 #include <memory>
+#ifdef MRDESK_CLIENT_RELEASE
+#include <flutter/method_channel.h>
+#endif
 
 #include "win32_window.h"
 
@@ -15,6 +18,13 @@ class FlutterWindow : public Win32Window {
   explicit FlutterWindow(const flutter::DartProject& project);
   virtual ~FlutterWindow();
 
+#ifdef MRDESK_CLIENT_RELEASE
+  void EnableClientStartup(bool autostart) {
+    client_startup_enabled_ = true;
+    client_autostart_ = autostart;
+  }
+#endif
+
  protected:
   // Win32Window:
   bool OnCreate() override;
@@ -23,6 +33,17 @@ class FlutterWindow : public Win32Window {
                          LPARAM const lparam) noexcept override;
 
  private:
+#ifdef MRDESK_CLIENT_RELEASE
+  bool AddClientTrayIcon();
+  void RemoveClientTrayIcon();
+  void ShowClientWindow();
+  bool client_startup_enabled_ = false;
+  bool client_autostart_ = false;
+  bool client_tray_added_ = false;
+  UINT taskbar_created_ = 0;
+  std::unique_ptr<flutter::MethodChannel<>> client_startup_channel_;
+#endif
+
   // The project to run.
   flutter::DartProject project_;
 
