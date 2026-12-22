@@ -53,8 +53,8 @@ $revision = (& git -C $repo rev-parse HEAD | Out-String).Trim()
 Assert-Exit 'Source revision'
 $packagingRevision = $revision
 if ($ProductionWorker) {
-    # V0.4.1 binaries were built before this packaging provenance commit.
-    $compiledRevision = '4127d375f62cbb09cec11a2466612c1a50d7300e'
+    # V0.4.2 binaries were built before this packaging provenance commit.
+    $compiledRevision = '7f82d95a0b5beea4b1b56c111579fceb812a1d3a'
     $parentRevision = (& git -C $repo rev-parse HEAD^ | Out-String).Trim()
     Assert-Exit 'Compiled source revision'
     if ($parentRevision -cne $compiledRevision) { throw 'Unexpected stable candidate source revision.' }
