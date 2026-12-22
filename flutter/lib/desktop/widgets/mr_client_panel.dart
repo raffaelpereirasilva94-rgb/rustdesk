@@ -19,12 +19,17 @@ bool get useMrClientLayout =>
         (mrClientPreview && !bind.isOutgoingOnly()));
 
 // Compact Windows client window; logical pixels follow display scaling.
-const mrClientWindowSize = Size(290, 500);
-const _background = Color(0xFF11161F);
-const _card = Color(0xFF181E28);
-const _border = Color(0xFF485366);
-const _blue = Color(0xFF1688FF);
-const _white = Color(0xFFF8FAFC);
+const mrClientWindowSize = Size(320, 440);
+const _background = Color(0xFF081426);
+const _header = Color(0xFF0B1528);
+const _card = Color(0xFF142238);
+const _border = Color(0xFF24354D);
+const _frame = Color(0xFF526D97);
+const _blue = Color(0xFF0755F5);
+const _accent = Color(0xFF4BAEFF);
+const _white = Color(0xFFF2F5FA);
+const _secondary = Color(0xFFAAB8CF);
+const _corner = Radius.circular(14);
 
 void _quitClient() {
   // Match the existing incoming-only Quit action and portable-service cleanup.
@@ -40,17 +45,22 @@ class MrClientHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      height: 38,
+      height: 40,
       decoration: const BoxDecoration(
-        color: _background,
-        border: Border(bottom: BorderSide(color: _border)),
+        color: _header,
+        borderRadius: BorderRadius.vertical(top: _corner),
+        border: Border.fromBorderSide(BorderSide(color: _frame)),
       ),
+      padding: const EdgeInsets.symmetric(horizontal: 7),
       child: Row(
         children: [
           MrDeskIconButton(
             tooltip: 'Configurações',
             padding: EdgeInsets.zero,
-            icon: const Icon(Icons.menu_rounded, color: _white, size: 24),
+            constraints: const BoxConstraints.tightFor(width: 36, height: 36),
+            color: _white,
+            disabledColor: _secondary,
+            icon: const Icon(Icons.menu_rounded, size: 22),
             onPressed: onSettings,
           ),
           Expanded(
@@ -63,14 +73,18 @@ class MrClientHeader extends StatelessWidget {
           MrDeskIconButton(
             tooltip: 'Minimizar',
             padding: EdgeInsets.zero,
+            constraints: const BoxConstraints.tightFor(width: 36, height: 36),
+            color: _white,
             onPressed: () => windowManager.minimize(),
-            icon: const Icon(Icons.remove, color: _white, size: 20),
+            icon: const Icon(Icons.remove, size: 20),
           ),
           MrDeskIconButton(
             tooltip: 'Fechar',
             padding: EdgeInsets.zero,
+            constraints: const BoxConstraints.tightFor(width: 36, height: 36),
+            color: _white,
             onPressed: _quitClient,
-            icon: const Icon(Icons.close, color: _white, size: 22),
+            icon: const Icon(Icons.close, size: 21),
           ),
         ],
       ),
@@ -97,113 +111,128 @@ class MrClientPanel extends StatelessWidget {
     final model = gFFI.serverModel;
     return Theme(
       data: ThemeData(brightness: Brightness.dark, fontFamily: 'Inter').copyWith(
-        colorScheme: const ColorScheme.dark(primary: _blue, surface: _card),
+        colorScheme: const ColorScheme.dark(primary: _accent, surface: _card),
         scaffoldBackgroundColor: _background,
       ),
-      child: Material(
-        color: _background,
-        child: Column(
-          children: [
-            Expanded(
-              child: LayoutBuilder(builder: (context, constraints) {
-                final h = constraints.maxHeight;
-                return SingleChildScrollView(
-                  padding: const EdgeInsets.symmetric(horizontal: 17),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      SizedBox(height: h * .035),
-                      const _Brand(),
-                      SizedBox(height: h * .075),
-                      securityWarning,
-                      if (systemError.isNotEmpty)
-                        Padding(
-                          padding: const EdgeInsets.only(bottom: 10),
-                          child: Text(systemError,
-                              style: const TextStyle(color: Color(0xFFF87171))),
-                        ),
-                      AnimatedBuilder(
-                        animation: model,
-                        builder: (context, _) => Obx(() {
-                          final id = model.serverId.text;
-                          final idReady = id.isNotEmpty &&
-                              id != translate('Generating ...');
-                          final showPassword = !stopped.value &&
-                              model.approveMode != 'click' &&
-                              model.verificationMethod != kUsePermanentPassword;
-                          final password = model.serverPasswd.text;
-                          return Column(
+      child: ClipRRect(
+        borderRadius: const BorderRadius.vertical(bottom: _corner),
+        child: Material(
+          color: _background,
+          child: Container(
+            foregroundDecoration: const BoxDecoration(
+              borderRadius: BorderRadius.vertical(bottom: _corner),
+              border: Border.fromBorderSide(BorderSide(color: _frame)),
+            ),
+            child: Column(
+              children: [
+                Expanded(
+                  child: LayoutBuilder(builder: (context, constraints) {
+                    // The normal panel fits without scrolling. Keep the
+                    // existing security/error content reachable if it expands.
+                    return ScrollConfiguration(
+                      behavior: ScrollConfiguration.of(context)
+                          .copyWith(scrollbars: false),
+                      child: SingleChildScrollView(
+                        child: ConstrainedBox(
+                          constraints: BoxConstraints(
+                              minHeight: constraints.maxHeight),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            mainAxisAlignment: MainAxisAlignment.center,
                             children: [
-                              _CredentialCard(
-                                label: 'Seu ID',
-                                value: idReady ? id : 'Gerando...',
-                                action: 'Copiar',
-                                icon: Icons.copy_outlined,
-                                onTap: idReady ? () async {
-                                  await Clipboard.setData(
-                                      ClipboardData(text: model.serverId.text));
-                                  showToast(translate('Copied'));
-                                } : null,
-                              ),
-                              const SizedBox(height: 13),
-                              _CredentialCard(
-                                label: 'Senha de uso único',
-                                value: showPassword
-                                    ? (password == translate('Generating ...')
-                                        ? 'Gerando...' : password)
-                                    : '—',
-                                action: 'Gerar nova',
-                                icon: Icons.refresh_rounded,
-                                onTap: showPassword
-                                    ? () { bind.mainUpdateTemporaryPassword(); }
-                                    : null,
+                              const _Brand(),
+                              Padding(
+                                padding: const EdgeInsets.symmetric(horizontal: 17),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                                  children: [
+                                    securityWarning,
+                                    if (systemError.isNotEmpty)
+                                      Padding(
+                                        padding: const EdgeInsets.only(bottom: 10),
+                                        child: Text(systemError,
+                                            style: const TextStyle(
+                                                color: Color(0xFFF87171))),
+                                      ),
+                                    AnimatedBuilder(
+                                      animation: model,
+                                      builder: (context, _) => Obx(() {
+                                        final id = model.serverId.text;
+                                        final idReady = id.isNotEmpty &&
+                                            id != translate('Generating ...');
+                                        final showPassword = !stopped.value &&
+                                            model.approveMode != 'click' &&
+                                            model.verificationMethod !=
+                                                kUsePermanentPassword;
+                                        final password = model.serverPasswd.text;
+                                        return Column(
+                                          children: [
+                                            _CredentialCard(
+                                              label: 'Seu ID',
+                                              value: idReady ? id : 'Gerando...',
+                                              action: 'Copiar ID',
+                                              leadingIcon: Icons.desktop_windows_outlined,
+                                              actionIcon: Icons.copy_outlined,
+                                              onTap: idReady ? () async {
+                                                await Clipboard.setData(ClipboardData(
+                                                    text: model.serverId.text));
+                                                showToast(translate('Copied'));
+                                              } : null,
+                                            ),
+                                            const SizedBox(height: 10),
+                                            _CredentialCard(
+                                              label: 'Senha de uso único',
+                                              value: showPassword
+                                                  ? (password == translate('Generating ...')
+                                                      ? 'Gerando...' : password)
+                                                  : '—',
+                                              action: 'Gerar nova senha',
+                                              leadingIcon: Icons.vpn_key_outlined,
+                                              actionIcon: Icons.refresh_rounded,
+                                              onTap: showPassword
+                                                  ? () { bind.mainUpdateTemporaryPassword(); }
+                                                  : null,
+                                            ),
+                                          ],
+                                        );
+                                      }),
+                                    ),
+                                    const SizedBox(height: 19),
+                                    const Center(child: _ExitButton()),
+                                    const SizedBox(height: 9),
+                                    const Text(
+                                      'Desenvolvido por M R AUTOMACAO DE PIABETA LTDA',
+                                      textAlign: TextAlign.center,
+                                      style: TextStyle(
+                                        color: _secondary,
+                                        fontSize: 10,
+                                        fontWeight: FontWeight.w400,
+                                        height: 1.25,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 10),
+                                  ],
+                                ),
                               ),
                             ],
-                          );
-                        }),
-                      ),
-                      SizedBox(height: h * .09),
-                      Center(
-                        child: SizedBox(
-                          width: 160,
-                          height: 42,
-                          child: OutlinedButton(
-                            onPressed: _quitClient,
-                            style: OutlinedButton.styleFrom(
-                              foregroundColor: _white,
-                              side: const BorderSide(
-                                  color: Color(0xFFBCCBF9), width: 1.4),
-                              shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(10)),
-                            ),
-                            child: const Text('Sair',
-                                style: TextStyle(
-                                    fontSize: 17, fontWeight: FontWeight.w700)),
                           ),
                         ),
                       ),
-                      const SizedBox(height: 12),
-                    ],
+                    );
+                  }),
+                ),
+                Container(
+                  constraints: const BoxConstraints(minHeight: 35),
+                  padding: const EdgeInsets.symmetric(horizontal: 17, vertical: 7),
+                  decoration: const BoxDecoration(
+                    color: _header,
+                    border: Border(top: BorderSide(color: _border)),
                   ),
-                );
-              }),
+                  child: status,
+                ),
+              ],
             ),
-            Container(
-              constraints: const BoxConstraints(minHeight: 45),
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-              decoration: const BoxDecoration(
-                border: Border(top: BorderSide(color: _border)),
-              ),
-              child: Row(
-                children: [
-                  Expanded(child: status),
-                  const SizedBox(width: 8),
-                  const Text('v0.2.0-dev',
-                      style: TextStyle(color: _white, fontSize: 12)),
-                ],
-              ),
-            ),
-          ],
+          ),
         ),
       ),
     );
@@ -212,26 +241,56 @@ class MrClientPanel extends StatelessWidget {
 
 class _Brand extends StatelessWidget {
   const _Brand();
+
   @override
   Widget build(BuildContext context) {
-    return Center(
-      child: FittedBox(
-        fit: BoxFit.scaleDown,
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const MrDeskBrandIcon(size: 76),
-            const SizedBox(width: 12),
-            Container(width: 1.4, height: 47, color: _blue),
-            const SizedBox(width: 12),
-            const Text('MRDesk',
-                style: TextStyle(color: _white, fontSize: 24,
-                    fontWeight: FontWeight.w700, letterSpacing: -.4)),
-          ],
-        ),
+    return SizedBox(
+      height: 120,
+      width: double.infinity,
+      child: Stack(
+        alignment: Alignment.topCenter,
+        children: [
+          const Positioned.fill(child: CustomPaint(painter: _BlueWavePainter())),
+          const Positioned(top: 7, child: MrDeskBrandIcon(size: 86)),
+        ],
       ),
     );
   }
+}
+
+class _BlueWavePainter extends CustomPainter {
+  const _BlueWavePainter();
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final w = size.width;
+    final h = size.height;
+    final wave = Path()
+      ..moveTo(0, h * .78)
+      ..cubicTo(w * .22, h * .50, w * .32, h * .92, w * .52, h * .90)
+      ..cubicTo(w * .72, h * .88, w * .82, h * .62, w, h * .58);
+    final shader = const LinearGradient(
+      colors: [
+        Color(0x001755EF),
+        Color(0xFF0755F5),
+        Color(0xFF4BAEFF),
+        Color(0xFF0755F5),
+        Color(0x001755EF),
+      ],
+    ).createShader(Rect.fromLTWH(0, 0, w, h));
+    canvas.drawPath(wave, Paint()
+      ..shader = shader
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 5
+      ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 7));
+    canvas.drawPath(wave, Paint()
+      ..shader = shader
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.2);
+  }
+
+  @override
+  bool shouldRepaint(covariant _BlueWavePainter oldDelegate) => false;
 }
 
 class _CredentialCard extends StatelessWidget {
@@ -239,84 +298,126 @@ class _CredentialCard extends StatelessWidget {
     required this.label,
     required this.value,
     required this.action,
-    required this.icon,
+    required this.leadingIcon,
+    required this.actionIcon,
     required this.onTap,
   });
   final String label, value, action;
-  final IconData icon;
+  final IconData leadingIcon, actionIcon;
   final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
     return Container(
-      height: 91,
+      height: 65,
       decoration: BoxDecoration(
         color: _card,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: _border, width: 1.2),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: _border),
       ),
-      padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 11),
+      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
       child: Row(
         children: [
-          Container(
-            width: 4, height: 57,
-            decoration: BoxDecoration(
-                color: _blue, borderRadius: BorderRadius.circular(3)),
-          ),
-          const SizedBox(width: 14),
+          Icon(leadingIcon, size: 26, color: _accent),
+          const SizedBox(width: 10),
+          Container(width: 1, height: 34, color: _border),
+          const SizedBox(width: 10),
           Expanded(
             child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                FittedBox(
-                  fit: BoxFit.scaleDown,
-                  alignment: Alignment.centerLeft,
-                  child: Text(label, style: const TextStyle(
-                      color: _white, fontSize: 15, fontWeight: FontWeight.w600)),
-                ),
-                const SizedBox(height: 6),
                 Expanded(
-                  child: Align(
+                  flex: 2,
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
                     alignment: Alignment.centerLeft,
-                    child: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      alignment: Alignment.centerLeft,
-                      child: Text(value,
-                          maxLines: 1,
-                          softWrap: false,
-                          style: const TextStyle(
-                              color: _white, fontSize: 32,
-                              fontWeight: FontWeight.w700)),
-                    ),
+                    child: Text(label, style: const TextStyle(
+                        color: _secondary, fontSize: 12,
+                        fontWeight: FontWeight.w400)),
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Expanded(
+                  flex: 3,
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerLeft,
+                    child: Text(value,
+                        maxLines: 1,
+                        softWrap: false,
+                        style: const TextStyle(
+                            color: _white, fontSize: 22,
+                            fontWeight: FontWeight.w500)),
                   ),
                 ),
               ],
             ),
           ),
-          const SizedBox(width: 10),
-          Container(width: 1, height: 48, color: _border),
-          SizedBox(
-            width: 72,
-            child: Tooltip(
-              message: action,
-              child: InkWell(
-                borderRadius: BorderRadius.circular(6),
-                onTap: onTap,
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Icon(icon, size: 26,
-                        color: onTap == null ? _border : _blue),
-                    const SizedBox(height: 5),
-                    Text(action, style: TextStyle(fontSize: 12,
-                        color: onTap == null ? _border : _white)),
-                  ],
-                ),
-              ),
+          const SizedBox(width: 9),
+          DecoratedBox(
+            decoration: BoxDecoration(
+              color: const Color(0xFF1B2B43),
+              borderRadius: BorderRadius.circular(9),
+            ),
+            child: MrDeskIconButton(
+              tooltip: action,
+              constraints: const BoxConstraints.tightFor(width: 36, height: 36),
+              padding: EdgeInsets.zero,
+              color: _accent,
+              disabledColor: _secondary,
+              hoverColor: const Color(0xFF293F60),
+              icon: Icon(actionIcon, size: 23),
+              onPressed: onTap,
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _ExitButton extends StatelessWidget {
+  const _ExitButton();
+
+  @override
+  Widget build(BuildContext context) {
+    final shape = RoundedRectangleBorder(borderRadius: BorderRadius.circular(12));
+    return SizedBox(
+      width: 188,
+      height: 39,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          gradient: const LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [Color(0xFF147BF9), _blue],
+          ),
+          border: Border.all(color: const Color(0xFF3898F6)),
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: TextButton(
+          onPressed: _quitClient,
+          style: TextButton.styleFrom(
+            foregroundColor: _white,
+            padding: EdgeInsets.zero,
+            shape: shape,
+          ).copyWith(
+            overlayColor: MaterialStateProperty.resolveWith((states) {
+              if (states.contains(MaterialState.pressed)) {
+                return const Color(0x33000000);
+              }
+              if (states.contains(MaterialState.focused)) {
+                return const Color(0x40FFFFFF);
+              }
+              if (states.contains(MaterialState.hovered)) {
+                return const Color(0x20FFFFFF);
+              }
+              return Colors.transparent;
+            }),
+          ),
+          child: const Text('Sair',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500)),
+        ),
       ),
     );
   }
