@@ -4,8 +4,16 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:flutter_hbb/native/win32.dart'
+    if (dart.library.html) 'package:flutter_hbb/web/win32.dart';
 
 const _technicianLayout = bool.fromEnvironment('MR_TECHNICIAN_PREVIEW');
+
+// The native download guard independently requires an ordinary user token.
+bool mrDeskAllowsPreDownload(bool? elevated) => elevated == false;
+
+bool _canPreDownload() =>
+    isWindows && mrDeskAllowsPreDownload(currentWindowsProcessElevated_());
 
 class MrDeskUpdateResult {
   const MrDeskUpdateResult(this.status, this.current, this.latest);
@@ -177,6 +185,7 @@ class _UpdateHandoffDialogState extends State<_UpdateHandoffDialog> {
 Future<void> showMrDeskUpdateDetails(BuildContext context,
     MrDeskUpdateResult result, {bool downloadVerified = false, bool downloadPending = false}) {
   final readiness = result.status == 'available' ? _workerReadiness() : null;
+  final canPreDownload = _canPreDownload();
   return showDialog<void>(
     context: context,
     builder: (dialogContext) => AlertDialog(
@@ -243,7 +252,7 @@ Future<void> showMrDeskUpdateDetails(BuildContext context,
               child: const Text('Atualizar agora'),
             ),
           ),
-        if (result.status == 'available' && !downloadVerified)
+        if (canPreDownload && result.status == 'available' && !downloadVerified)
           OutlinedButton(
             onPressed: () {
               Navigator.of(dialogContext).pop();
@@ -350,6 +359,10 @@ class _MrDeskUpdateNoticeState extends State<MrDeskUpdateNotice> {
           const ['preparing', 'downloading', 'paused', 'paused_network',
             'verifying', 'authenticode', 'verified'].contains(_downloadPhase)) return;
       _downloadPoll?.cancel();
+      if (!_canPreDownload()) {
+        setState(() { _available = result; _jobId = null; _downloadPhase = ''; });
+        return;
+      }
       setState(() { _available = result; _jobId = null; _downloadPhase = 'preparing'; });
       final raw = await bind.mainGetCommon(key: 'mrdesk-update-download-auto:' + result.latest);
       if (!mounted) return;
@@ -442,12 +455,17 @@ class _MrDeskUpdateNoticeState extends State<MrDeskUpdateNotice> {
 
 
 Future<void> showMrDeskDownload(BuildContext context, String version,
-    {String current = ''}) =>
-    showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => _MrDeskDownloadDialog(version: version, current: current),
-    );
+    {String current = ''}) {
+  if (!_canPreDownload()) {
+    return showMrDeskUpdateDetails(context,
+        MrDeskUpdateResult('available', current, version));
+  }
+  return showDialog<void>(
+    context: context,
+    barrierDismissible: false,
+    builder: (_) => _MrDeskDownloadDialog(version: version, current: current),
+  );
+}
 
 class _MrDeskDownloadDialog extends StatefulWidget {
   const _MrDeskDownloadDialog({required this.version, required this.current});
