@@ -140,8 +140,8 @@ bool version_arg(const wchar_t* value) {
     return parts[0] != 0 || parts[1] != 0 || parts[2] != 0;
 }
 
-// Restrict relaunch to the ordinary interactive shell in the same Windows
-// session. Never use the elevated Worker's token or arbitrary caller PID.
+// The normal UAC path requires a non-elevated interactive token.
+// Never use the elevated Worker's token or an arbitrary caller PID.
 bool ordinary_token(HANDLE token) {
     TOKEN_ELEVATION elevation = {};
     DWORD bytes = 0;
@@ -168,6 +168,87 @@ bool ordinary_token(HANDLE token) {
     return IsValidSid(sid) && !IsWellKnownSid(sid, WinLocalSystemSid) &&
         !IsWellKnownSid(sid, WinLocalServiceSid) && !IsWellKnownSid(sid, WinNetworkServiceSid);
 }
+// With Admin Approval Mode disabled, an interactive administrator can already
+// have a full, unlinked token. This is NOT an elevation path. Require explicit
+// system policy, actual token properties, and a matching Explorer logon.
+constexpr bool accepts_existing_admin(DWORD enable_lua, TOKEN_ELEVATION_TYPE type,
+    bool elevated, DWORD integrity, bool admin_member, bool interactive) {
+    return enable_lua == 0 && type == TokenElevationTypeDefault && elevated &&
+        integrity == SECURITY_MANDATORY_HIGH_RID && admin_member && interactive;
+}
+
+static_assert(accepts_existing_admin(0, TokenElevationTypeDefault, true,
+    SECURITY_MANDATORY_HIGH_RID, true, true), "existing unlinked interactive admin");
+static_assert(!accepts_existing_admin(1, TokenElevationTypeDefault, true,
+    SECURITY_MANDATORY_HIGH_RID, true, true) &&
+    !accepts_existing_admin(0, TokenElevationTypeFull, true,
+    SECURITY_MANDATORY_HIGH_RID, true, true), "UAC on or split token denied");
+static_assert(!accepts_existing_admin(0, TokenElevationTypeDefault, false,
+    SECURITY_MANDATORY_HIGH_RID, true, true) &&
+    !accepts_existing_admin(0, TokenElevationTypeDefault, true,
+    SECURITY_MANDATORY_MEDIUM_RID, true, true) &&
+    !accepts_existing_admin(0, TokenElevationTypeDefault, true,
+    SECURITY_MANDATORY_HIGH_RID, false, true) &&
+    !accepts_existing_admin(0, TokenElevationTypeDefault, true,
+    SECURITY_MANDATORY_HIGH_RID, true, false) &&
+    !accepts_existing_admin(0, TokenElevationTypeDefault, true,
+    SECURITY_MANDATORY_SYSTEM_RID, true, true), "non-admin, noninteractive or wrong integrity denied");
+
+bool existing_admin_token(HANDLE token) {
+    DWORD enable_lua = 1, bytes = sizeof(enable_lua);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE,
+        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+        L"EnableLUA", RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, nullptr,
+        &enable_lua, &bytes) != ERROR_SUCCESS || bytes != sizeof(enable_lua) ||
+        enable_lua != 0) return false;
+
+    TOKEN_ELEVATION_TYPE type = TokenElevationTypeLimited;
+    TOKEN_ELEVATION elevation = {};
+    if (!GetTokenInformation(token, TokenElevationType, &type, sizeof(type), &bytes) ||
+        !GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &bytes))
+        return false;
+    alignas(TOKEN_MANDATORY_LABEL) BYTE integrity[
+        sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE] = {};
+    if (!GetTokenInformation(token, TokenIntegrityLevel, integrity, sizeof(integrity), &bytes))
+        return false;
+    PSID sid = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(integrity)->Label.Sid;
+    if (!IsValidSid(sid) || !*GetSidSubAuthorityCount(sid)) return false;
+    const DWORD rid = *GetSidSubAuthority(sid, *GetSidSubAuthorityCount(sid)-1);
+
+    if (GetTokenInformation(token, TokenGroups, nullptr, 0, &bytes) ||
+        GetLastError() != ERROR_INSUFFICIENT_BUFFER || !bytes || bytes > 65536)
+        return false;
+    std::vector<BYTE> storage(bytes);
+    if (!GetTokenInformation(token, TokenGroups, storage.data(), bytes, &bytes)) return false;
+    auto* groups = reinterpret_cast<TOKEN_GROUPS*>(storage.data());
+    bool admin_member = false, interactive = false;
+    for (DWORD i = 0; i < groups->GroupCount; ++i) {
+        const auto& group = groups->Groups[i];
+        if (!IsValidSid(group.Sid)) return false;
+        if (!(group.Attributes & SE_GROUP_ENABLED) ||
+            (group.Attributes & SE_GROUP_USE_FOR_DENY_ONLY)) continue;
+        if (IsWellKnownSid(group.Sid, WinBuiltinAdministratorsSid)) admin_member = true;
+        if (IsWellKnownSid(group.Sid, WinInteractiveSid)) interactive = true;
+    }
+    if (!accepts_existing_admin(enable_lua, type, elevation.TokenIsElevated != 0,
+        rid, admin_member, interactive)) return false;
+
+    alignas(TOKEN_USER) BYTE user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE] = {};
+    if (!GetTokenInformation(token, TokenUser, user, sizeof(user), &bytes)) return false;
+    sid = reinterpret_cast<TOKEN_USER*>(user)->User.Sid;
+    return IsValidSid(sid) && !IsWellKnownSid(sid, WinLocalSystemSid) &&
+        !IsWellKnownSid(sid, WinLocalServiceSid) && !IsWellKnownSid(sid, WinNetworkServiceSid) &&
+        !IsWellKnownSid(sid, WinAnonymousSid);
+}
+
+enum class ShellContext { rejected, ordinary, existing_admin };
+
+ShellContext shell_context(HANDLE token) {
+    if (ordinary_token(token)) return ShellContext::ordinary;
+    if (existing_admin_token(token)) return ShellContext::existing_admin;
+    return ShellContext::rejected;
+}
+
 bool same_interactive_identity(HANDLE a, HANDLE b) {
     alignas(TOKEN_USER) BYTE ua[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE] = {},
         ub[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE] = {};
@@ -185,6 +266,12 @@ bool same_interactive_identity(HANDLE a, HANDLE b) {
         ta.AuthenticationId.HighPart == tb.AuthenticationId.HighPart &&
         ta.AuthenticationId.LowPart == tb.AuthenticationId.LowPart;
 }
+bool same_shell_context(HANDLE a, HANDLE b) {
+    const auto mode = shell_context(a);
+    return mode != ShellContext::rejected && shell_context(b) == mode &&
+        same_interactive_identity(a, b);
+}
+
 bool shell_token(Handle& token, DWORD access) {
     DWORD pid = 0, shell_session = 0, our_session = 0;
     HWND shell = GetShellWindow();
@@ -201,7 +288,8 @@ bool shell_token(Handle& token, DWORD access) {
     if (!count || count >= MAX_PATH ||
         !QueryFullProcessImageNameW(process.h, 0, image, &length) ||
         _wcsicmp(image, (std::wstring(windows)+L"\\explorer.exe").c_str()) != 0 ||
-        !OpenProcessToken(process.h, access, &token.h) || !ordinary_token(token.h))
+        !OpenProcessToken(process.h, access, &token.h) ||
+        shell_context(token.h) == ShellContext::rejected)
         return false;
     DWORD session = 0, bytes = 0;
     DWORD current_pid = 0;
@@ -209,11 +297,14 @@ bool shell_token(Handle& token, DWORD access) {
         session == our_session && GetWindowThreadProcessId(GetShellWindow(), &current_pid) &&
         current_pid == pid && WaitForSingleObject(process.h, 0) == WAIT_TIMEOUT;
 }
-bool origin_is_shell_user() {
+ShellContext origin_shell_context() {
     Handle own, shell;
-    return OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &own.h) &&
-        ordinary_token(own.h) && shell_token(shell, TOKEN_QUERY) &&
-        same_interactive_identity(own.h, shell.h);
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &own.h))
+        return ShellContext::rejected;
+    const auto mode = shell_context(own.h);
+    return mode != ShellContext::rejected && shell_token(shell, TOKEN_QUERY) &&
+        shell_context(shell.h) == mode && same_interactive_identity(own.h, shell.h)
+        ? mode : ShellContext::rejected;
 }
 
 struct WorkerFiles {
@@ -261,19 +352,42 @@ extern "C" int mrdesk_worker_ui_probe(const unsigned char* expected_signer) {
     return open_signed_worker(expected_signer, files) ? 0 : 3;
 }
 
-// Returns zero and a real process handle only on successful UAC launch.
+// Returns zero and a real process handle only on successful launch.
 // The caller must keep the handle for the worker result; no process-name lookup.
 // 2 = cancelled, 1 = refused/unknown. No installation permission is conveyed.
 extern "C" int mrdesk_elevate_worker(const wchar_t* version,
     const unsigned char* expected_signer, HANDLE* process) {
     if (!process) return 1;
     *process = nullptr;
-    if (!version_arg(version) || !expected_signer || !origin_is_shell_user()) return 3;
+    if (!version_arg(version) || !expected_signer) return 3;
+    const auto origin = origin_shell_context();
+    if (origin == ShellContext::rejected) return 3;
     WorkerFiles files;
     if (!open_signed_worker(expected_signer, files)) return 4;
     // Only a canonical numeric version crosses the privilege boundary.
     // The eventual worker must independently fetch/verify the signed release.
     const std::wstring args = std::wstring(L"--mrdesk-ui-version ") + version;
+    if (origin == ShellContext::existing_admin) {
+        // No additional privilege or alternate token: the fixed, verified
+        // worker inherits the already administrative interactive caller.
+        // Recheck after the potentially slow signature validation.
+        if (origin_shell_context() != ShellContext::existing_admin) return 3;
+        std::wstring command = L"\"" + files.exe + L"\" " + args;
+        STARTUPINFOW startup = {};
+        startup.cb = sizeof(startup);
+        startup.dwFlags = STARTF_USESHOWWINDOW;
+        startup.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION child = {};
+        if (!CreateProcessW(files.exe.c_str(), &command[0], nullptr, nullptr,
+                FALSE, CREATE_NO_WINDOW, nullptr, files.dir.c_str(),
+                &startup, &child)) {
+            const DWORD error = GetLastError();
+            return error && error <= 0x7fffffffUL ? -static_cast<int>(error) : 5;
+        }
+        CloseHandle(child.hThread);
+        *process = child.hProcess;
+        return 0;
+    }
     SHELLEXECUTEINFOW launch = {};
     launch.cbSize = sizeof(launch);
     launch.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
@@ -729,6 +843,20 @@ extern "C" int mrdesk_worker_transaction_lab();
 extern "C" int mrdesk_gate_query_ui_ready(DWORD);
 extern "C" int mrdesk_gate_query_participant(DWORD);
 
+namespace {
+// Preserve the original ordinary-shell path, including credential elevation
+// under UAC. In the disabled-policy case the worker must already be running
+// in the very same administrative interactive logon as the shell.
+bool reopen_context_allowed(HANDLE token) {
+    const auto mode = shell_context(token);
+    if (mode == ShellContext::ordinary) return true;
+    if (mode != ShellContext::existing_admin) return false;
+    Handle own;
+    return OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &own.h) &&
+        same_shell_context(token, own.h);
+}
+}
+
 // Capture before closing any UI. No token handle or account name comes from
 // the caller. The shell must still have the same logon identity at relaunch.
 extern "C" int mrdesk_worker_capture_reopen_token(HANDLE* output) {
@@ -737,7 +865,7 @@ extern "C" int mrdesk_worker_capture_reopen_token(HANDLE* output) {
     if (mrdesk_worker_transaction_lab() != 1) return 1;
     // Identity observation only; no right to assign or duplicate this token.
     Handle shell;
-    if (!shell_token(shell, TOKEN_QUERY)) return 2;
+    if (!shell_token(shell, TOKEN_QUERY) || !reopen_context_allowed(shell.h)) return 2;
     *output = shell.h;
     shell.h = INVALID_HANDLE_VALUE;
     return 0;
@@ -809,10 +937,10 @@ HRESULT request_shell_open(HANDLE token, const std::wstring& exe,
     VARIANT show = {};
     show.vt = VT_I4;
     show.lVal = SW_SHOWNORMAL;
-    // Recheck the ordinary shell identity immediately before the request.
+    // Recheck the original shell identity and token mode before the request.
     Handle current;
     DWORD current_pid = 0;
-    if (!shell_token(current, TOKEN_QUERY) || !same_interactive_identity(token, current.h) ||
+    if (!shell_token(current, TOKEN_QUERY) || !same_shell_context(token, current.h) ||
         !GetWindowThreadProcessId(GetShellWindow(), &current_pid) || current_pid != desktop_pid)
         return E_ACCESSDENIED;
     GetSystemTimeAsFileTime(&not_before);
@@ -847,7 +975,7 @@ BOOL CALLBACK find_reopened_window(HWND hwnd, LPARAM param) {
         !QueryFullProcessImageNameW(process.h, 0, image, &length) ||
         _wcsicmp(image, state->exe->c_str()) != 0 ||
         !OpenProcessToken(process.h, TOKEN_QUERY, &actual.h) ||
-        !ordinary_token(actual.h) || !same_interactive_identity(state->token, actual.h))
+        !same_shell_context(state->token, actual.h))
         return TRUE;
     DWORD current_pid = 0;
     if (mrdesk_gate_query_participant(pid) == 0 && mrdesk_gate_query_ui_ready(pid) == 0 &&
@@ -861,12 +989,12 @@ BOOL CALLBACK find_reopened_window(HWND hwnd, LPARAM param) {
 }
 
 // Caller retains the authenticated installed payload tree and releases its
-// Gate before this presentation-only action. No elevated fallback.
+// Gate before this presentation-only action. No fallback to the Worker's token.
 extern "C" int mrdesk_worker_reopen(HANDLE token) {
     if (mrdesk_worker_transaction_lab() != 1 || !token || token == INVALID_HANDLE_VALUE ||
-        !ordinary_token(token)) return 1;
+        !reopen_context_allowed(token)) return 1;
     Handle shell;
-    if (!shell_token(shell, TOKEN_QUERY) || !same_interactive_identity(token, shell.h)) return 2;
+    if (!shell_token(shell, TOKEN_QUERY) || !same_shell_context(token, shell.h)) return 2;
     wchar_t root[MAX_PATH] = {};
     if (FAILED(SHGetFolderPathW(nullptr, CSIDL_PROGRAM_FILES, nullptr,
         SHGFP_TYPE_CURRENT, root))) return 3;
@@ -883,7 +1011,7 @@ extern "C" int mrdesk_worker_reopen(HANDLE token) {
     do {
         Handle current;
         if (!shell_token(current, TOKEN_QUERY) ||
-            !same_interactive_identity(token, current.h)) return 2;
+            !same_shell_context(token, current.h)) return 2;
         VisibleWindow visible{token, &exe, not_before, false};
         EnumWindows(find_reopened_window, reinterpret_cast<LPARAM>(&visible));
         if (visible.found) return 0;
