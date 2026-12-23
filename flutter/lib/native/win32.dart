@@ -39,3 +39,36 @@ Pointer<win32.OSVERSIONINFOEX> _getOSVERSIONINFOEXPointer() {
     ..wReserved = 0;
   return pointer;
 }
+
+/// Queries the current process token without requesting additional privileges.
+/// Returns null when the token cannot be queried.
+bool? currentWindowsProcessElevated_() {
+  try {
+    return using<bool?>((arena) {
+      final token = arena<IntPtr>();
+      if (win32.OpenProcessToken(win32.GetCurrentProcess(),
+              win32.TOKEN_ACCESS_MASK.TOKEN_QUERY, token) == 0) {
+        return null;
+      }
+      try {
+        // TOKEN_ELEVATION consists of a single DWORD (TokenIsElevated).
+        final elevation = arena<Uint32>();
+        final size = arena<Uint32>();
+        if (win32.GetTokenInformation(
+                token.value,
+                win32.TOKEN_INFORMATION_CLASS.TokenElevation,
+                elevation,
+                sizeOf<Uint32>(),
+                size) == 0 ||
+            size.value != sizeOf<Uint32>()) {
+          return null;
+        }
+        return elevation.value != 0;
+      } finally {
+        win32.CloseHandle(token.value);
+      }
+    });
+  } catch (_) {
+    return null;
+  }
+}
