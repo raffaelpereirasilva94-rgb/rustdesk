@@ -3,9 +3,11 @@
 param(
     [Parameter(Mandatory=$true)][ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version,
     [Parameter(Mandatory=$true)][ValidatePattern('^[a-f0-9]{40}$')][string]$Commit,
-    [ValidateSet('Plan','InstallerPreview','Preview','Prepare','Publish')][string]$Mode = 'Plan'
+    [ValidateSet('Plan','InstallerPreview','Preview','Prepare','Publish')][string]$Mode = 'Plan',
+    [ValidatePattern('^[a-f0-9]{40}/InstallerPreview-[a-f0-9]{32}$')][string]$ResumeInstallerPreview
 )
 $ErrorActionPreference = 'Stop'
+if ($ResumeInstallerPreview -and $Mode -cne 'InstallerPreview') { throw 'Resume e restrito a InstallerPreview.' }
 $Root = 'D:\MRDesk-Build'
 $Repo = Join-Path $Root 'rustdesk'
 $Repository = 'raffaelpereirasilva94-rgb/rustdesk'
@@ -296,14 +298,16 @@ try {
         # Package-only lab mode of the existing pipeline, deliberately outside
         # the Release checkpoints. It cannot create a manifest or publish.
         if ($Version -cne '0.4.3' -or $Commit -ceq $BootstrapBase -or (Latest).tag_name -cne 'v0.4.3') { throw 'InstallerPreview exige a V043 publicada e commit de empacotamento distinto.' }
-        # Packaging needs NuGet, not the Rust/Flutter build environment.
-        $nugetDir = Join-Path $Root 'nuget'
-        $nugetExe = Join-Path $nugetDir 'nuget.exe'
-        if (-not (Test-Path -LiteralPath $nugetExe -PathType Leaf)) { throw "NuGet ausente no diretorio aprovado: $nugetExe" }
-        $env:Path = "$nugetDir;$env:Path"
-        $resolvedNuget = Get-Command nuget.exe -CommandType Application -ErrorAction Stop
-        if ($resolvedNuget.Source -ine $nugetExe) { throw 'NuGet resolvido fora do diretorio aprovado.' }
-        Write-Host "PACKAGING_NUGET=$nugetExe"
+        if (-not $ResumeInstallerPreview) {
+            # Packaging needs NuGet, not the Rust/Flutter build environment.
+            $nugetDir = Join-Path $Root 'nuget'
+            $nugetExe = Join-Path $nugetDir 'nuget.exe'
+            if (-not (Test-Path -LiteralPath $nugetExe -PathType Leaf)) { throw "NuGet ausente no diretorio aprovado: $nugetExe" }
+            $env:Path = "$nugetDir;$env:Path"
+            $resolvedNuget = Get-Command nuget.exe -CommandType Application -ErrorAction Stop
+            if ($resolvedNuget.Source -ine $nugetExe) { throw 'NuGet resolvido fora do diretorio aprovado.' }
+            Write-Host "PACKAGING_NUGET=$nugetExe"
+        }
         AssertHash $CertFile $Pin
         AssertHash $BootstrapGateTool $BootstrapGateHash
         $original = & {
@@ -322,20 +326,47 @@ try {
         AssertHash $original.SignedWorker (Hash (Join-Path $original.Audit 'Updater\MRDesk-UpdateWorker.exe'))
         & python $Verifier $original.Msi $original.Audit '0.4.3'; CheckExit 'Auditoria do MSI Stable original'
         if ((Inventory $original.Audit).Count -ne 111) { throw 'Payload original divergente.' }
-        $attempt = Join-Path $Job "InstallerPreview-$([guid]::NewGuid().ToString('N'))"
-        New-Item -ItemType Directory -Path $attempt | Out-Null
-        $app = Join-Path $attempt 'Input'
-        CopyTree $original.Input $app
-        $out = Join-Path $attempt 'Unsigned'
-        $stdout = Join-Path $attempt 'wix-stdout.log'
-        $stderr = Join-Path $attempt 'wix-stderr.log'
-        WithTrust {
-            AssertSignature $original.Msi
-            AssertSignature $original.SignedWorker
-            AssertSignature $BootstrapGateTool
-            $argsList=@('-NoProfile','-ExecutionPolicy','RemoteSigned','-File',('"' + $Packager + '"'),'-Role','technician','-App',('"' + $app + '"'),'-Output',('"' + $out + '"'),'-ProductionWorker',('"' + $original.SignedWorker + '"'),'-CompiledSourceCommit',$BootstrapBase,'-ProductionBootstrapGateTool',('"' + $BootstrapGateTool + '"'))
-            $p=Start-Process -FilePath "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $argsList -NoNewWindow -Wait -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
-            if ($p.ExitCode -ne 0) { throw "Empacotamento falhou; logs: $attempt" }
+        $packagingCommit = $Commit
+        if ($ResumeInstallerPreview) {
+            $parts = $ResumeInstallerPreview.Split('/')
+            $packagingCommit = $parts[0]
+            git merge-base --is-ancestor $packagingCommit $Commit; CheckExit 'Ancestral da previa'
+            $changes = @(git diff --name-only $packagingCommit $Commit); CheckExit 'Escopo da retomada'
+            if (@($changes | Where-Object { $_ -cne 'res/mrdesk/release-stable.ps1' }).Count) { throw 'Empacotador ou fonte alterados desde a previa; nao retomar.' }
+            $oldJob = Join-Path $Root "Pipeline\0.4.3-$packagingCommit"
+            foreach ($dir in @($oldJob,(Join-Path $oldJob $parts[1]))) {
+                $item = Get-Item -LiteralPath $dir -Force
+                if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Diretorio de retomada invalido.' }
+            }
+            $attempt = Join-Path $oldJob $parts[1]
+            $null = Inventory $attempt
+            if (Test-Path -LiteralPath (Join-Path $attempt 'Signed')) { throw 'Ja existe uma tentativa de assinatura; preservar e investigar.' }
+            $app = Join-Path $attempt 'Input'
+            $out = Join-Path $attempt 'Unsigned'
+            $stdout = Join-Path $attempt 'wix-stdout.log'
+            $stderr = Join-Path $attempt 'wix-stderr.log'
+            WithTrust {
+                AssertSignature $original.Msi
+                AssertSignature $original.SignedWorker
+                AssertSignature $BootstrapGateTool
+            }
+            Write-Host 'INSTALLER_PREVIEW_RESUMED=True; NO_COMPILATION=True'
+        } else {
+            $attempt = Join-Path $Job "InstallerPreview-$([guid]::NewGuid().ToString('N'))"
+            New-Item -ItemType Directory -Path $attempt | Out-Null
+            $app = Join-Path $attempt 'Input'
+            CopyTree $original.Input $app
+            $out = Join-Path $attempt 'Unsigned'
+            $stdout = Join-Path $attempt 'wix-stdout.log'
+            $stderr = Join-Path $attempt 'wix-stderr.log'
+            WithTrust {
+                AssertSignature $original.Msi
+                AssertSignature $original.SignedWorker
+                AssertSignature $BootstrapGateTool
+                $argsList=@('-NoProfile','-ExecutionPolicy','RemoteSigned','-File',('"' + $Packager + '"'),'-Role','technician','-App',('"' + $app + '"'),'-Output',('"' + $out + '"'),'-ProductionWorker',('"' + $original.SignedWorker + '"'),'-CompiledSourceCommit',$BootstrapBase,'-ProductionBootstrapGateTool',('"' + $BootstrapGateTool + '"'))
+                $p=Start-Process -FilePath "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $argsList -NoNewWindow -Wait -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+                if ($p.ExitCode -ne 0) { throw "Empacotamento falhou; logs: $attempt" }
+            }
         }
         CompareInventory (Inventory $original.Input) $app
         $warnings=@(Get-Content $stdout,$stderr | ForEach-Object {$_.Trim()} | Where-Object {$_ -match '(?i)\bwarning\s+[A-Z]+\d+:'} | Sort-Object -Unique)
@@ -343,6 +374,13 @@ try {
         $known=@('fil2_2NF5rmNp0aPLiaxxX.hZTmkuw','filLA1vVrSmms4.tGdgqKCKMlXs6wc','filQfdH66C1nQuI5MklEmiYUYYEhuM','filVwxSnigzVBefvgM__hST_5dhuII','fila_InVdAcaQ3HnMit84egFYaI4XA','filgw5xutoUY5octjQaC8Mv7bE0b9E','filhJmjtF7_UiVQ3n2QypTb3TZAUkA','filjSWZwlYEz98.YXgaKwCoC.ceV2k','filua4853CVOKd6sEuHUNEphUs9RyU')
         if ($warnings.Count -ne 9 -or $ids.Count -ne 9 -or @(Compare-Object $known $ids -CaseSensitive).Count -ne 0) { throw "Avisos WiX divergentes; revisar logs: $attempt" }
         $candidate = Join-Path $out 'MRDesk-Tecnico.msi'
+        $unsignedHash = Hash $candidate
+        if ((Get-Content -LiteralPath "$candidate.sha256" -Raw).Trim() -ine "$unsignedHash *MRDesk-Tecnico.msi") { throw 'SHA256 do candidato divergente.' }
+        $prov = Get-Content -LiteralPath (Join-Path $out 'distribution-provenance.txt')
+        foreach ($line in @("source_commit=$BootstrapBase","packaging_commit=$packagingCommit","artifact_sha256=$($unsignedHash.ToLowerInvariant())",'msi_version=0.4.3',"worker_signed_sha256=$(Hash $original.SignedWorker)","worker_signer_sha256=$Pin","bootstrap_gate_sha256=$BootstrapGateHash")) {
+            if ($prov -cnotcontains $line) { throw "Proveniencia do candidato divergente: $line" }
+        }
+        if ((Get-AuthenticodeSignature -LiteralPath $candidate).Status -ne 'NotSigned') { throw 'Esperado MSI unsigned.' }
         & python $Verifier $candidate $original.Audit '0.4.3' --bootstrap-cert $CertFile; CheckExit 'Auditoria do candidato unsigned'
         AssertHash $original.Msi $BootstrapBaseMsiHash
         AssertSource
@@ -352,13 +390,15 @@ try {
         $signedDir = Join-Path $attempt 'Signed'
         New-Item -ItemType Directory -Path $signedDir | Out-Null
         $signedCandidate = Join-Path $signedDir 'MRDesk-Tecnico.msi'
+        AssertHash $candidate $unsignedHash
         WithTrust { SignCopy $candidate $signedCandidate }
+        AssertHash $candidate $unsignedHash
         & python $Verifier $signedCandidate $original.Audit '0.4.3' --bootstrap-cert $CertFile; CheckExit 'Auditoria do candidato assinado'
         AssertHash $original.Msi $BootstrapBaseMsiHash
         if ((Latest).tag_name -cne 'v0.4.3') { throw 'Latest mudou; candidato preservado somente para auditoria.' }
         $hash = Hash $signedCandidate
         "$hash *MRDesk-Tecnico.msi" | Set-Content -LiteralPath "$signedCandidate.sha256" -Encoding ASCII
-        @("compiled_source_commit=$BootstrapBase","packaging_commit=$Commit","original_msi_sha256=$BootstrapBaseMsiHash","candidate_msi_sha256=$hash",'purpose=clean VM installer preview only; same-version replacement prohibited; no manifest; no publication') | Set-Content -LiteralPath (Join-Path $signedDir 'bootstrap-provenance.txt') -Encoding ASCII
+        @("compiled_source_commit=$BootstrapBase","packaging_commit=$packagingCommit","signing_pipeline_commit=$Commit","unsigned_msi_sha256=$unsignedHash","original_msi_sha256=$BootstrapBaseMsiHash","candidate_msi_sha256=$hash",'purpose=clean VM installer preview only; same-version replacement prohibited; no manifest; no publication') | Set-Content -LiteralPath (Join-Path $signedDir 'bootstrap-provenance.txt') -Encoding ASCII
         Write-Host "INSTALLER_PREVIEW_OUTPUT=$signedDir"
         Write-Host "INSTALLER_PREVIEW_MSI_SHA256=$hash"
         Write-Host 'INSTALLER_PREVIEW_OK=True; CLEAN_VM_TEST_PENDING=True; NO_MANIFEST=True; NO_PUBLICATION=True'
