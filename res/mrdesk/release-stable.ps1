@@ -296,6 +296,14 @@ try {
         # Package-only lab mode of the existing pipeline, deliberately outside
         # the Release checkpoints. It cannot create a manifest or publish.
         if ($Version -cne '0.4.3' -or $Commit -ceq $BootstrapBase -or (Latest).tag_name -cne 'v0.4.3') { throw 'InstallerPreview exige a V043 publicada e commit de empacotamento distinto.' }
+        # Packaging needs NuGet, not the Rust/Flutter build environment.
+        $nugetDir = Join-Path $Root 'nuget'
+        $nugetExe = Join-Path $nugetDir 'nuget.exe'
+        if (-not (Test-Path -LiteralPath $nugetExe -PathType Leaf)) { throw "NuGet ausente no diretorio aprovado: $nugetExe" }
+        $env:Path = "$nugetDir;$env:Path"
+        $resolvedNuget = Get-Command nuget.exe -CommandType Application -ErrorAction Stop
+        if ($resolvedNuget.Source -ine $nugetExe) { throw 'NuGet resolvido fora do diretorio aprovado.' }
+        Write-Host "PACKAGING_NUGET=$nugetExe"
         AssertHash $CertFile $Pin
         AssertHash $BootstrapGateTool $BootstrapGateHash
         $original = & {
