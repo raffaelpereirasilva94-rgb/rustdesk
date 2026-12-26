@@ -2,6 +2,7 @@
 No installation, extraction, signing or changes to the MSI database.
 """
 import ctypes
+import hashlib
 from ctypes import wintypes
 from collections import Counter
 from pathlib import Path
@@ -63,7 +64,52 @@ def verify_upgrade_policy(rows, string, read_int, version):
     print("MRDESK_COOPERATIVE_UPGRADE_TABLE_OK")
 
 
-def verify(msi_path, dist, version):
+def verify_bootstrap(rows, string, read_int, read_binary, cert_path):
+    from mrdesk_bootstrap import ACTIONS, GATE_ID, GATE_SHA256, CONSENT, CONDITION, CERT_SHA256, pinned
+    q = lambda v: chr(96) + v + chr(96)
+    expected = {
+        ACTIONS[0]: (1, "Custom_Actions_Dll", ACTIONS[0]),
+        ACTIONS[1]: (1 | 0x400 | 0x800 | 0x100, "Custom_Actions_Dll", ACTIONS[1]),
+        ACTIONS[2]: (1 | 0x400 | 0x800, "Custom_Actions_Dll", ACTIONS[2]),
+        ACTIONS[3]: (2 | 0x400 | 0x800, GATE_ID, "--provision"),
+    }
+    data = rows(f"SELECT {q('Action')}, {q('Type')}, {q('Source')}, {q('Target')} FROM {q('CustomAction')}",
+                lambda r: (string(r, 1), read_int(r, 2), string(r, 3), string(r, 4)))
+    actual = {name: (kind, source, target) for name, kind, source, target in data if name in ACTIONS}
+    if actual != expected:
+        raise ValueError("bootstrap custom action types or entry points diverged")
+    seq = rows(f"SELECT {q('Action')}, {q('Condition')}, {q('Sequence')} FROM {q('InstallExecuteSequence')}",
+               lambda r: (string(r, 1), string(r, 2), read_int(r, 3)))
+    seq = {name: (cond, number) for name, cond, number in seq}
+    order = ("InstallInitialize", "InstallFiles", *ACTIONS, "StartServices", "InstallFinalize")
+    nums = [seq[name][1] for name in order]
+    if nums != sorted(set(nums)) or any(n <= 0 for n in nums):
+        raise ValueError("bootstrap service ordering diverged")
+    if any(seq[name][0] != CONDITION for name in ACTIONS):
+        raise ValueError("bootstrap condition diverged")
+    props = dict(rows(f"SELECT {q('Property')}, {q('Value')} FROM {q('Property')} "
+                      f"WHERE {q('Property')} = '{CONSENT}' OR {q('Property')} = 'SecureCustomProperties'",
+                      lambda r: (string(r, 1), string(r, 2))))
+    if props.get(CONSENT) or CONSENT not in props.get("SecureCustomProperties", "").split(";"):
+        raise ValueError("bootstrap consent defaults or transfer diverged")
+    controls = rows(f"SELECT {q('Dialog_')}, {q('Control')}, {q('Type')}, {q('Property')} FROM {q('Control')}",
+                    lambda r: (string(r, 1), string(r, 2), string(r, 3), string(r, 4)))
+    if ("MyInstallDirDlg", "MRDeskTrustConsent", "CheckBox", CONSENT) not in controls:
+        raise ValueError("bootstrap interactive consent missing")
+    def binary(name):
+        values = rows(f"SELECT {q('Data')} FROM {q('Binary')} WHERE {q('Name')} = '{name}'",
+                      lambda r: read_binary(r, 8 * 1024 * 1024))
+        if len(values) != 1:
+            raise ValueError("bootstrap binary stream missing")
+        return values[0]
+    if hashlib.sha256(binary(GATE_ID)).hexdigest() != GATE_SHA256:
+        raise ValueError("embedded GateTool hash diverged")
+    if pinned(cert_path, CERT_SHA256) not in binary("Custom_Actions_Dll"):
+        raise ValueError("pinned certificate absent from compiled custom action")
+    print("MRDESK_BOOTSTRAP_MSI_TABLE_OK")
+
+
+def verify(msi_path, dist, version, bootstrap_cert=None):
     api = ctypes.WinDLL("msi.dll", use_last_error=True)
     H = wintypes.UINT
     P = ctypes.POINTER(H)
@@ -121,10 +167,10 @@ def verify(msi_path, dist, version):
             if view.value:
                 close(view)
 
-    def stream(rec):
+    def stream(rec, limit=1024 * 1024):
         size = data_size(rec, 1)
-        if not 0 < size <= 1024 * 1024:
-            raise ValueError("Invalid MSI catalog size")
+        if not 0 < size <= limit:
+            raise ValueError("Invalid MSI binary stream size")
         buf = ctypes.create_string_buffer(size)
         count = D(size)
         check(read_stream(rec, 1, buf, ctypes.byref(count)), "Read MSI catalog")
@@ -162,12 +208,15 @@ def verify(msi_path, dist, version):
         if any(a.split(".", 1)[0] in legacy for a in actions):
             raise ValueError("Legacy shutdown action remains scheduled")
         verify_upgrade_policy(rows, string, read_int, version)
+        if bootstrap_cert is not None:
+            verify_bootstrap(rows, string, read_int, stream, bootstrap_cert)
         print(f"MRDESK_COOPERATIVE_MSI_CONTENT_OK files={len(files)} version={version}")
     finally:
         close(db)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 4:
-        raise SystemExit("Expected MSI path, staging distribution and version")
-    verify(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]).resolve(strict=True), sys.argv[3])
+    if len(sys.argv) not in (4, 6) or (len(sys.argv) == 6 and sys.argv[4] != "--bootstrap-cert"):
+        raise SystemExit("Expected MSI path, staging distribution, version [--bootstrap-cert DER]")
+    verify(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]).resolve(strict=True), sys.argv[3],
+           Path(sys.argv[5]).resolve(strict=True) if len(sys.argv) == 6 else None)

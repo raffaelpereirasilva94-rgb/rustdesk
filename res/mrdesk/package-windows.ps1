@@ -7,11 +7,13 @@ param(
     [ValidatePattern('^[a-f0-9]{40}$')][string]$ClientSourceCommit,
     [string]$HomologationWorker,
     [string]$ProductionWorker,
+    [string]$ProductionBootstrapGateTool,
     [ValidatePattern('^[a-f0-9]{40}$')][string]$CompiledSourceCommit
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 if ($CompiledSourceCommit -and -not $ProductionWorker) { throw 'CompiledSourceCommit is restricted to stable Worker packaging.' }
+if ($ProductionBootstrapGateTool -and (-not $ProductionWorker -or -not $CompiledSourceCommit)) { throw 'Bootstrap is restricted to stable technician packaging with explicit provenance.' }
 if ($HomologationWorker -and $ProductionWorker) { throw 'Choose only one Worker update channel.' }
 $CooperativeWorker = $null
 $BuildProfile = $null
@@ -57,7 +59,18 @@ $packagingRevision = $revision
 if ($ProductionWorker) {
     if ($CompiledSourceCommit) {
         # Reusable pipeline compiles and packages from the same clean commit.
-        if ($revision -cne $CompiledSourceCommit) { throw 'Compiled source must match packaging HEAD.' }
+        if ($revision -cne $CompiledSourceCommit) {
+            # Only the already published V043 payload can be reused for this
+            # installation-preview experiment. No version or source policy bypass.
+            if (-not $ProductionBootstrapGateTool -or $CompiledSourceCommit -cne '6ecc3f9411a54983b4c0a81dbe4f5c3c5f562311') { throw 'Compiled source must match packaging HEAD.' }
+            & git -C $repo merge-base --is-ancestor $CompiledSourceCommit $revision
+            Assert-Exit 'Bootstrap packaging ancestry'
+            $allowed = @('res/msi/CustomActions/MRDeskBootstrap.cpp','res/msi/mrdesk_bootstrap.py','res/msi/verify_mrdesk_payload.py','res/msi/test_mrdesk_bootstrap.py','res/mrdesk/package-windows.ps1','res/mrdesk/release-stable.ps1','docs/mr-remote/V043-BOOTSTRAP.md')
+            $changed = @(& git -C $repo diff --name-only $CompiledSourceCommit $revision)
+            Assert-Exit 'Bootstrap packaging scope'
+            if (-not $changed.Count -or @($changed | Where-Object { $_ -cnotin $allowed }).Count) { throw 'Non-packaging change in reuse candidate.' }
+            $revision = $CompiledSourceCommit
+        }
         $dirty = @(& git -C $repo status --porcelain --untracked-files=no)
         Assert-Exit 'Source worktree check'
         if ($dirty.Count -ne 0) { throw 'Tracked source changes are not allowed.' }
@@ -116,6 +129,20 @@ if ($CooperativeWorker) {
     }
     Write-Host 'MRDESK_SIGNED_WORKER_PROFILE_OK'
 }
+if ($ProductionBootstrapGateTool) {
+    $ProductionBootstrapGateTool = (Resolve-Path -LiteralPath $ProductionBootstrapGateTool).Path
+    Assert-File $ProductionBootstrapGateTool
+    $gate = Get-Item -LiteralPath $ProductionBootstrapGateTool
+    if ($gate.Attributes -band [IO.FileAttributes]::ReparsePoint -or
+        $gate.Name -cne 'MRDesk-GateTool.exe' -or
+        (Get-FileHash -LiteralPath $gate.FullName -Algorithm SHA256).Hash -cne '8DC2D0B1C891BB2AB17808C37655795E2B2AE48FC4243173B476B4039217B3B6') { throw 'Bootstrap GateTool identity mismatch.' }
+    $gateSignature = Get-AuthenticodeSignature -LiteralPath $gate.FullName
+    if ($gateSignature.Status -ne 'Valid' -or -not $gateSignature.SignerCertificate -or
+        $gateSignature.SignerCertificate.Thumbprint -cne '55BDA193312831EC7B4D3A1F9E490DFA6E3B8A64') { throw 'Bootstrap GateTool signature mismatch.' }
+    # Only the verified public DER from the signed Worker is exported.
+    $bootstrapDer = $sig.SignerCertificate.RawData
+    if ($revision -cne $packagingRevision -and $MsiVersion -cne '0.4.3') { throw 'Reuse candidate must retain V043 version.' }
+}
 if ($ClientSourceCommit) {
     if ($Role -ne 'client' -or $RepackSourceCommit -or $ClientSourceCommit -cne '1846dbe7533fcd30fd7fb259d9a9322bf84be169') { throw 'Unsupported Client recovery source.' }
     $revision = $ClientSourceCommit
@@ -168,6 +195,12 @@ if ($Role -eq 'technician') {
             if ($CooperativeWorker) { $preprocessArgs += '--mrdesk-cooperative-msi' }
             & python @preprocessArgs
             Assert-Exit 'WiX preprocessing'
+            if ($ProductionBootstrapGateTool) {
+                $bootstrapCert = Join-Path $temp 'MRDesk-Production-DER.cer'
+                [IO.File]::WriteAllBytes($bootstrapCert, $bootstrapDer)
+                & python mrdesk_bootstrap.py $msi $ProductionBootstrapGateTool $bootstrapCert
+                Assert-Exit 'Stable MSI bootstrap preparation'
+            }
             & nuget.exe restore msi.sln -NonInteractive
             Assert-Exit 'NuGet restore'
             & (Join-Path $vs 'MSBuild\Current\Bin\MSBuild.exe') msi.sln -restore '-p:Configuration=Release' '-p:Platform=x64' '/p:TargetVersion=Windows10'
@@ -175,7 +208,9 @@ if ($Role -eq 'technician') {
             $found = @(Get-ChildItem -Path 'Package\bin\*\Release\en-us\Package.msi' -File)
             if ($found.Count -ne 1) { throw 'Expected exactly one x64 MSI.' }
             if ($CooperativeWorker) {
-                & python verify_mrdesk_payload.py $found[0].FullName $packageApp $MsiVersion
+                $auditArgs = @()
+                if ($ProductionBootstrapGateTool) { $auditArgs += @('--bootstrap-cert', $bootstrapCert) }
+                & python verify_mrdesk_payload.py $found[0].FullName $packageApp $MsiVersion @auditArgs
                 Assert-Exit 'Cooperative MSI content validation'
             }
             Copy-Item -LiteralPath $found[0].FullName -Destination $artifact
@@ -281,6 +316,10 @@ if ($CooperativeWorker) {
 }
 if ($ProductionWorker) {
     $provenance += "packaging_commit=$packagingRevision"
+    if ($ProductionBootstrapGateTool) {
+        $provenance += @('bootstrap=stable internal root consent + protected GateTool','bootstrap_gate_sha256=8DC2D0B1C891BB2AB17808C37655795E2B2AE48FC4243173B476B4039217B3B6')
+        if ($revision -cne $packagingRevision) { $provenance += 'purpose=V043 clean-install laboratory candidate; never replace published release' }
+    }
 }
 if ($RepackSourceCommit) {
     $provenance += @("packaging_commit=$packagingRevision","msi_version=$MsiVersion","source_pipeline=39","source_job=129","source_zip_sha256=577f8448d6d26fa8fcf8ea2d8c7bf43fc47e0f4a91820fdd3749caa640deebee","purpose=MSI upgrade test only; application binaries unchanged")

@@ -3,7 +3,7 @@
 param(
     [Parameter(Mandatory=$true)][ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version,
     [Parameter(Mandatory=$true)][ValidatePattern('^[a-f0-9]{40}$')][string]$Commit,
-    [ValidateSet('Plan','Preview','Prepare','Publish')][string]$Mode = 'Plan'
+    [ValidateSet('Plan','InstallerPreview','Preview','Prepare','Publish')][string]$Mode = 'Plan'
 )
 $ErrorActionPreference = 'Stop'
 $Root = 'D:\MRDesk-Build'
@@ -24,6 +24,10 @@ $Flutter = Join-Path $Sdk 'bin\flutter.bat'
 $Verifier = Join-Path $Repo 'res\msi\verify_mrdesk_payload.py'
 $Packager = Join-Path $Repo 'res\mrdesk\package-windows.ps1'
 $CertFile = 'D:\MRDesk-Security\Code-Signing\MRDesk-Producao.cer'
+$BootstrapGateTool = Join-Path $Root 'Setup-V041-R3-Production-4127d37\GateTool-Signed\MRDesk-GateTool.exe'
+$BootstrapGateHash = '8DC2D0B1C891BB2AB17808C37655795E2B2AE48FC4243173B476B4039217B3B6'
+$BootstrapBase = '6ecc3f9411a54983b4c0a81dbe4f5c3c5f562311'
+$BootstrapBaseMsiHash = '4DE91A5D6874CE8AA571D3B82AA05C4863278311E641CB317BB1596E97555D43'
 $SignTool = 'C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\signtool.exe'
 $Security = 'D:\MRDesk-Security\Update-Signing-Production'
 $RootPath = "Cert:\CurrentUser\Root\$Thumb"
@@ -279,6 +283,7 @@ if ($Mode -eq 'Plan') {
     git diff --stat $Baseline $Commit
     CheckExit 'Diff'
     Write-Host 'PREVIEW_GATE_CONFIGURED=True; PILOT_GATE_CONFIGURED=True'
+    Write-Host 'STABLE_MSI_BOOTSTRAP_CONFIGURED=True; INSTALLER_PREVIEW_AVAILABLE=True'
     Write-Host 'PLAN_OK=True; NO_BUILD=True; NO_PUBLICATION=True'
     return
 }
@@ -287,6 +292,70 @@ New-Item -ItemType Directory -Path $Job -Force | Out-Null
 $mutex = New-Object Threading.Mutex($false,'Global\MRDeskStableReleasePipeline')
 if (-not $mutex.WaitOne(0)) { $mutex.Dispose(); throw 'Outra execucao em andamento.' }
 try {
+    if ($Mode -eq 'InstallerPreview') {
+        # Package-only lab mode of the existing pipeline, deliberately outside
+        # the Release checkpoints. It cannot create a manifest or publish.
+        if ($Version -cne '0.4.3' -or $Commit -ceq $BootstrapBase -or (Latest).tag_name -cne 'v0.4.3') { throw 'InstallerPreview exige a V043 publicada e commit de empacotamento distinto.' }
+        AssertHash $CertFile $Pin
+        AssertHash $BootstrapGateTool $BootstrapGateHash
+        $original = & {
+            $Commit = $BootstrapBase
+            $Job = Join-Path $Root "Pipeline\0.4.3-$BootstrapBase"
+            foreach ($name in $Steps) { if (-not (ReadStep $name)) { throw "Checkpoint original ausente: $name" } }
+            AssertPreviewApproval
+            [PSCustomObject]@{
+                Input = Join-Path (ReadStep 'Package') 'Input'
+                SignedWorker = Join-Path (ReadStep 'SignedWorker') 'MRDesk-UpdateWorker.exe'
+                Audit = ReadStep 'Audit'
+                Msi = Join-Path (ReadStep 'Release') 'MRDesk-Tecnico.msi'
+            }
+        }
+        AssertHash $original.Msi $BootstrapBaseMsiHash
+        AssertHash $original.SignedWorker (Hash (Join-Path $original.Audit 'Updater\MRDesk-UpdateWorker.exe'))
+        & python $Verifier $original.Msi $original.Audit '0.4.3'; CheckExit 'Auditoria do MSI Stable original'
+        if ((Inventory $original.Audit).Count -ne 111) { throw 'Payload original divergente.' }
+        $attempt = Join-Path $Job "InstallerPreview-$([guid]::NewGuid().ToString('N'))"
+        New-Item -ItemType Directory -Path $attempt | Out-Null
+        $app = Join-Path $attempt 'Input'
+        CopyTree $original.Input $app
+        $out = Join-Path $attempt 'Unsigned'
+        $stdout = Join-Path $attempt 'wix-stdout.log'
+        $stderr = Join-Path $attempt 'wix-stderr.log'
+        WithTrust {
+            AssertSignature $original.Msi
+            AssertSignature $original.SignedWorker
+            AssertSignature $BootstrapGateTool
+            $argsList=@('-NoProfile','-ExecutionPolicy','RemoteSigned','-File',('"' + $Packager + '"'),'-Role','technician','-App',('"' + $app + '"'),'-Output',('"' + $out + '"'),'-ProductionWorker',('"' + $original.SignedWorker + '"'),'-CompiledSourceCommit',$BootstrapBase,'-ProductionBootstrapGateTool',('"' + $BootstrapGateTool + '"'))
+            $p=Start-Process -FilePath "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $argsList -NoNewWindow -Wait -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+            if ($p.ExitCode -ne 0) { throw "Empacotamento falhou; logs: $attempt" }
+        }
+        CompareInventory (Inventory $original.Input) $app
+        $warnings=@(Get-Content $stdout,$stderr | ForEach-Object {$_.Trim()} | Where-Object {$_ -match '(?i)\bwarning\s+[A-Z]+\d+:'} | Sort-Object -Unique)
+        $ids=@($warnings | ForEach-Object {if ($_ -match 'warning WIX1076: ICE60: The file (\S+) is not a Font') {$Matches[1]}} | Sort-Object -Unique)
+        $known=@('fil2_2NF5rmNp0aPLiaxxX.hZTmkuw','filLA1vVrSmms4.tGdgqKCKMlXs6wc','filQfdH66C1nQuI5MklEmiYUYYEhuM','filVwxSnigzVBefvgM__hST_5dhuII','fila_InVdAcaQ3HnMit84egFYaI4XA','filgw5xutoUY5octjQaC8Mv7bE0b9E','filhJmjtF7_UiVQ3n2QypTb3TZAUkA','filjSWZwlYEz98.YXgaKwCoC.ceV2k','filua4853CVOKd6sEuHUNEphUs9RyU')
+        if ($warnings.Count -ne 9 -or $ids.Count -ne 9 -or @(Compare-Object $known $ids -CaseSensitive).Count -ne 0) { throw "Avisos WiX divergentes; revisar logs: $attempt" }
+        $candidate = Join-Path $out 'MRDesk-Tecnico.msi'
+        & python $Verifier $candidate $original.Audit '0.4.3' --bootstrap-cert $CertFile; CheckExit 'Auditoria do candidato unsigned'
+        AssertHash $original.Msi $BootstrapBaseMsiHash
+        AssertSource
+        Write-Host 'CORE_REUSED=True; FLUTTER_REUSED=True; SIGNED_WORKER_REUSED=True; PAYLOAD_MATCH=True; NO_PUBLICATION=True'
+        Write-Host "INSTALLER_PREVIEW_UNSIGNED=$candidate"
+        if ((Read-Host 'Digite ASSINAR MSI PREVIA para assinar somente o candidato de laboratorio') -cne 'ASSINAR MSI PREVIA') { return }
+        $signedDir = Join-Path $attempt 'Signed'
+        New-Item -ItemType Directory -Path $signedDir | Out-Null
+        $signedCandidate = Join-Path $signedDir 'MRDesk-Tecnico.msi'
+        WithTrust { SignCopy $candidate $signedCandidate }
+        & python $Verifier $signedCandidate $original.Audit '0.4.3' --bootstrap-cert $CertFile; CheckExit 'Auditoria do candidato assinado'
+        AssertHash $original.Msi $BootstrapBaseMsiHash
+        if ((Latest).tag_name -cne 'v0.4.3') { throw 'Latest mudou; candidato preservado somente para auditoria.' }
+        $hash = Hash $signedCandidate
+        "$hash *MRDesk-Tecnico.msi" | Set-Content -LiteralPath "$signedCandidate.sha256" -Encoding ASCII
+        @("compiled_source_commit=$BootstrapBase","packaging_commit=$Commit","original_msi_sha256=$BootstrapBaseMsiHash","candidate_msi_sha256=$hash",'purpose=clean VM installer preview only; same-version replacement prohibited; no manifest; no publication') | Set-Content -LiteralPath (Join-Path $signedDir 'bootstrap-provenance.txt') -Encoding ASCII
+        Write-Host "INSTALLER_PREVIEW_OUTPUT=$signedDir"
+        Write-Host "INSTALLER_PREVIEW_MSI_SHA256=$hash"
+        Write-Host 'INSTALLER_PREVIEW_OK=True; CLEAN_VM_TEST_PENDING=True; NO_MANIFEST=True; NO_PUBLICATION=True'
+        return
+    }
     if ($Mode -in @('Preview','Prepare')) {
         $previous=Latest
         if ($previous.tag_name -notmatch '^v\d+\.\d+\.\d+$' -or [version]($previous.tag_name.Substring(1)) -ge [version]$Version) { throw 'Versao nao superior a Latest.' }
@@ -401,7 +470,8 @@ try {
             $out=Join-Path $dir 'MSI'; $stdout=Join-Path $dir 'wix-stdout.log'; $stderr=Join-Path $dir 'wix-stderr.log'
             WithTrust {
                 $sw=Join-Path $signed 'MRDesk-UpdateWorker.exe'; AssertSignature $sw; ValidateWorker $sw
-                $argsList=@('-NoProfile','-ExecutionPolicy','RemoteSigned','-File',('"' + $Packager + '"'),'-Role','technician','-App',('"' + $app + '"'),'-Output',('"' + $out + '"'),'-ProductionWorker',('"' + $sw + '"'),'-CompiledSourceCommit',$Commit)
+                AssertHash $BootstrapGateTool $BootstrapGateHash; AssertSignature $BootstrapGateTool
+                $argsList=@('-NoProfile','-ExecutionPolicy','RemoteSigned','-File',('"' + $Packager + '"'),'-Role','technician','-App',('"' + $app + '"'),'-Output',('"' + $out + '"'),'-ProductionWorker',('"' + $sw + '"'),'-CompiledSourceCommit',$Commit,'-ProductionBootstrapGateTool',('"' + $BootstrapGateTool + '"'))
                 $p=Start-Process -FilePath "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $argsList -NoNewWindow -Wait -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
                 if ($p.ExitCode -ne 0) { throw "Empacotamento falhou; logs: $dir" }
             }
@@ -410,7 +480,7 @@ try {
             $known=@('fil2_2NF5rmNp0aPLiaxxX.hZTmkuw','filLA1vVrSmms4.tGdgqKCKMlXs6wc','filQfdH66C1nQuI5MklEmiYUYYEhuM','filVwxSnigzVBefvgM__hST_5dhuII','fila_InVdAcaQ3HnMit84egFYaI4XA','filgw5xutoUY5octjQaC8Mv7bE0b9E','filhJmjtF7_UiVQ3n2QypTb3TZAUkA','filjSWZwlYEz98.YXgaKwCoC.ceV2k','filua4853CVOKd6sEuHUNEphUs9RyU')
             if ($warnings.Count -ne 9 -or $ids.Count -ne 9 -or @(Compare-Object $known $ids -CaseSensitive).Count -ne 0) { throw 'Avisos WiX divergentes; revisar logs.' }
             $raw=Get-Content $stdout -Raw
-            if ($raw -notmatch 'MRDESK_COOPERATIVE_UPGRADE_POLICY_OK' -or $raw -notmatch 'MRDESK_COOPERATIVE_UPGRADE_TABLE_OK' -or $raw -notmatch "MRDESK_COOPERATIVE_MSI_CONTENT_OK files=111 version=$([regex]::Escape($Version))" -or $raw -notmatch '(?im)^\s*9\s+(?:Aviso\(s\)|Warning\(s\))\s*$') { throw 'Marcadores MSI divergentes.' }
+            if ($raw -notmatch 'MRDESK_BOOTSTRAP_MSI_TABLE_OK' -or $raw -notmatch 'MRDESK_COOPERATIVE_UPGRADE_POLICY_OK' -or $raw -notmatch 'MRDESK_COOPERATIVE_UPGRADE_TABLE_OK' -or $raw -notmatch "MRDESK_COOPERATIVE_MSI_CONTENT_OK files=111 version=$([regex]::Escape($Version))" -or $raw -notmatch '(?im)^\s*9\s+(?:Aviso\(s\)|Warning\(s\))\s*$') { throw 'Marcadores MSI divergentes.' }
             $msi=Join-Path $out 'MRDesk-Tecnico.msi'; $hash=Hash $msi
             if ((Get-Content "$msi.sha256" -Raw).Trim() -ine "$hash *MRDesk-Tecnico.msi") { throw 'Sidecar divergente.' }
             $prov=Get-Content (Join-Path $out 'distribution-provenance.txt')
@@ -428,7 +498,7 @@ try {
             New-Item -ItemType Directory -Path (Join-Path $dir 'Updater') | Out-Null
             Copy-Item (Join-Path $signed 'MRDesk-UpdateWorker.exe') (Join-Path $dir 'Updater')
             if ((Inventory $dir).Count -ne 111) { throw 'Payload divergente.' }
-            & python $Verifier (Join-Path $msiStep 'MRDesk-Tecnico.msi') $dir $Version; CheckExit 'Auditoria MSI'
+            & python $Verifier (Join-Path $msiStep 'MRDesk-Tecnico.msi') $dir $Version --bootstrap-cert $CertFile; CheckExit 'Auditoria MSI'
         }
         foreach ($n in @('Core','Flutter','Preview','PreviewApproval','Worker','SignedWorker','Package','SignedMSI','Audit')) { if (-not (ReadStep $n)) { throw 'Checkpoint ausente.' } }
         $release = Step 'Release' { param($dir)
@@ -446,7 +516,7 @@ try {
         $release=ReadStep 'Release'; $msiStep=ReadStep 'SignedMSI'; $audit=ReadStep 'Audit'
         ManifestTool 'verify' $release '-'
         AssertHash (Join-Path $release 'MRDesk-Tecnico.msi') (Hash (Join-Path $msiStep 'MRDesk-Tecnico.msi'))
-        & python $Verifier (Join-Path $release 'MRDesk-Tecnico.msi') $audit $Version; CheckExit 'Audit final'
+        & python $Verifier (Join-Path $release 'MRDesk-Tecnico.msi') $audit $Version --bootstrap-cert $CertFile; CheckExit 'Audit final'
         $previous=Latest
         if ($previous.draft -or $previous.prerelease -or $previous.tag_name -notmatch '^v\d+\.\d+\.\d+$' -or [version]($previous.tag_name.Substring(1)) -ge [version]$Version) { throw 'Latest incompativel.' }
         $oldTag=$previous.tag_name
