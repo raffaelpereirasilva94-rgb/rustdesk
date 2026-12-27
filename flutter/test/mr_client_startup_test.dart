@@ -77,6 +77,28 @@ void main() {
       );
   });
 
+  test('manual close never changes logon or requests autostart', () async {
+    final calls = <String>[];
+    messenger.setMockMethodCallHandler(mrClientStartupChannel, (call) async {
+      calls.add(call.method);
+      return true;
+    });
+    expect(await hideMrClientToTray(), isTrue);
+    expect(await hideMrClientToTray(), isTrue);
+    expect(calls, ['hideToTray', 'hideToTray']);
+  });
+
+  test('tray failure and unavailable channel are distinct', () async {
+    messenger.setMockMethodCallHandler(mrClientStartupChannel, (_) async => false);
+    expect(await hideMrClientToTray(), isFalse);
+    messenger.setMockMethodCallHandler(mrClientStartupChannel, (_) async {
+      throw PlatformException(code: 'tray');
+    });
+    expect(await hideMrClientToTray(), isFalse);
+    messenger.setMockMethodCallHandler(mrClientStartupChannel, null);
+    expect(await hideMrClientToTray(), isNull);
+  });
+
   test('background launch requires affirmative native response', () async {
     expect(await requestMrClientTrayStart(), false);
     enabled = true;

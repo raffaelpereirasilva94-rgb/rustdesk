@@ -79,11 +79,11 @@ class MrClientHeader extends StatelessWidget {
             icon: const Icon(Icons.remove, size: 20),
           ),
           MrDeskIconButton(
-            tooltip: 'Fechar',
+            tooltip: 'Fechar e manter o MRDesk ativo na bandeja',
             padding: EdgeInsets.zero,
             constraints: const BoxConstraints.tightFor(width: 36, height: 36),
             color: _white,
-            onPressed: quitMrClient,
+            onPressed: () => windowManager.close(),
             icon: const Icon(Icons.close, size: 21),
           ),
         ],

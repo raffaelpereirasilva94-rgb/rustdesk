@@ -15,6 +15,20 @@ Future<bool> requestMrClientTrayStart() async {
   }
 }
 
+// null means this build has no MRDesk Client channel. Keep its normal
+// close handling. A failed tray operation must leave the panel reachable.
+Future<bool?> hideMrClientToTray() async {
+  try {
+    return await mrClientStartupChannel.invokeMethod<bool>('hideToTray') ??
+        false;
+  } on PlatformException catch (e) {
+    debugPrint('MRDesk client tray close: ${e.code}');
+    return false;
+  } on MissingPluginException {
+    return null;
+  }
+}
+
 class MrClientStartupSetting extends StatefulWidget {
   const MrClientStartupSetting({Key? key}) : super(key: key);
 

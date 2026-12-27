@@ -205,6 +205,13 @@ bool FlutterWindow::OnCreate() {
     client_startup_channel_->SetMethodCallHandler(
         [this](const flutter::MethodCall<>& call,
                std::unique_ptr<flutter::MethodResult<>> result) {
+          if (call.method_name() == "hideToTray") {
+            // Manual close is independent of registration at Windows logon.
+            const bool ready = AddClientTrayIcon();
+            if (ready) ShowWindow(GetHandle(), SW_HIDE);
+            result->Success(flutter::EncodableValue(ready));
+            return;
+          }
           if (call.method_name() == "startInTray") {
             result->Success(flutter::EncodableValue(
                 client_autostart_ && mr_client_startup::GetStatus() == "enabled" &&

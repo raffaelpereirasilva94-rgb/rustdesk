@@ -7,6 +7,7 @@ import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart' hide TabBarTheme;
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/desktop/widgets/mr_client_startup.dart';
 import 'package:flutter_hbb/desktop/widgets/mr_desk_brand_icon.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/pages/remote_page.dart';
@@ -478,6 +479,18 @@ class _DesktopTabState extends State<DesktopTab>
     if (await _isLinuxWindowClosed()) return;
 
     await _saveFrame(flush: true);
+
+    // The portable Client must stay registered while its tray owns the UI.
+    // Handle the header X, Alt+F4 and taskbar close before unregistering.
+    if (tabType == DesktopTabType.main && isWindows && bind.isIncomingOnly()) {
+      final hidden = await hideMrClientToTray();
+      if (hidden != null) {
+        if (!hidden) {
+          BotToast.showText(text: 'Não foi possível minimizar para a bandeja.');
+        }
+        return;
+      }
+    }
 
     // hide window on close
     if (isMainWindow) {
