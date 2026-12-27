@@ -541,6 +541,17 @@ class ServerModel with ChangeNotifier {
         if (index < 0) {
           _clients.add(client);
         } else {
+          if (isWindows && const bool.fromEnvironment('MR_CLIENT_PREVIEW') &&
+              bind.isIncomingOnly()) {
+            _clients[index]
+              ..keyboard = client.keyboard
+              ..clipboard = client.clipboard
+              ..audio = client.audio
+              ..file = client.file
+              ..restart = client.restart
+              ..recording = client.recording
+              ..blockInput = client.blockInput;
+          }
           if (_clients[index].authorized) {
             _clients[index].privacyMode = client.privacyMode;
             notifyListeners();

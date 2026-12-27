@@ -317,6 +317,32 @@ enum ConnAuditPrimaryAuth {
     SwitchSides = 4,
 }
 
+fn mrdesk_client() -> bool {
+    cfg!(windows) && option_env!("MRDESK_RELEASE_PROFILE") == Some("client")
+}
+
+// Settings are shared by all controllers of this desktop. A click must never
+// lend its grant to another login, even while the two connections overlap.
+fn mrdesk_settings_state(
+    policy: Option<bool>,
+    sessions: impl Iterator<Item = Option<bool>>,
+) -> Option<bool> {
+    let mut accepted = false;
+    let mut configured = false;
+    for session in sessions {
+        match session {
+            Some(false) => return Some(false),
+            Some(true) => accepted = true,
+            None => configured = true,
+        }
+    }
+    if accepted {
+        Some(!configured && policy != Some(false))
+    } else {
+        policy
+    }
+}
+
 impl ConnAuditPrimaryAuth {
     fn as_i64(self) -> i64 {
         self as i64
@@ -449,6 +475,7 @@ pub struct Connection {
     // eg. post_conn_audit
     tx_post_seq: mpsc::UnboundedSender<(String, Value)>,
     conn_audit_primary_auth: ConnAuditPrimaryAuth,
+    mrdesk_revoked: std::collections::HashSet<String>,
     conn_audit_two_factor: ConnAuditTwoFactor,
     // Tracks read job IDs delegated to CM process.
     // When a read job is delegated to CM (via FS::ReadFile), the job id is added here.
@@ -661,6 +688,7 @@ impl Connection {
             terminal_user_token: None,
             terminal_generic_service: None,
             conn_audit_primary_auth: ConnAuditPrimaryAuth::None,
+            mrdesk_revoked: Default::default(),
             conn_audit_two_factor: ConnAuditTwoFactor::None,
         };
         let addr = hbb_common::try_into_v4(addr);
@@ -753,11 +781,17 @@ impl Connection {
                 Some(data) = rx_from_cm.recv() => {
                     match data {
                         ipc::Data::Authorize => {
+                            if mrdesk_client() && conn.authorized {
+                                continue;
+                            }
                             conn.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::Click);
                             conn.trusted_device = None;
                             conn.require_2fa.take();
                             if !conn.send_logon_response_and_keep_alive().await {
                                 break;
+                            }
+                            if mrdesk_client() && conn.authorized && conn.is_remote() {
+                                conn.try_start_cm(conn.lr.my_id.clone(), conn.lr.my_name.clone(), true);
                             }
                             if conn.port_forward_socket.is_some() {
                                 break;
@@ -801,6 +835,24 @@ impl Connection {
                             conn.chat_unanswered = false;
                         }
                         ipc::Data::SwitchPermission{name, enabled} => {
+                            if mrdesk_client() {
+                                if enabled {
+                                    if (conn.mrdesk_temporary() && !mrdesk_basic(&name))
+                                        || !conn.mrdesk_switch_allowed(&name)
+                                    {
+                                        conn.try_start_cm(conn.lr.my_id.clone(), conn.lr.my_name.clone(), conn.authorized);
+                                        continue;
+                                    }
+                                    conn.mrdesk_revoked.remove(&name);
+                                } else {
+                                    conn.mrdesk_revoked.insert(name.clone());
+                                }
+                                // Until authentication completes, these switches only
+                                // edit the pending approval, never a password profile.
+                                if !conn.authorized && conn.is_remote() {
+                                    continue;
+                                }
+                            }
                             log::info!("Change permission {} -> {}", name, enabled);
                             if &name == "keyboard" {
                                 conn.keyboard = enabled;
@@ -1160,7 +1212,7 @@ impl Connection {
                         }
                         #[cfg(all(target_os = "windows", feature = "flutter"))]
                         ipc::Data::PrinterData(data) => {
-                            if Self::permission(keys::OPTION_ENABLE_REMOTE_PRINTER, &conn.control_permissions) {
+                            if !conn.mrdesk_temporary() && Self::permission(keys::OPTION_ENABLE_REMOTE_PRINTER, &conn.control_permissions) {
                                 conn.send_printer_request(data).await;
                             } else {
                                 conn.send_remote_printing_disallowed().await;
@@ -1891,6 +1943,15 @@ impl Connection {
         if !self.check_trusted_device().await {
             return false;
         }
+        // A tunnel has no socket yet. Check the authenticated request before
+        // opening any auxiliary service, including on a recent-session login.
+        if self.mrdesk_temporary()
+            && (self.terminal || self.view_camera
+                || matches!(self.lr.union.as_ref(), Some(login_request::Union::PortForward(_))))
+        {
+            self.send_login_error("Connection not allowed").await;
+            return false;
+        }
         if let Some(keep_alive) = self.prepare_terminal_login_for_authorization().await {
             return keep_alive;
         }
@@ -1925,12 +1986,14 @@ impl Connection {
         } else {
             (0, AuthConnType::Remote)
         };
+        let settings = self.mrdesk_apply_access().await;
         self.authed_conn_id = Some(self::raii::AuthedConnID::new(
             self.inner.id(),
             auth_conn_type,
             self.session_key(),
             self.tx_from_authed.clone(),
             self.lr.clone(),
+            settings,
         ));
         self.session_last_recv_time = SESSIONS
             .lock()
@@ -2373,7 +2436,18 @@ impl Connection {
     }
 
     fn try_start_cm(&mut self, peer_id: String, name: String, authorized: bool) {
-        self.send_to_cm(ipc::Data::Login {
+        // A pending request shows the scope of Accept without granting it.
+        let preview = mrdesk_client() && !authorized && self.is_remote()
+            && self.port_forward_address.is_empty()
+            && matches!(password::approve_mode(), ApproveMode::Click | ApproveMode::Both);
+        let show = |name: &str, current: bool| {
+            if preview {
+                !self.mrdesk_revoked.contains(name) && self.mrdesk_switch_allowed(name)
+            } else {
+                current
+            }
+        };
+        let login = ipc::Data::Login {
             id: self.inner.id(),
             is_file_transfer: self.file_transfer.is_some(),
             is_view_camera: self.view_camera,
@@ -2383,17 +2457,18 @@ impl Connection {
             name,
             avatar: self.lr.avatar.clone(),
             authorized,
-            keyboard: self.keyboard,
-            clipboard: self.clipboard,
-            audio: self.audio,
-            file: self.file,
+            keyboard: show("keyboard", self.keyboard),
+            clipboard: show("clipboard", self.clipboard),
+            audio: show("audio", self.audio),
+            file: show("file", self.file),
             file_transfer_enabled: self.file,
-            restart: self.restart,
-            recording: self.recording,
-            block_input: self.block_input,
-            privacy_mode: self.privacy_mode,
+            restart: show("restart", self.restart),
+            recording: show("recording", self.recording),
+            block_input: show("block_input", self.block_input),
+            privacy_mode: show("privacy_mode", self.privacy_mode),
             from_switch: self.from_switch,
-        });
+        };
+        self.send_to_cm(login);
     }
 
     #[inline]
@@ -2710,13 +2785,83 @@ impl Connection {
         )
     }
 
+    fn mrdesk_temporary(&self) -> bool {
+        mrdesk_client() && self.conn_audit_primary_auth == ConnAuditPrimaryAuth::TemporaryPassword
+    }
+
+    fn mrdesk_switch_allowed(&self, name: &str) -> bool {
+        let key = match name {
+            "keyboard" => keys::OPTION_ENABLE_KEYBOARD,
+            "clipboard" => keys::OPTION_ENABLE_CLIPBOARD,
+            "audio" => keys::OPTION_ENABLE_AUDIO,
+            "file" => keys::OPTION_ENABLE_FILE_TRANSFER,
+            "restart" => keys::OPTION_ENABLE_REMOTE_RESTART,
+            "recording" => keys::OPTION_ENABLE_RECORD_SESSION,
+            "block_input" => keys::OPTION_ENABLE_BLOCK_INPUT,
+            "privacy_mode" => keys::OPTION_ENABLE_PRIVACY_MODE,
+            _ => return false,
+        };
+        self.mrdesk_allowed(key)
+    }
+
+    fn mrdesk_allowed(&self, key: &str) -> bool {
+        let fixed = config::OVERWRITE_SETTINGS.read().unwrap();
+        let fixed_key = fixed.contains_key(key);
+        let fixed_mode = fixed.contains_key("access-mode");
+        drop(fixed);
+        Self::control_permission(key, &self.control_permissions) != Some(false)
+            && (!fixed_key || config::option2bool(key, &Config::get_option(key)))
+            && (!fixed_mode || Self::is_permission_enabled_locally(key))
+    }
+
+    async fn mrdesk_apply_access(&mut self) -> Option<bool> {
+        if !mrdesk_client() || !self.is_remote() {
+            return None;
+        }
+        let accepted = match self.conn_audit_primary_auth {
+            ConnAuditPrimaryAuth::Click => true,
+            ConnAuditPrimaryAuth::TemporaryPassword => false,
+            _ => return None, // keep configured permissions, including permanent passwords
+        };
+        macro_rules! update {
+            ($field:ident, $wire:ident) => {{
+                let name = stringify!($field);
+                let enabled = (accepted || mrdesk_basic(name))
+                    && !self.mrdesk_revoked.contains(name)
+                    && self.mrdesk_switch_allowed(name);
+                if self.$field != enabled {
+                    self.$field = enabled;
+                    self.send_permission(Permission::$wire, enabled).await;
+                }
+            }};
+        }
+        update!(keyboard, Keyboard);
+        update!(clipboard, Clipboard);
+        update!(file, File);
+        update!(audio, Audio);
+        update!(recording, Recording);
+        update!(restart, Restart);
+        update!(privacy_mode, PrivacyMode);
+        update!(block_input, BlockInput);
+        Some(accepted && self.mrdesk_allowed("allow-remote-config-modification"))
+    }
+
     fn permission(
         enable_prefix_option: &str,
         control_permissions: &Option<ControlPermissions>,
     ) -> bool {
+        Self::control_permission(enable_prefix_option, control_permissions)
+            .unwrap_or_else(|| Self::is_permission_enabled_locally(enable_prefix_option))
+    }
+
+    fn control_permission(
+        enable_prefix_option: &str,
+        control_permissions: &Option<ControlPermissions>,
+    ) -> Option<bool> {
         use hbb_common::rendezvous_proto::control_permissions::Permission;
         if let Some(control_permissions) = control_permissions {
             let permission = match enable_prefix_option {
+                "allow-remote-config-modification" => Some(Permission::remote_modify),
                 keys::OPTION_ENABLE_KEYBOARD => Some(Permission::keyboard),
                 keys::OPTION_ENABLE_REMOTE_PRINTER => Some(Permission::remote_printer),
                 keys::OPTION_ENABLE_CLIPBOARD => Some(Permission::clipboard),
@@ -2735,11 +2880,11 @@ impl Connection {
                 if let Some(enabled) =
                     crate::get_control_permission(control_permissions.permissions, permission)
                 {
-                    return enabled;
+                    return Some(enabled);
                 }
             }
         }
-        Self::is_permission_enabled_locally(enable_prefix_option)
+        None
     }
 
     fn update_codec_on_login(&self) {
@@ -6863,6 +7008,24 @@ pub fn get_control_permission_state(
             None => {}
         }
     }
+    drop(control_permissions);
+    if mrdesk_client()
+        && permission == hbb_common::rendezvous_proto::control_permissions::Permission::remote_modify
+    {
+        let sessions = AUTHED_CONNS.lock().unwrap();
+        return mrdesk_settings_state(
+            if has_disable {
+                Some(false)
+            } else if has_enable {
+                Some(true)
+            } else {
+                None
+            },
+            sessions.iter()
+                .filter(|c| c.conn_type == AuthConnType::Remote)
+                .map(|c| c.mrdesk_remote_modify),
+        );
+    }
     if disable_if_has_disabled {
         if has_disable {
             Some(false)
@@ -6882,7 +7045,12 @@ pub fn get_control_permission_state(
     }
 }
 
+fn mrdesk_basic(name: &str) -> bool {
+    matches!(name, "keyboard" | "clipboard" | "file")
+}
+
 pub struct AuthedConn {
+    mrdesk_remote_modify: Option<bool>,
     pub conn_id: i32,
     pub conn_type: AuthConnType,
     pub session_key: SessionKey,
@@ -6936,11 +7104,13 @@ mod raii {
             session_key: SessionKey,
             sender: mpsc::UnboundedSender<Data>,
             lr: LoginRequest,
+            mrdesk_remote_modify: Option<bool>,
         ) -> Self {
             let printer = conn_type == crate::server::AuthConnType::Remote
                 && crate::is_support_remote_print(&lr.version)
                 && lr.my_platform == hbb_common::whoami::Platform::Windows.to_string();
             AUTHED_CONNS.lock().unwrap().push(AuthedConn {
+                mrdesk_remote_modify,
                 conn_id,
                 conn_type,
                 session_key,
@@ -7881,6 +8051,7 @@ mod test {
             session_key,
             sender: mpsc::unbounded_channel().0,
             printer: false,
+            mrdesk_remote_modify: None,
         };
         let mine = key(7, "peer");
         let remote = AuthConnType::Remote;
@@ -7899,5 +8070,32 @@ mod test {
         // is all three fields, and either of those is someone else's screen to lock.
         assert!(!replaced_by(&conn(3, remote, key(8, "peer")), 2, &mine));
         assert!(!replaced_by(&conn(3, remote, key(7, "other")), 2, &mine));
+    }
+}
+
+#[cfg(test)]
+mod mrdesk_access_tests {
+    use super::{mrdesk_basic, mrdesk_settings_state};
+
+    #[test]
+    fn temporary_capabilities_are_an_allowlist() {
+        for name in ["keyboard", "clipboard", "file"] {
+            assert!(mrdesk_basic(name));
+        }
+        for name in ["restart", "block_input", "privacy_mode", "recording", "audio", "unknown"] {
+            assert!(!mrdesk_basic(name));
+        }
+    }
+
+    #[test]
+    fn settings_grant_ends_with_the_accepted_connection() {
+        let state = |p, sessions: &[Option<bool>]| mrdesk_settings_state(p, sessions.iter().copied());
+        assert_eq!(state(None, &[Some(true)]), Some(true));
+        assert_eq!(state(Some(false), &[Some(true)]), Some(false));
+        assert_eq!(state(Some(true), &[Some(false)]), Some(false));
+        assert_eq!(state(None, &[Some(true), Some(false)]), Some(false));
+        assert_eq!(state(None, &[None, Some(true)]), Some(false));
+        assert_eq!(state(None, &[None]), None);
+        assert_eq!(state(None, &[]), None);
     }
 }

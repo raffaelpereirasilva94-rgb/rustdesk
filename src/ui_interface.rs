@@ -1760,6 +1760,11 @@ pub fn max_encrypt_len() -> usize {
 }
 
 pub fn is_remote_modify_enabled_by_control_permissions() -> Option<bool> {
+    #[cfg(windows)]
+    if crate::common::mrdesk_release_profile() == Some("client") && crate::common::is_server_running() {
+        use hbb_common::rendezvous_proto::control_permissions::Permission;
+        return crate::server::get_control_permission_state(Permission::remote_modify, true);
+    }
     *IS_REMOTE_MODIFY_ENABLED_BY_CONTROL_PERMISSIONS
         .lock()
         .unwrap()

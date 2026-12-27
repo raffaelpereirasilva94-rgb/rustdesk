@@ -538,7 +538,11 @@ class _CmHeaderState extends State<_CmHeader>
                           ? client.disconnected
                               ? translate("Disconnected")
                               : translate("Connected")
-                          : "${translate("Request access to your device")}...",
+                          : _mrClient &&
+                                  client.type_() == ClientType.remote &&
+                                  Provider.of<ServerModel>(context).approveMode != 'password'
+                              ? 'Aceitar concede acesso completo nesta sessão'
+                              : "${translate("Request access to your device")}...",
                       style: TextStyle(color: Colors.white),
                     ).marginOnly(right: 8.0),
                     if (client.authorized)
@@ -1230,6 +1234,9 @@ class _CmControlPanel extends StatelessWidget {
   }
 }
 
+bool get _mrClient =>
+    isWindows && const bool.fromEnvironment('MR_CLIENT_PREVIEW') && bind.isIncomingOnly();
+
 void checkClickTime(int id, Function() callback) async {
   if (allowRemoteCMModification()) {
     callback();
@@ -1244,6 +1251,8 @@ void checkClickTime(int id, Function() callback) async {
 }
 
 bool allowRemoteCMModification() {
+  // Approval of a new full-control session stays with the local operator.
+  if (_mrClient) return false;
   return option2bool(kOptionAllowRemoteCmModification,
       bind.mainGetLocalOption(key: kOptionAllowRemoteCmModification));
 }
