@@ -94,7 +94,9 @@ if ($Role -eq 'technician') {
     foreach ($file in @('Cargo.toml','build.rs','generate.py','src')) {
         Copy-Item -LiteralPath (Join-Path $repo "libs\portable\$file") -Destination $packer -Recurse
     }
-    Copy-Item -LiteralPath (Join-Path $repo 'flutter\windows\runner\resources\app_icon.ico') -Destination $resources
+    # Keep the historic recovery package paired with its original artwork.
+    $clientIcon = if ($ClientSourceCommit) { 'app_icon.ico' } else { 'mrdesk_client.ico' }
+    Copy-Item -LiteralPath (Join-Path $repo "flutter\windows\runner\resources\$clientIcon") -Destination (Join-Path $resources 'app_icon.ico')
     Copy-Item -LiteralPath (Join-Path $repo 'res\manifest.xml') -Destination $res
     Copy-Item -LiteralPath (Join-Path $repo 'res\icon.ico') -Destination $res
     $rootLock = Join-Path $repo 'Cargo.lock'

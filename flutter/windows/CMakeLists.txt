@@ -127,6 +127,16 @@ install(CODE "
 install(DIRECTORY "${PROJECT_BUILD_DIR}/${FLUTTER_ASSET_DIR_NAME}"
   DESTINATION "${INSTALL_BUNDLE_DATA_DIR}" COMPONENT Runtime)
 
+# Use the embedded 256px artwork only in the portable Client bundle.
+if(BINARY_NAME STREQUAL "MRDesk-Cliente")
+  install(CODE "
+    file(REMOVE \"${INSTALL_BUNDLE_DATA_DIR}/${FLUTTER_ASSET_DIR_NAME}/assets/icon.png\")
+    " COMPONENT Runtime)
+  install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/runner/resources/mrdesk_client.png"
+    DESTINATION "${INSTALL_BUNDLE_DATA_DIR}/${FLUTTER_ASSET_DIR_NAME}/assets"
+    RENAME icon.png COMPONENT Runtime)
+endif()
+
 # Install the AOT library on non-Debug builds only.
 install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
   CONFIGURATIONS Profile;Release

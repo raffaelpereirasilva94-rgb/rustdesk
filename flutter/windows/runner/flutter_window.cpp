@@ -113,7 +113,7 @@ bool FlutterWindow::AddClientTrayIcon() {
   data.uID = kClientTrayId;
   data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
   data.uCallbackMessage = kClientTrayMessage;
-  data.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON));
+  data.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_TRAY_ICON));
   wcscpy_s(data.szTip, _countof(data.szTip), L"MRDesk Cliente - suporte remoto");
   if (!data.hIcon || !Shell_NotifyIconW(NIM_ADD, &data)) return false;
   client_tray_added_ = true;
