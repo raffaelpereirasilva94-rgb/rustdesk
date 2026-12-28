@@ -4,14 +4,12 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_home_page.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_setting_page.dart';
 import 'package:flutter_hbb/desktop/widgets/mr_client_panel.dart';
-import 'package:flutter_hbb/desktop/widgets/mr_client_startup.dart';
 import 'package:flutter_hbb/desktop/widgets/mr_technician_panel.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:get/get.dart';
 import 'package:window_manager/window_manager.dart';
-import 'package:flutter/services.dart' show MissingPluginException, PlatformException;
 
 import '../../common/shared_state.dart';
 
@@ -42,30 +40,23 @@ class DesktopTabPage extends StatefulWidget {
     await applyMrClientWindowMode(home: true);
   }
 
-  static Future<void> _setPanelCorners(bool home) async {
-    if (!isWindows || !bind.isIncomingOnly()) return;
-    try {
-      await mrClientStartupChannel.invokeMethod<void>('setPanelCorners', home);
-    } on MissingPluginException {
-      // The visual preview runner may have no native Client channel.
-    } on PlatformException catch (error) {
-      debugPrint('MR Client window corners: $error');
-    }
-  }
-
   static Future<void> applyMrClientWindowMode({required bool home}) async {
+    final manageFrame = usesMrClientWindow && !kUseCompatibleUiMode;
     if (home) {
       if (await windowManager.isMaximized()) {
         await windowManager.unmaximize();
       }
       await windowManager.setMaximizable(false);
       await windowManager.setResizable(false);
+      // Hidden title bars reserve native side and bottom margins on Windows.
+      if (manageFrame) await windowManager.setAsFrameless();
       await windowManager.setSize(mrClientWindowSize);
-      await _setPanelCorners(true);
     } else {
-      await _setPanelCorners(false);
       await windowManager.setResizable(true);
       await windowManager.setMaximizable(true);
+      if (manageFrame) {
+        await windowManager.setTitleBarStyle(TitleBarStyle.hidden);
+      }
       await windowManager.setSize(getIncomingOnlySettingsSize());
     }
   }

@@ -34,11 +34,6 @@ class FlutterWindow : public Win32Window {
 
  private:
 #ifdef MRDESK_CLIENT_RELEASE
-  bool UpdatePanelCorners(HWND hwnd);
-  bool panel_corners_ = false;
-  int panel_width_ = 0;
-  int panel_height_ = 0;
-  int panel_diameter_ = 0;
   bool AddClientTrayIcon();
   void RemoveClientTrayIcon();
   void ShowClientWindow();

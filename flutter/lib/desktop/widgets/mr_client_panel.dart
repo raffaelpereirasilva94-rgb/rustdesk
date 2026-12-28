@@ -29,7 +29,6 @@ const _blue = Color(0xFF0755F5);
 const _accent = Color(0xFF4BAEFF);
 const _white = Color(0xFFF2F5FA);
 const _secondary = Color(0xFFAAB8CF);
-const _corner = Radius.circular(12);
 const _wordmark = TextStyle(
   fontFamily: 'Inter',
   fontSize: 29,
@@ -55,7 +54,6 @@ class MrClientHeader extends StatelessWidget {
       height: 40,
       decoration: const BoxDecoration(
         color: _header,
-        borderRadius: BorderRadius.vertical(top: _corner),
         border: Border.fromBorderSide(BorderSide(color: _frame)),
       ),
       padding: const EdgeInsets.symmetric(horizontal: 7),
@@ -121,13 +119,11 @@ class MrClientPanel extends StatelessWidget {
         colorScheme: const ColorScheme.dark(primary: _accent, surface: _card),
         scaffoldBackgroundColor: mrClientPanelBackground,
       ),
-      child: ClipRRect(
-        borderRadius: const BorderRadius.vertical(bottom: _corner),
+      child: ClipRect(
         child: Material(
           color: mrClientPanelBackground,
           child: Container(
             foregroundDecoration: const BoxDecoration(
-              borderRadius: BorderRadius.vertical(bottom: _corner),
               border: Border.fromBorderSide(BorderSide(color: _frame)),
             ),
             child: Column(
