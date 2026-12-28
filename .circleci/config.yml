@@ -8,7 +8,7 @@ parameters:
     default: false
   validation_suite:
     type: enum
-    enum: [all, rust-core, clipboard, flutter, owner-probe, rust-flutter, acl-chrome-probe, flutter-browser, package-verified, visual-preview, client-preview, technician-preview, technician-distribution, client-distribution, technician-msi-upgrade, client-portable-repack]
+    enum: [all, rust-core, clipboard, flutter, owner-probe, rust-flutter, acl-chrome-probe, flutter-browser, package-verified, visual-preview, client-preview, technician-preview, technician-distribution, client-distribution, technician-msi-upgrade, client-portable-repack, client-visual-only]
     default: all
 
 # Default: independent test jobs with native JUnit reports. Distribution and Smarter Testing opt-in; no deploy.
@@ -377,6 +377,34 @@ jobs:
           path: .mr-bridge
           destination: bridge-artifact
 
+  windows-client-visual-input:
+    machine:
+      image: windows-server-2022-gui:current
+      shell: powershell.exe -ExecutionPolicy Bypass
+    resource_class: windows.medium
+    steps:
+      - checkout
+      - run:
+          name: Verify reviewed Client tree and recover pipeline 52 inputs
+          command: |
+            $ErrorActionPreference = 'Stop'
+            try {
+              . .\res\mrdesk\release-env.ps1 -Suite 'client-distribution'
+              python -B .circleci/client_visual.py
+              if ($LASTEXITCODE -ne 0) { throw 'Visual inputs unavailable. Stop.' }
+            } finally {
+              Remove-Item Env:MRDESK_ARTIFACT_TOKEN -ErrorAction SilentlyContinue
+            }
+      - persist_to_workspace:
+          root: .mr-visual-input
+          paths:
+            - src
+            - flutter
+            - target
+            - release-profile.txt
+            - release-features.txt
+            - visual-inputs.txt
+
   windows-core-build:
     machine:
       image: windows-server-2022-gui:current
@@ -731,7 +759,7 @@ jobs:
               & $flutter pub get
               Assert-NativeExit 'Flutter release dependencies'
               $suite = '<< pipeline.parameters.validation_suite >>'
-              $clientRelease = $suite -eq 'client-distribution'
+              $clientRelease = $suite -in @('client-distribution','client-visual-only')
               $technicianRelease = $suite -eq 'technician-distribution'
               $brandedPreview = ('<< parameters.mr_client_preview >>' -eq 'true') -or ('<< parameters.mr_technician_preview >>' -eq 'true') -or $clientRelease -or $technicianRelease
               if ($clientRelease -or $technicianRelease) {
@@ -906,7 +934,11 @@ jobs:
             New-Item -ItemType Directory -Force $stage,$output,$downloads | Out-Null
             Copy-Item -Path (Join-Path $inputApp '*') -Destination $stage -Recurse -Force
             $suite = '<< pipeline.parameters.validation_suite >>'
-            $role = if ($suite -in @('client-distribution','client-portable-repack')) { 'client' } elseif ($suite -eq 'technician-distribution') { 'technician' } else { 'upstream' }
+            $role = if ($suite -in @('client-distribution','client-portable-repack','client-visual-only')) { 'client' } elseif ($suite -eq 'technician-distribution') { 'technician' } else { 'upstream' }
+            if ($suite -eq 'client-visual-only') {
+              Assert-Sha256 (Join-Path $stage 'librustdesk.dll') '17C868F1B0887ADF8E654618A3CC50C37173766B1B3B1DFAE62F8B988EE838A0'
+              Assert-Sha256 (Join-Path $stage 'dylib_virtual_display.dll') '6062AAD596201EB0CCC0A3CC8F1817FA11CCDCEFDDC2C206DBA3F1D1A690036A'
+            }
             $appExe = if ($role -eq 'client') { 'MRDesk-Cliente.exe' } elseif ($role -eq 'technician') { 'MRDesk.exe' } else { 'rustdesk.exe' }
             $required = @($appExe,'librustdesk.dll','flutter_windows.dll','dylib_virtual_display.dll','data\app.so','data\icudtl.dat')
             foreach ($file in $required) {
@@ -1031,6 +1063,11 @@ jobs:
             $buildProvenance = @("source_commit=$revision","config_blob=$configBlob","package_sha256=$archiveHash")
             if ($suite -eq 'client-portable-repack') {
               $buildProvenance = @("source_commit=1846dbe7533fcd30fd7fb259d9a9322bf84be169","packaging_commit=$revision","config_blob=$configBlob","package_sha256=$archiveHash","source_pipeline=42","source_job=137")
+            }
+            if ($suite -eq 'client-visual-only') {
+              $visualEvidence = Get-Content -LiteralPath (Join-Path $workspace 'visual-inputs.txt') -Encoding ASCII
+              $buildProvenance += $visualEvidence
+              $visualEvidence | Add-Content -LiteralPath (Join-Path $output 'distribution-provenance.txt') -Encoding ASCII
             }
             $buildProvenance | Set-Content -LiteralPath (Join-Path $output 'build-provenance.txt') -Encoding ASCII
             Write-Host "PACKAGE_SHA256=$archiveHash"
@@ -2198,6 +2235,8 @@ workflows:
             equal: [technician-msi-upgrade, << pipeline.parameters.validation_suite >>]
         - not:
             equal: [client-portable-repack, << pipeline.parameters.validation_suite >>]
+        - not:
+            equal: [client-visual-only, << pipeline.parameters.validation_suite >>]
     jobs:
       - windows-native-bootstrap
       - windows-rust-core-tests:
@@ -2220,6 +2259,21 @@ workflows:
       - windows-package:
           requires:
             - windows-flutter-build
+
+  client-visual-only:
+    when:
+      and:
+        - << pipeline.parameters.build_distribution >>
+        - not: << pipeline.parameters.smarter_testing >>
+        - equal: [client-visual-only, << pipeline.parameters.validation_suite >>]
+    jobs:
+      - windows-client-visual-input
+      - windows-flutter-tests:
+          requires: [windows-client-visual-input]
+      - windows-flutter-build:
+          requires: [windows-flutter-tests]
+      - windows-package:
+          requires: [windows-flutter-build]
 
   client-portable-repack-v020:
     when:
