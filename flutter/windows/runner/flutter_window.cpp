@@ -20,6 +20,7 @@
 #include "win32_desktop.h"
 #ifdef MRDESK_CLIENT_RELEASE
 #include "mr_client_startup.h"
+#include <flutter_windows.h>
 #include "resource.h"
 #include "utils.h"
 #include <shellapi.h>
@@ -104,6 +105,39 @@ FlutterWindow::~FlutterWindow() {
 }
 
 #ifdef MRDESK_CLIENT_RELEASE
+// Flutter clips its widgets, but the top-level HWND also needs a region.
+// SetWindowRgn may synchronously send size notifications. Cache before calling.
+bool FlutterWindow::UpdatePanelCorners(HWND hwnd) {
+  if (!panel_corners_) {
+    if (!panel_width_) return true;
+    if (!SetWindowRgn(hwnd, nullptr, IsWindowVisible(hwnd))) return false;
+    panel_width_ = panel_height_ = panel_diameter_ = 0;
+    return true;
+  }
+  if (IsIconic(hwnd)) return true;
+  RECT bounds{};
+  if (!GetWindowRect(hwnd, &bounds)) return false;
+  const int width = bounds.right - bounds.left;
+  const int height = bounds.bottom - bounds.top;
+  if (width <= 0 || height <= 0) return true;
+  const UINT dpi = FlutterDesktopGetDpiForMonitor(
+      MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
+  // The Flutter panel uses a radius of 12 logical pixels.
+  const int diameter = MulDiv(24, dpi ? static_cast<int>(dpi) : 96, 96);
+  if (width == panel_width_ && height == panel_height_ &&
+      diameter == panel_diameter_) return true;
+  HRGN region = CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter);
+  if (!region) return false;
+  panel_width_ = width;
+  panel_height_ = height;
+  panel_diameter_ = diameter;
+  if (SetWindowRgn(hwnd, region, IsWindowVisible(hwnd))) return true;
+  // Windows owns the region only on success.
+  DeleteObject(region);
+  panel_width_ = -1;
+  return false;
+}
+
 bool FlutterWindow::AddClientTrayIcon() {
   if (client_tray_added_) return true;
   if (!taskbar_created_) return false;
@@ -205,6 +239,21 @@ bool FlutterWindow::OnCreate() {
     client_startup_channel_->SetMethodCallHandler(
         [this](const flutter::MethodCall<>& call,
                std::unique_ptr<flutter::MethodResult<>> result) {
+          if (call.method_name() == "setPanelCorners") {
+            const auto* home = call.arguments()
+                ? std::get_if<bool>(call.arguments()) : nullptr;
+            if (!home) {
+              result->Error("corners", "Missing panel mode");
+              return;
+            }
+            panel_corners_ = *home;
+            if (UpdatePanelCorners(GetHandle())) {
+              result->Success();
+            } else {
+              result->Error("corners", "Could not update window region");
+            }
+            return;
+          }
           if (call.method_name() == "hideToTray") {
             // Manual close is independent of registration at Windows logon.
             const bool ready = AddClientTrayIcon();
@@ -281,6 +330,10 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
 #ifdef MRDESK_CLIENT_RELEASE
+  // WM_SIZE also follows the DPI-dependent resize in Win32Window.
+  if (panel_corners_ && message == WM_SIZE && wparam != SIZE_MINIMIZED) {
+    UpdatePanelCorners(hwnd);
+  }
   if (client_tray_added_ && message == taskbar_created_) {
     client_tray_added_ = false;
     if (!AddClientTrayIcon()) ShowClientWindow();

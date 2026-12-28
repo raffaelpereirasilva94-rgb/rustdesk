@@ -54,7 +54,7 @@ END
 // remains consistent on all systems.
 #ifdef MRDESK_CLIENT_RELEASE
 IDI_APP_ICON            ICON                    "resources\\mrdesk_client.ico"
-IDI_TRAY_ICON           ICON                    "resources\\app_icon.ico"
+IDI_TRAY_ICON           ICON                    "resources\\mrdesk_client.ico"
 #else
 IDI_APP_ICON            ICON                    "resources\\app_icon.ico"
 #endif

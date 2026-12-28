@@ -530,32 +530,42 @@ class _CmHeaderState extends State<_CmHeader>
                     ),
                   ),
                 SizedBox(height: 10.0),
-                FittedBox(
-                    child: Row(
-                  children: [
-                    Text(
-                      client.authorized
-                          ? client.disconnected
-                              ? translate("Disconnected")
-                              : translate("Connected")
-                          : _mrClient &&
-                                  client.type_() == ClientType.remote &&
-                                  Provider.of<ServerModel>(context).approveMode != 'password'
-                              ? 'Aceitar concede acesso completo nesta sessão'
-                              : "${translate("Request access to your device")}...",
-                      style: TextStyle(color: Colors.white),
-                    ).marginOnly(right: 8.0),
-                    if (client.authorized)
-                      Obx(
-                        () => Text(
-                          formatDurationToTime(
-                            Duration(seconds: _time.value),
+                if (!client.authorized &&
+                    _mrClient &&
+                    client.type_() == ClientType.remote &&
+                    Provider.of<ServerModel>(context).approveMode != 'password')
+                  const Text(
+                    'Aceitar concede acesso\ncompleto nesta sessão.',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 13,
+                      height: 1.2,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  )
+                else
+                  FittedBox(
+                      child: Row(
+                    children: [
+                      Text(
+                        client.authorized
+                            ? client.disconnected
+                                ? translate("Disconnected")
+                                : translate("Connected")
+                            : "${translate("Request access to your device")}...",
+                        style: TextStyle(color: Colors.white),
+                      ).marginOnly(right: 8.0),
+                      if (client.authorized)
+                        Obx(
+                          () => Text(
+                            formatDurationToTime(
+                              Duration(seconds: _time.value),
+                            ),
+                            style: TextStyle(color: Colors.white),
                           ),
-                          style: TextStyle(color: Colors.white),
-                        ),
-                      )
-                  ],
-                ))
+                        )
+                    ],
+                  ))
               ],
             ),
           ),

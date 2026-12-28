@@ -20,7 +20,7 @@ bool get useMrClientLayout =>
 
 // Compact Windows client window; logical pixels follow display scaling.
 const mrClientWindowSize = Size(320, 440);
-const _background = Color(0xFF081426);
+const mrClientPanelBackground = Color(0xFF081426);
 const _header = Color(0xFF0B1528);
 const _card = Color(0xFF142238);
 const _border = Color(0xFF24354D);
@@ -29,7 +29,14 @@ const _blue = Color(0xFF0755F5);
 const _accent = Color(0xFF4BAEFF);
 const _white = Color(0xFFF2F5FA);
 const _secondary = Color(0xFFAAB8CF);
-const _corner = Radius.circular(14);
+const _corner = Radius.circular(12);
+const _wordmark = TextStyle(
+  fontFamily: 'Inter',
+  fontSize: 29,
+  height: 1,
+  fontWeight: FontWeight.w600,
+  color: _white,
+);
 
 void quitMrClient() {
   // Match the existing incoming-only Quit action and portable-service cleanup.
@@ -112,12 +119,12 @@ class MrClientPanel extends StatelessWidget {
     return Theme(
       data: ThemeData(brightness: Brightness.dark, fontFamily: 'Inter').copyWith(
         colorScheme: const ColorScheme.dark(primary: _accent, surface: _card),
-        scaffoldBackgroundColor: _background,
+        scaffoldBackgroundColor: mrClientPanelBackground,
       ),
       child: ClipRRect(
         borderRadius: const BorderRadius.vertical(bottom: _corner),
         child: Material(
-          color: _background,
+          color: mrClientPanelBackground,
           child: Container(
             foregroundDecoration: const BoxDecoration(
               borderRadius: BorderRadius.vertical(bottom: _corner),
@@ -171,7 +178,6 @@ class MrClientPanel extends StatelessWidget {
                                               label: 'Seu ID',
                                               value: idReady ? id : 'Gerando...',
                                               action: 'Copiar ID',
-                                              leadingIcon: Icons.desktop_windows_outlined,
                                               actionIcon: Icons.copy_outlined,
                                               onTap: idReady ? () async {
                                                 await Clipboard.setData(ClipboardData(
@@ -182,12 +188,11 @@ class MrClientPanel extends StatelessWidget {
                                             const SizedBox(height: 10),
                                             _CredentialCard(
                                               label: 'Senha de uso único',
-                                              value: showPassword
+                                              value: showPassword && password.isNotEmpty
                                                   ? (password == translate('Generating ...')
                                                       ? 'Gerando...' : password)
                                                   : '—',
                                               action: 'Gerar nova senha',
-                                              leadingIcon: Icons.vpn_key_outlined,
                                               actionIcon: Icons.refresh_rounded,
                                               onTap: showPassword
                                                   ? () { bind.mainUpdateTemporaryPassword(); }
@@ -205,7 +210,7 @@ class MrClientPanel extends StatelessWidget {
                                       textAlign: TextAlign.center,
                                       style: TextStyle(
                                         color: _secondary,
-                                        fontSize: 10,
+                                        fontSize: 10.5,
                                         fontWeight: FontWeight.w400,
                                         height: 1.25,
                                       ),
@@ -245,13 +250,30 @@ class _Brand extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return SizedBox(
-      height: 120,
+      height: 118,
       width: double.infinity,
       child: Stack(
         alignment: Alignment.topCenter,
         children: [
           const Positioned.fill(child: CustomPaint(painter: _BlueWavePainter())),
-          const Positioned(top: 7, child: MrDeskBrandIcon(size: 86)),
+          const Positioned(
+            left: 17,
+            right: 17,
+            top: 14,
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text('MR', style: _wordmark),
+                  SizedBox(width: 8),
+                  ExcludeSemantics(child: MrDeskBrandIcon(size: 54)),
+                  SizedBox(width: 8),
+                  Text('Desk', style: _wordmark),
+                ],
+              ),
+            ),
+          ),
         ],
       ),
     );
@@ -266,14 +288,14 @@ class _BlueWavePainter extends CustomPainter {
     final w = size.width;
     final h = size.height;
     final wave = Path()
-      ..moveTo(0, h * .78)
-      ..cubicTo(w * .22, h * .50, w * .32, h * .92, w * .52, h * .90)
-      ..cubicTo(w * .72, h * .88, w * .82, h * .62, w, h * .58);
+      ..moveTo(0, h * .76)
+      ..cubicTo(w * .20, h * .46, w * .31, h * .91, w * .52, h * .90)
+      ..cubicTo(w * .70, h * .90, w * .83, h * .59, w, h * .59);
     final shader = const LinearGradient(
       colors: [
         Color(0x001755EF),
         Color(0xFF0755F5),
-        Color(0xFF4BAEFF),
+        Color(0xFF56D9FF),
         Color(0xFF0755F5),
         Color(0x001755EF),
       ],
@@ -298,12 +320,11 @@ class _CredentialCard extends StatelessWidget {
     required this.label,
     required this.value,
     required this.action,
-    required this.leadingIcon,
     required this.actionIcon,
     required this.onTap,
   });
   final String label, value, action;
-  final IconData leadingIcon, actionIcon;
+  final IconData actionIcon;
   final VoidCallback? onTap;
 
   @override
@@ -315,13 +336,9 @@ class _CredentialCard extends StatelessWidget {
         borderRadius: BorderRadius.circular(12),
         border: Border.all(color: _border),
       ),
-      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 8),
       child: Row(
         children: [
-          Icon(leadingIcon, size: 26, color: _accent),
-          const SizedBox(width: 10),
-          Container(width: 1, height: 34, color: _border),
-          const SizedBox(width: 10),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -346,7 +363,7 @@ class _CredentialCard extends StatelessWidget {
                         maxLines: 1,
                         softWrap: false,
                         style: const TextStyle(
-                            color: _white, fontSize: 22,
+                            color: _white, fontSize: 20,
                             fontWeight: FontWeight.w500)),
                   ),
                 ),
@@ -383,8 +400,8 @@ class _ExitButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final shape = RoundedRectangleBorder(borderRadius: BorderRadius.circular(12));
     return SizedBox(
-      width: 188,
-      height: 39,
+      width: 190,
+      height: 40,
       child: DecoratedBox(
         decoration: BoxDecoration(
           gradient: const LinearGradient(
@@ -416,7 +433,7 @@ class _ExitButton extends StatelessWidget {
             }),
           ),
           child: const Text('Sair',
-              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500)),
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
         ),
       ),
     );

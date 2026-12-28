@@ -4,13 +4,14 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_home_page.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_setting_page.dart';
 import 'package:flutter_hbb/desktop/widgets/mr_client_panel.dart';
+import 'package:flutter_hbb/desktop/widgets/mr_client_startup.dart';
 import 'package:flutter_hbb/desktop/widgets/mr_technician_panel.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:get/get.dart';
 import 'package:window_manager/window_manager.dart';
-// import 'package:flutter/services.dart';
+import 'package:flutter/services.dart' show MissingPluginException, PlatformException;
 
 import '../../common/shared_state.dart';
 
@@ -41,6 +42,17 @@ class DesktopTabPage extends StatefulWidget {
     await applyMrClientWindowMode(home: true);
   }
 
+  static Future<void> _setPanelCorners(bool home) async {
+    if (!isWindows || !bind.isIncomingOnly()) return;
+    try {
+      await mrClientStartupChannel.invokeMethod<void>('setPanelCorners', home);
+    } on MissingPluginException {
+      // The visual preview runner may have no native Client channel.
+    } on PlatformException catch (error) {
+      debugPrint('MR Client window corners: $error');
+    }
+  }
+
   static Future<void> applyMrClientWindowMode({required bool home}) async {
     if (home) {
       if (await windowManager.isMaximized()) {
@@ -49,7 +61,9 @@ class DesktopTabPage extends StatefulWidget {
       await windowManager.setMaximizable(false);
       await windowManager.setResizable(false);
       await windowManager.setSize(mrClientWindowSize);
+      await _setPanelCorners(true);
     } else {
+      await _setPanelCorners(false);
       await windowManager.setResizable(true);
       await windowManager.setMaximizable(true);
       await windowManager.setSize(getIncomingOnlySettingsSize());
@@ -143,9 +157,9 @@ class _DesktopTabPageState extends State<DesktopTabPage> {
 
   @override
   Widget build(BuildContext context) {
-    final tabWidget = Container(
+    Widget buildTabs(Color background) => Container(
         child: Scaffold(
-            backgroundColor: Theme.of(context).colorScheme.background,
+            backgroundColor: background,
             body: DesktopTab(
               controller: tabController,
               mainHomeHeader: useMrClientLayout
@@ -167,6 +181,12 @@ class _DesktopTabPageState extends State<DesktopTabPage> {
                 ),
               ),
             )));
+    final background = Theme.of(context).colorScheme.background;
+    final tabWidget = useMrClientLayout
+        ? Obx(() => buildTabs(tabController.state.value.selected == 0
+            ? mrClientPanelBackground
+            : background))
+        : buildTabs(background);
     return isMacOS || kUseCompatibleUiMode
         ? tabWidget
         : Obx(
