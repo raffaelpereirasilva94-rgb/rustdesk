@@ -2,6 +2,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter_hbb/common/widgets/mr_desk_icon_button.dart';
+import 'package:flutter_hbb/desktop/widgets/mr_desk_brand_icon.dart';
 
 const mrDeskRemoteTabsMethod = 'mrdesk_remote_tabs_v1';
 
@@ -357,16 +358,27 @@ class MrDeskWordmark extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final dark = Theme.of(context).brightness == Brightness.dark;
-    return Text.rich(
-      TextSpan(children: [
-        const TextSpan(text: 'MR', style: TextStyle(color: Color(0xFF5B7FE5))),
-        TextSpan(text: 'Desk', style: TextStyle(color: dark
-            ? const Color(0xFFFCFCFC) : const Color(0xFF172033))),
-      ]),
-      style: const TextStyle(fontFamily: 'Inter', fontSize: 16,
-        fontWeight: FontWeight.w500, letterSpacing: -0.3),
-      maxLines: 1,
-      softWrap: false,
+    final style = TextStyle(
+      fontFamily: 'Inter',
+      fontSize: 16,
+      fontWeight: FontWeight.w600,
+      letterSpacing: -0.3,
+      color: dark ? const Color(0xFFFCFCFC) : const Color(0xFF172033),
+    );
+    return Semantics(
+      label: 'MRDesk',
+      child: ExcludeSemantics(
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text('MR', style: style, maxLines: 1, softWrap: false),
+            const SizedBox(width: 4),
+            const MrDeskBrandIcon(size: 24),
+            const SizedBox(width: 4),
+            Text('Desk', style: style, maxLines: 1, softWrap: false),
+          ],
+        ),
+      ),
     );
   }
 }

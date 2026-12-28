@@ -339,18 +339,34 @@ void main() {
       debugDefaultTargetPlatformOverride = previousPlatform;
     }
   });
-  testWidgets('wordmark matches approved typography and colors', (tester) async {
-    await tester.pumpWidget(MaterialApp(theme: ThemeData.dark(), home: const Scaffold(body: MrDeskWordmark())));
-    final text = tester.widget<Text>(find.descendant(
-      of: find.byType(MrDeskWordmark), matching: find.byType(Text)));
-    final span = text.textSpan as TextSpan;
-    expect(span.toPlainText(), 'MRDesk');
-    expect(text.style!.fontSize, 16);
-    expect(text.style!.fontFamily, 'Inter');
-    expect(text.style!.fontWeight, FontWeight.w500);
-    expect(text.style!.letterSpacing, -0.3);
-    expect((span.children![0] as TextSpan).style!.color, const Color(0xFF5B7FE5));
-    expect((span.children![1] as TextSpan).style!.color, const Color(0xFFFCFCFC));
+  testWidgets('wordmark matches approved symbol and typography', (tester) async {
+    await tester.pumpWidget(MaterialApp(
+      theme: ThemeData.dark(),
+      home: const Scaffold(body: MrDeskWordmark()),
+    ));
+    await tester.pumpAndSettle();
+    final wordmark = find.byType(MrDeskWordmark);
+    final mr = find.descendant(of: wordmark, matching: find.text('MR'));
+    final desk = find.descendant(of: wordmark, matching: find.text('Desk'));
+    final icon = find.descendant(of: wordmark, matching: find.byType(Image));
+    expect(mr, findsOneWidget);
+    expect(desk, findsOneWidget);
+    expect(icon, findsOneWidget);
+    final image = tester.widget<Image>(icon);
+    expect(image.image, isA<AssetImage>());
+    expect((image.image as AssetImage).assetName, 'assets/icon.png');
+    expect(tester.getSize(icon), const Size(24, 24));
+    expect(tester.getRect(icon).left - tester.getRect(mr).right, 4);
+    expect(tester.getRect(desk).left - tester.getRect(icon).right, 4);
+    for (final label in [mr, desk]) {
+      final style = tester.widget<Text>(label).style!;
+      expect(style.fontSize, 16);
+      expect(style.fontFamily, 'Inter');
+      expect(style.fontWeight, FontWeight.w600);
+      expect(style.letterSpacing, -0.3);
+      expect(style.color, const Color(0xFFFCFCFC));
+    }
+    expect(tester.takeException(), isNull);
   });
   testWidgets('wordmark and technician palette follow light and dark themes', (tester) async {
     for (final brightness in [Brightness.dark, Brightness.light, Brightness.dark]) {
@@ -363,16 +379,18 @@ void main() {
       ));
       // MaterialApp animates theme changes. Assert only after the transition.
       await tester.pumpAndSettle();
-      expect(Theme.of(tester.element(find.byType(MrDeskWordmark))).brightness,
-          brightness);
-      final text = tester.widget<Text>(find.descendant(
-        of: find.byType(MrDeskWordmark), matching: find.byType(Text)));
-      final span = text.textSpan as TextSpan;
-      expect((span.children![1] as TextSpan).style!.color,
-          dark ? const Color(0xFFFCFCFC) : const Color(0xFF172033));
+      final wordmark = find.byType(MrDeskWordmark);
+      expect(Theme.of(tester.element(wordmark)).brightness, brightness);
+      for (final label in ['MR', 'Desk']) {
+        final text = tester.widget<Text>(find.descendant(
+          of: wordmark, matching: find.text(label)));
+        expect(text.style!.color,
+            dark ? const Color(0xFFFCFCFC) : const Color(0xFF172033));
+      }
       final palette = MrDeskTechnicianPalette(dark);
       expect(palette.background, dark ? const Color(0xFF0E1421) : const Color(0xFFF6F8FC));
       expect(palette.foreground, dark ? const Color(0xFFF8FAFC) : const Color(0xFF172033));
+      expect(tester.takeException(), isNull);
     }
   });
   testWidgets('device ID is centered, highlighted and copy remains available', (tester) async {
