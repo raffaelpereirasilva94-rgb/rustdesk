@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_hbb/desktop/widgets/mr_desk_discovery.dart';
 import 'package:flutter_hbb/desktop/widgets/mr_technician_chrome.dart';
@@ -80,8 +81,12 @@ void main() {
     }
   });
 
-  testWidgets('compact Discovery artwork fits both themes and calls the opener',
+  testWidgets('bundled Discovery paint artwork is readable and fits both themes',
       (tester) async {
+    await tester.runAsync(() async {
+      final asset = await rootBundle.load(mrDeskDiscoveryPaintAsset);
+      expect(asset.lengthInBytes, greaterThan(0));
+    });
     for (final brightness in Brightness.values) {
       for (final width in [236.0, 388.0]) {
         var taps = 0;
@@ -90,8 +95,9 @@ void main() {
             child: MrDeskDiscoveryCard(onOpen: () => taps++),
           ))),
         ));
-        expect(find.byWidgetPredicate((widget) => widget is CustomPaint &&
-            widget.painter is MrDeskDiscoveryRibbon), findsOneWidget);
+        await tester.pumpAndSettle();
+        expect(find.byWidgetPredicate((widget) => widget is Image &&
+            widget.image == const AssetImage(mrDeskDiscoveryPaintAsset)), findsOneWidget);
         await tester.tap(find.text('Saiba mais'));
         expect(taps, 1);
         expect(tester.takeException(), isNull);

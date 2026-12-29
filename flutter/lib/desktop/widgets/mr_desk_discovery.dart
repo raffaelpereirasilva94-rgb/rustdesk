@@ -1,4 +1,3 @@
-import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/widgets/mr_desk_icon_button.dart';
 import 'mr_desk_brand_icon.dart';
@@ -10,63 +9,29 @@ double mrDeskDiscoveryWidth(double available, double cardWidth) {
   return remaining >= cardWidth ? remaining : cardWidth;
 }
 
-// Original MRDesk artwork shared by the card and the full Discovery tab.
-class MrDeskDiscoveryRibbon extends CustomPainter {
-  const MrDeskDiscoveryRibbon({required this.dark});
-  final bool dark;
+// Bundled, original liquid-paint artwork. No network or image cache on disk
+// is needed, and the dark fallback remains readable even if decoding fails.
+const mrDeskDiscoveryPaintAsset = 'assets/mrdesk_discovery_paint.webp';
 
-  @override
-  void paint(Canvas canvas, Size size) {
-    if (size.isEmpty) return;
-    final w = size.width, h = size.height;
-    final rect = Offset.zero & size;
-    final unit = math.min(w, h);
-    final colors = [
-      const Color(0xFF5468D8), const Color(0xFF22BBD2),
-      const Color(0xFF256DE0), const Color(0xFF956CE3),
-      const Color(0xFFF0B65D),
-    ];
-    final offsets = [-.13, -.065, 0.0, .065, .13];
-    canvas.save();
-    canvas.clipRect(rect);
-    for (var i = 0; i < colors.length; i++) {
-      final y = offsets[i] * unit;
-      final path = Path()..moveTo(w * .10, h * 1.13 + y)
-        ..cubicTo(w * .44, h * 1.04 + y, w * .62, h * .80 + y,
-          w * .71, h * .53 + y)
-        ..cubicTo(w * .80, h * .18 + y, w * .92, h * .12 + y,
-          w * 1.12, h * .21 + y);
-      canvas.drawPath(path, Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = unit * .094
-        ..strokeCap = StrokeCap.round
-        ..shader = LinearGradient(begin: Alignment.bottomLeft,
-          end: Alignment.topRight, colors: [
-            colors[i].withOpacity(dark ? .20 : .13),
-            colors[i].withOpacity(dark ? .74 : .52),
-            colors[i].withOpacity(dark ? .91 : .69),
-          ]).createShader(rect));
-    }
-    canvas.restore();
-  }
-
-  @override
-  bool shouldRepaint(covariant MrDeskDiscoveryRibbon oldDelegate) =>
-      oldDelegate.dark != dark;
-}
-
-Widget _discoveryBackground(BuildContext context, Widget child) {
-  final dark = Theme.of(context).brightness == Brightness.dark;
-  return DecoratedBox(
-    decoration: BoxDecoration(gradient: LinearGradient(
+Widget _discoveryBackground(Widget child) => Stack(
+  fit: StackFit.expand,
+  children: [
+    const DecoratedBox(decoration: BoxDecoration(gradient: LinearGradient(
       begin: Alignment.topLeft, end: Alignment.bottomRight,
-      colors: dark
-          ? const [Color(0xFF111D30), Color(0xFF1B3455)]
-          : const [Color(0xFFF5F8FF), Color(0xFFDCE8FA)],
-    )),
-    child: CustomPaint(painter: MrDeskDiscoveryRibbon(dark: dark), child: child),
-  );
-}
+      colors: [Color(0xFF091528), Color(0xFF1B3455)],
+    ))),
+    Image.asset(mrDeskDiscoveryPaintAsset,
+      fit: BoxFit.cover, alignment: Alignment.centerRight,
+      excludeFromSemantics: true, filterQuality: FilterQuality.medium,
+      errorBuilder: (_, __, ___) => const SizedBox.shrink()),
+    const DecoratedBox(decoration: BoxDecoration(gradient: LinearGradient(
+      begin: Alignment.centerLeft, end: Alignment.centerRight,
+      stops: [0, .58, 1],
+      colors: [Color(0xCC091528), Color(0x66091528), Color(0x08091528)],
+    ))),
+    child,
+  ],
+);
 
 class MrDeskDiscoveryCard extends StatelessWidget {
   const MrDeskDiscoveryCard({super.key, required this.onOpen});
@@ -74,10 +39,9 @@ class MrDeskDiscoveryCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final dark = Theme.of(context).brightness == Brightness.dark;
-    final foreground = dark ? const Color(0xFFF4F8FF) : const Color(0xFF17335B);
-    final muted = dark ? const Color(0xFFB8CDF0) : const Color(0xFF45628B);
-    return _discoveryBackground(context, Padding(
+    const foreground = Color(0xFFF4F8FF);
+    const muted = Color(0xFFD8E5FA);
+    return _discoveryBackground(Padding(
       padding: const EdgeInsets.all(15),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Text('Discovery', style: TextStyle(
@@ -153,7 +117,8 @@ class _MrDeskDiscoveryPageState extends State<MrDeskDiscoveryPage> {
   @override
   Widget build(BuildContext context) {
     final p = MrDeskTechnicianPalette(Theme.of(context).brightness == Brightness.dark);
-    return _discoveryBackground(context, SingleChildScrollView(
+    const artwork = MrDeskTechnicianPalette(true);
+    return _discoveryBackground(SingleChildScrollView(
       key: const PageStorageKey('mrdesk-discovery-scroll'),
       padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 38),
       child: Center(child: ConstrainedBox(
@@ -163,18 +128,18 @@ class _MrDeskDiscoveryPageState extends State<MrDeskDiscoveryPage> {
             const MrDeskBrandIcon(size: 48),
             const SizedBox(width: 14),
             Expanded(child: Text('Discovery MRDesk 1', style: TextStyle(
-              color: p.foreground, fontSize: 17, fontWeight: FontWeight.w600))),
+              color: artwork.foreground, fontSize: 17, fontWeight: FontWeight.w600))),
           ]),
           const SizedBox(height: 16),
           Text('Bem-vindo ao MRDesk', style: TextStyle(
-            fontSize: 38, height: 1.13, fontWeight: FontWeight.w700, color: p.foreground)),
+            fontSize: 38, height: 1.13, fontWeight: FontWeight.w700, color: artwork.foreground)),
           const SizedBox(height: 12),
           ConstrainedBox(constraints: const BoxConstraints(maxWidth: 640),
             child: Text('Acesso remoto e suporte técnico em um só lugar.',
-              style: TextStyle(fontSize: 18, color: p.muted))),
+              style: TextStyle(fontSize: 18, color: artwork.muted))),
           const SizedBox(height: 32),
           Text('Recursos do MRDesk', style: TextStyle(
-            color: p.foreground, fontSize: 23, fontWeight: FontWeight.w600)),
+            color: artwork.foreground, fontSize: 23, fontWeight: FontWeight.w600)),
           const SizedBox(height: 14),
           LayoutBuilder(builder: (context, bounds) {
             final columns = bounds.maxWidth >= 810 ? 3 : bounds.maxWidth >= 540 ? 2 : 1;
@@ -213,7 +178,7 @@ class _MrDeskDiscoveryPageState extends State<MrDeskDiscoveryPage> {
           )),
           const SizedBox(height: 22),
           Text('MR Automação Comercial · Baseado no RustDesk Open Source.',
-            style: TextStyle(color: p.muted, fontSize: 12)),
+            style: TextStyle(color: artwork.muted, fontSize: 12)),
         ]),
       )),
     ));
