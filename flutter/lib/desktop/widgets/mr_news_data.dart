@@ -89,6 +89,16 @@ Future<Map<String,String>> consultCompany(http.Client client, String value) asyn
   };
 }
 
+// Personal reader only. Keep these endpoints out of the team build.
+final personalTechnologyFeed = Uri.parse(
+  'https://news.google.com/rss/search?q=tecnologia&hl=pt-BR&gl=BR&ceid=BR:pt-419',
+);
+const personalWeatherCity = 'Magé, RJ';
+final personalWeatherEndpoint = Uri.https('api.open-meteo.com', '/v1/forecast', {
+  'latitude': '-22.65278',
+  'longitude': '-43.04056',
+});
+
 class TechStory {
   const TechStory(this.title, this.publisher, this.url, this.cover);
   final String title, publisher;
@@ -124,7 +134,13 @@ List<TechStory> parseTechFeed(String xml) {
         if (cover != null) break;
       }
     }
-    stories.add(TechStory(title, publisher.isEmpty ? url.host : publisher, url, cover));
+    // Google News often appends the publisher already shown above the headline.
+    final suffix = ' - $publisher';
+    final headline = publisher.isNotEmpty && title.endsWith(suffix) &&
+            title.length > suffix.length
+        ? title.substring(0, title.length - suffix.length)
+        : title;
+    stories.add(TechStory(headline, publisher.isEmpty ? url.host : publisher, url, cover));
     if (stories.length == 5) break;
   }
   return stories;

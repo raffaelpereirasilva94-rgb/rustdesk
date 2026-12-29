@@ -11,6 +11,8 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/widgets/mr_client_panel.dart';
 import 'package:flutter_hbb/desktop/widgets/mr_technician_chrome.dart';
 import 'package:flutter_hbb/desktop/widgets/mrdesk_update_notice.dart';
+import 'package:flutter_hbb/desktop/widgets/mr_news_data.dart'
+    show personalTechnologyFeed, personalWeatherCity, personalWeatherEndpoint;
 import 'package:flutter_hbb/desktop/widgets/mr_technician_news.dart';
 import 'package:flutter_hbb/desktop/widgets/mr_technician_windows.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
@@ -343,7 +345,11 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
                   padding: const EdgeInsets.fromLTRB(24, 18, 24, 20),
                   child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
                     if (selected == _news) ...[
-                      const MrTechnicianNews(),
+                      MrTechnicianNews(
+                        feed: personalTechnologyFeed,
+                        weatherEndpoint: personalWeatherEndpoint,
+                        city: personalWeatherCity,
+                      ),
                       if (_visible(0)) ...[
                         const SizedBox(height: 22),
                         Row(children: [
