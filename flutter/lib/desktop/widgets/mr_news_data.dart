@@ -278,7 +278,8 @@ Uri? parseArticleImage(String markup, Uri article) {
 const _publisherFeeds = <String, String>{
   'revistapegn.globo.com': 'https://revistapegn.globo.com/rss/pegn',
   'g1.globo.com': 'https://g1.globo.com/rss/g1/',
-  'cnnbrasil.com.br': 'https://www.cnnbrasil.com.br/feed/',
+  // The public www feed redirects Dart clients to the publisher's admin feed.
+  'cnnbrasil.com.br': 'https://admin.cnnbrasil.com.br/feed/',
   'economia.uol.com.br': 'https://rss.uol.com.br/feed/economia.xml',
 };
 

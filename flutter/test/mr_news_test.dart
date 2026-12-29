@@ -242,6 +242,8 @@ void main() {
     final client = MockClient((request) async {
       calls.add(request.url.toString());
       if (request.url.path == '/feed/') {
+        expect(request.url.host, 'admin.cnnbrasil.com.br');
+        expect(request.followRedirects, isFalse);
         return http.Response.bytes(utf8.encode(
             '<rss><channel><item><title>Notícia</title>'
             '<link>https://www.cnnbrasil.com.br/story</link>'
@@ -252,7 +254,7 @@ void main() {
     });
     addTearDown(client.close);
     expect((await readStoryImage(client, story)).toString(), 'https://cdn.example.org/main.jpg');
-    expect(calls, ['https://www.cnnbrasil.com.br/feed/', 'https://www.cnnbrasil.com.br/story']);
+    expect(calls, ['https://admin.cnnbrasil.com.br/feed/', 'https://www.cnnbrasil.com.br/story']);
   });
 
   test('unavailable publisher feed falls back to normal Google handling', () async {
@@ -279,6 +281,8 @@ void main() {
     final client = MockClient((request) async {
       calls.add(request.url.toString());
       if (request.url.path == '/feed/') {
+        expect(request.url.host, 'admin.cnnbrasil.com.br');
+        expect(request.followRedirects, isFalse);
         return http.Response.bytes(utf8.encode('''<rss xmlns:content="http://purl.org/rss/1.0/modules/content/">
           <channel><item><title>Notícia de café</title>
           <link>https://www.cnnbrasil.com.br/agro/story/</link>
@@ -296,7 +300,7 @@ void main() {
       'https://admin.cnnbrasil.com.br/main.jpg',
       'https://admin.cnnbrasil.com.br/thumb.jpg?w=200',
     ]);
-    expect(calls, ['https://www.cnnbrasil.com.br/feed/',
+    expect(calls, ['https://admin.cnnbrasil.com.br/feed/',
       'https://www.cnnbrasil.com.br/agro/story/']);
     metadataAvailable = false;
     expect((await readStoryImage(client, story)).toString(),
