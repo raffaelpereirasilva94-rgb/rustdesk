@@ -6,16 +6,47 @@ import 'package:flutter_hbb/desktop/widgets/mr_desk_brand_icon.dart';
 
 const mrDeskRemoteTabsMethod = 'mrdesk_remote_tabs_v1';
 
-// The remote ID is always the primary device label. Names remain available
-// as secondary metadata without changing the ID used for connections.
+// A saved alias labels the card, while the native remote ID remains the
+// actual connection target. Hostnames never replace an unnamed card's ID.
 ({String title, String tooltip}) mrDeskDeviceIdentity(String id,
     {String alias = '', String hostname = ''}) {
-  final title = formatID(id);
-  final name = alias.isNotEmpty ? alias : hostname;
+  final formattedId = formatID(id);
+  final savedName = alias.trim();
+  final name = savedName.isNotEmpty ? savedName : hostname;
   return (
-    title: title,
-    tooltip: name.isEmpty || name == title ? title : '$name • $title',
+    title: savedName.isNotEmpty ? savedName : formattedId,
+    tooltip: name.isEmpty || name == formattedId
+        ? formattedId : '$name • $formattedId',
   );
+}
+
+// Local history search: literal name/ID, or a numeric ID/CNPJ with or
+// without separators. Preserve leading zeros and never query an external API.
+bool mrDeskRecentMatches(String id, String alias, String query) {
+  final needle = query.trim().toLowerCase();
+  if (needle.isEmpty) return true;
+  if (id.toLowerCase().contains(needle) || alias.toLowerCase().contains(needle)) {
+    return true;
+  }
+  if (!RegExp(r'^[0-9.\s/\-]+$').hasMatch(needle)) return false;
+  final digits = needle.replaceAll(RegExp(r'[^0-9]'), '');
+  if (digits.isEmpty) return false;
+  bool numericMatch(String value) =>
+      RegExp(r'[0-9][0-9.\s/\-]*').allMatches(value).any((part) =>
+          part.group(0)!.replaceAll(RegExp(r'[^0-9]'), '').contains(digits));
+  return numericMatch(id) || numericMatch(alias);
+}
+
+// Keep the native recency order and one card per device, with no display cap.
+List<T> mrDeskRecentDevices<T>(Iterable<T> peers, {
+    required String Function(T) idOf, required String Function(T) aliasOf,
+    required String query}) {
+  final seen = <String>{};
+  return peers.where((peer) {
+    final id = idOf(peer);
+    return id.isNotEmpty && seen.add(id) &&
+        mrDeskRecentMatches(id, aliasOf(peer), query);
+  }).toList();
 }
 
 class MrDeskSession {
@@ -339,6 +370,45 @@ class MrDeskDeviceCollection extends StatelessWidget {
       ]);
     },
   );
+}
+
+// Recent history is allowed to grow without a card limit. Build only the
+// visible rows while retaining the approved large/compact/list dimensions.
+class MrDeskRecentHistory extends StatelessWidget {
+  const MrDeskRecentHistory({super.key, required this.mode,
+    required this.itemCount, required this.itemBuilder, this.controller});
+  final MrDeskDeviceView mode;
+  final int itemCount;
+  final IndexedWidgetBuilder itemBuilder;
+  final ScrollController? controller;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(builder: (context, bounds) {
+    final available = math.max(0.0, bounds.maxWidth - 48);
+    final width = mrDeskViewCardWidth(available, mode);
+    final list = mode == MrDeskDeviceView.list;
+    final gap = list ? 4.0 : 12.0;
+    final columns = list ? 1 : math.max(1, ((available + 12) / (width + 12)).floor());
+    final rows = (itemCount + columns - 1) ~/ columns;
+    return ListView.builder(
+      controller: controller,
+      padding: const EdgeInsets.fromLTRB(24, 18, 24, 20),
+      itemCount: rows,
+      itemBuilder: (context, row) {
+        final start = row * columns;
+        final end = math.min(start + columns, itemCount);
+        return Padding(
+          padding: EdgeInsets.only(bottom: row == rows - 1 ? 0 : gap),
+          child: list ? itemBuilder(context, start) : Row(children: [
+            for (var i = start; i < end; i++) ...[
+              if (i != start) const SizedBox(width: 12),
+              SizedBox(width: width, child: itemBuilder(context, i)),
+            ],
+          ]),
+        );
+      },
+    );
+  });
 }
 
 enum MrDeskServerState { ready, connecting, disconnected, unavailable }

@@ -96,12 +96,19 @@ class _NewsState extends State<MrTechnicianNews> {
     });
   }
 
+  Future<void> _updateDetails(MrDeskUpdateResult result) {
+    final download = mrDeskDownloadFor(result, mrDeskDownloadStatus.value);
+    return showMrDeskUpdateDetails(context, result,
+      downloadVerified: download?.verified == true,
+      downloadPending: download?.pending == true);
+  }
+
   Future<void> _check() async {
     if (_checking) return;
     setState(() => _checking = true);
     try {
       final result = await checkMrDeskUpdate();
-      if (mounted) await showMrDeskUpdateDetails(context, result);
+      if (mounted) await _updateDetails(result);
     } finally {
       if (mounted) setState(() => _checking = false);
     }
@@ -116,43 +123,55 @@ class _NewsState extends State<MrTechnicianNews> {
       child: Stack(fit: StackFit.expand, children: [
         Positioned(top: -10, right: -13,
           child: Transform.rotate(angle: -.37, child: _icon('rotate', accent.withOpacity(.17), 86))),
-        Padding(padding: const EdgeInsets.all(15), child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            _title('cloud-arrow-down','Status MRDesk'),
-            Expanded(child: ValueListenableBuilder<MrDeskUpdateResult?>(
-              valueListenable: mrDeskLastUpdate, builder: (context, result, _) {
-                final current = result?.status == 'current';
-                final available = result?.status == 'available';
-                final version = result?.current ?? '';
-                final label = _checking ? 'Verificando…' : current ? 'Versão atualizada'
-                    : available ? 'Atualização disponível' : result == null
-                    ? 'Aguardando verificação' : 'Verificação indisponível';
-                return Row(children: [
-                  if (current && !_checking)
-                    _icon('circle-check', dark ? const Color(0xff58dcb0) : const Color(0xff09805c), 24)
-                  else Icon(available ? Icons.system_update_alt : Icons.info_outline, color: accent),
-                  const SizedBox(width: 8),
-                  Expanded(child: Column(mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start, children: [
-                      Text(label, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
-                      const SizedBox(height: 4),
-                      Text(version.isEmpty ? 'Stable' : '$version · Stable',
-                        style: TextStyle(fontSize: 12, color: palette.muted)),
-                    ])),
-                ]);
-              })),
-            OutlinedButton(onPressed: _checking ? null : _check,
-              style: OutlinedButton.styleFrom(foregroundColor: dark ?
-                const Color(0xffdceaff) : const Color(0xff184d9c),
-                padding: const EdgeInsets.symmetric(horizontal: 5),
-                backgroundColor: dark ? const Color(0xff244675) : const Color(0xffe6efff),
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
-                side: BorderSide(color: accent.withOpacity(.4))),
-              child: FittedBox(fit: BoxFit.scaleDown, child: Row(children: [
-                _icon('rotate',accent,14), const SizedBox(width: 7),
-                const Text('Verificar atualizações', style: TextStyle(fontSize: 13)),
-              ]))),
-          ])),
+        Padding(padding: const EdgeInsets.all(15), child: AnimatedBuilder(
+          animation: Listenable.merge([mrDeskLastUpdate, mrDeskDownloadStatus]),
+          builder: (context, _) {
+            final result = mrDeskLastUpdate.value;
+            final download = mrDeskDownloadFor(result, mrDeskDownloadStatus.value);
+            final current = result?.status == 'current';
+            final available = result?.status == 'available';
+            final version = result?.current ?? '';
+            final latest = result?.latest ?? '';
+            final label = _checking ? 'Verificando…' : current ? 'Versão atualizada'
+                : available ? 'Atualização disponível' : result == null
+                ? 'Aguardando verificação' : 'Verificação indisponível';
+            return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              _title('cloud-arrow-down','Status MRDesk'),
+              Expanded(child: Row(children: [
+                if (current && !_checking)
+                  _icon('circle-check', dark ? const Color(0xff58dcb0) : const Color(0xff09805c), 24)
+                else Icon(available ? Icons.system_update_alt : Icons.info_outline, color: accent),
+                const SizedBox(width: 8),
+                Expanded(child: Column(mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    Text(label, maxLines: 2, overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+                    const SizedBox(height: 4),
+                    Text(available && latest.isNotEmpty
+                        ? (version.isEmpty ? 'Versão $latest' : '$version → $latest')
+                        : version.isEmpty ? 'Stable' : '$version · Stable',
+                      maxLines: 1, overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 12, color: palette.muted)),
+                    if (available && download != null && download.label.isNotEmpty)
+                      Text(download.label, maxLines: 2, overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 11, color: palette.muted)),
+                  ])),
+              ])),
+              OutlinedButton(onPressed: _checking ? null :
+                  available && result != null ? () => _updateDetails(result) : _check,
+                style: OutlinedButton.styleFrom(foregroundColor: dark ?
+                  const Color(0xffdceaff) : const Color(0xff184d9c),
+                  padding: const EdgeInsets.symmetric(horizontal: 5),
+                  backgroundColor: dark ? const Color(0xff244675) : const Color(0xffe6efff),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
+                  side: BorderSide(color: accent.withOpacity(.4))),
+                child: FittedBox(fit: BoxFit.scaleDown, child: Row(children: [
+                  _icon('rotate',accent,14), const SizedBox(width: 7),
+                  Text(available ? 'Ver detalhes' : 'Verificar atualizações',
+                    style: const TextStyle(fontSize: 13)),
+                ]))),
+            ]);
+          })),
       ]));
   }
 

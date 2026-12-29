@@ -11,14 +11,63 @@ void main() {
     final named = mrDeskDeviceIdentity(id, hostname: 'desktop-test');
     expect(named.title, '1 418 504 372');
     expect(named.tooltip, 'desktop-test • 1 418 504 372');
-    final alias = mrDeskDeviceIdentity(id,
-        alias: 'Cliente', hostname: 'desktop-test');
-    expect(alias.title, '1 418 504 372');
-    expect(alias.tooltip, 'Cliente • 1 418 504 372');
     expect(mrDeskDeviceIdentity('914464930').title, '914 464 930');
     expect(mrDeskDeviceIdentity('5100585').tooltip, '5 100 585');
     expect(mrDeskDeviceIdentity('server.example').title, 'server.example');
   });
+  test('renamed device uses alias with original connection ID in tooltip', () {
+    final alias = mrDeskDeviceIdentity('1418504372',
+        alias: 'Cliente', hostname: 'desktop-test');
+    expect(alias.title, 'Cliente');
+    expect(alias.tooltip, 'Cliente • 1 418 504 372');
+    expect(mrDeskDeviceIdentity('1418504372', alias: '01.932.449/0001-50').title,
+        '01.932.449/0001-50');
+    expect(mrDeskDeviceIdentity('1418504372', alias: '  ').title, '1 418 504 372');
+  });
+
+  test('recent search accepts alias, ID and CNPJ with or without punctuation', () {
+    const id = '128118149';
+    const alias = 'Loja 01.932.449/0001-50';
+    for (final query in ['loja', 'LOJA', '01.932.449/0001-50',
+        '01932449000150', '932449', '128118149', '128 118 149', '  ']) {
+      expect(mrDeskRecentMatches(id, alias, query), isTrue, reason: query);
+    }
+    expect(mrDeskRecentMatches(id, '01932449000150', '01.932.449/0001-50'), isTrue);
+    expect(mrDeskRecentMatches(id, alias, '01932449000151'), isFalse);
+    expect(mrDeskRecentMatches(id, alias, 'Outra empresa'), isFalse);
+  });
+
+  test('recent history keeps every unique device in native order, including beyond 1000', () {
+    final entries = List.generate(1250, (i) => (id: 'id$i', alias: 'Loja $i'));
+    entries.add((id: 'id0', alias: 'Duplicate'));
+    entries.add((id: '', alias: 'Invalid'));
+    final all = mrDeskRecentDevices(entries, idOf: (p) => p.id,
+        aliasOf: (p) => p.alias, query: '');
+    expect(all.length, 1250);
+    expect(all.first, entries.first);
+    expect(all.last.id, 'id1249');
+    final found = mrDeskRecentDevices(entries, idOf: (p) => p.id,
+        aliasOf: (p) => p.alias, query: 'Loja 1249');
+    expect(found.single.id, 'id1249');
+  });
+
+  testWidgets('recent history builds visible rows lazily in all display modes', (tester) async {
+    for (final mode in MrDeskDeviceView.values) {
+      var built = 0;
+      await tester.pumpWidget(MaterialApp(home: Scaffold(body: MrDeskRecentHistory(
+        key: ValueKey(mode), mode: mode, itemCount: 1250,
+        itemBuilder: (_, i) {
+          built++;
+          return SizedBox(height: 60, child: Text('Peer $i'));
+        },
+      ))));
+      expect(find.text('Peer 0'), findsOneWidget);
+      expect(find.text('Peer 1249'), findsNothing);
+      expect(built, lessThan(100));
+      expect(tester.takeException(), isNull);
+    }
+  });
+
   test('maps native server state and stopped service', () {
     expect(mrDeskServerState(1, stopped: false), MrDeskServerState.ready);
     expect(mrDeskServerState(0, stopped: false), MrDeskServerState.connecting);

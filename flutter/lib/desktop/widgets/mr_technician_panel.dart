@@ -54,6 +54,8 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
 
   final _id = IDTextEditingController();
   final _idFocus = FocusNode();
+  final _recentSearch = TextEditingController();
+  final _recentScroll = ScrollController();
   List<MrDeskSession> _sessions = [];
   bool _readingSessions = false;
   bool _openingWindow = false;
@@ -163,6 +165,8 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
     _timer?.cancel();
     _sessionTimer?.cancel();
     _idFocus.dispose();
+    _recentSearch.dispose();
+    _recentScroll.dispose();
     if (!_secondary) windowManager.removeListener(this);
     _favorites.removeListener(_refreshFavorites);
     if (Get.isRegistered<IDTextEditingController>() &&
@@ -314,7 +318,9 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
         color: _bg,
         child: Column(children: [
           _header(),
-          if (!_secondary) const MrDeskUpdateNotice(),
+          // Keep the startup/daily monitor alive, but display status only
+          // inside the Status MRDesk card, never above the device ID.
+          if (!_secondary) const MrDeskUpdateNotice(showBanner: false),
           Expanded(child: AnimatedBuilder(
             animation: _models,
             builder: (context, _) {
@@ -341,7 +347,8 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
                   ),
                 ),
                 Divider(height: 1, color: _border, indent: 24, endIndent: 24),
-                Expanded(child: SingleChildScrollView(
+                if (selected == 0) _recentSearchBar(),
+                Expanded(child: selected == 0 ? _recentHistory() : SingleChildScrollView(
                   padding: const EdgeInsets.fromLTRB(24, 18, 24, 20),
                   child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
                     if (selected == _news) ...[
@@ -373,15 +380,6 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
                         Divider(height: 1, color: _border),
                         const SizedBox(height: 12),
                         _section(null, null, _lan.peers, PeerTabIndex.lan),
-                      ],
-                    ],
-                    if (selected == 0) ...[
-                      _section(null, null, _recent.peers, PeerTabIndex.recent),
-                      if (_visible(2)) ...[
-                        const SizedBox(height: 20),
-                        Divider(height: 1, color: _border),
-                        const SizedBox(height: 15),
-                        _section(null, 'Encontrados', _lan.peers, PeerTabIndex.lan),
                       ],
                     ],
                     if (selected == 1) _section(Icons.star_border_rounded, 'Favoritos', _favorites.peers, PeerTabIndex.fav),
@@ -545,21 +543,80 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
           Text(title, style: TextStyle(color: active ? _white : _muted, fontSize: 15, fontWeight: FontWeight.w600)),
         ])));
   }
+  void _recentSearchChanged(String _) {
+    if (_recentScroll.hasClients) _recentScroll.jumpTo(0);
+    setState(() {});
+  }
+
+  Widget _recentSearchBar() => Padding(
+    padding: const EdgeInsets.fromLTRB(24, 12, 24, 0),
+    child: Align(alignment: Alignment.centerRight,
+      child: SizedBox(width: 300, child: TextField(
+        controller: _recentSearch,
+        onChanged: _recentSearchChanged,
+        style: TextStyle(color: _white, fontSize: 14),
+        decoration: InputDecoration(
+          hintText: 'Busca por nome, CNPJ ou ID',
+          hintStyle: TextStyle(color: _muted, fontSize: 13),
+          isDense: true,
+          prefixIcon: Icon(Icons.search, color: _muted, size: 19),
+          prefixIconConstraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+          suffixIcon: _recentSearch.text.isEmpty ? null : IconButton(
+            tooltip: 'Limpar busca',
+            icon: Icon(Icons.close, color: _muted, size: 18),
+            onPressed: () { _recentSearch.clear(); _recentSearchChanged(''); }),
+          contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          enabledBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(5), borderSide: BorderSide(color: _border)),
+          focusedBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(5), borderSide: const BorderSide(color: _blue)),
+        ),
+      )),
+    ),
+  );
+
+  Widget _recentHistory() {
+    final devices = mrDeskRecentDevices<Peer>(_recent.peers,
+        idOf: (peer) => peer.id, aliasOf: (peer) => peer.alias,
+        query: _recentSearch.text);
+    if (devices.isEmpty) {
+      final message = _recent.restPeerIds.isNotEmpty ? 'Carregando sessões recentes…'
+          : _recentSearch.text.trim().isEmpty ? 'Nenhum computador nesta lista.'
+          : 'Nenhum computador encontrado para esta busca.';
+      return Align(alignment: Alignment.topLeft,
+        child: Padding(padding: const EdgeInsets.fromLTRB(24, 20, 24, 20),
+          child: Text(message, style: TextStyle(color: _muted))));
+    }
+    return MrDeskRecentHistory(mode: _deviceView, itemCount: devices.length,
+      controller: _recentScroll,
+      itemBuilder: (context, index) {
+        final peer = devices[index];
+        return KeyedSubtree(key: ValueKey(peer.id),
+          child: _device(peer, PeerTabIndex.recent));
+      });
+  }
+
   Widget _section(IconData? icon, String? title, List<Peer> peers, PeerTabIndex tab) {
     final devices = peers.where((p) => p.id.isNotEmpty).take(1000).toList();
+    // LAN entries do not include the saved alias. Reuse the already-loaded
+    // visible peer history for the same ID without additional native reads.
+    final knownAliases = tab == PeerTabIndex.lan ? <String, String>{
+      if (_visible(1)) for (final peer in _favorites.peers) peer.id: peer.alias,
+      if (_visible(0)) for (final peer in _recent.peers) peer.id: peer.alias,
+    } : const <String, String>{};
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       if (title != null) MrDeskDeviceSectionHeading(title: title, icon: icon),
       if (devices.isEmpty)
         Padding(padding: const EdgeInsets.symmetric(vertical: 20),
           child: Text('Nenhum computador nesta lista.', style: TextStyle(color: _muted)))
       else MrDeskDeviceCollection(mode: _deviceView, children: [
-        for (final peer in devices) _device(peer, tab),
+        for (final peer in devices) _device(peer, tab, alias: knownAliases[peer.id]),
       ]),
     ]);
   }
-  Widget _device(Peer peer, PeerTabIndex tab) {
+  Widget _device(Peer peer, PeerTabIndex tab, {String? alias}) {
     final identity = mrDeskDeviceIdentity(peer.id,
-        alias: peer.alias, hostname: peer.hostname);
+        alias: alias ?? peer.alias, hostname: peer.hostname);
     final title = identity.title;
     final BasePeerCard menu = tab == PeerTabIndex.recent ? RecentPeerCard(peer: peer) :
         tab == PeerTabIndex.fav ? FavoritePeerCard(peer: peer) : DiscoveredPeerCard(peer: peer);

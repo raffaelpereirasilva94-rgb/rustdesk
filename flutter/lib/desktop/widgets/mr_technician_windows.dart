@@ -125,8 +125,8 @@ Future<bool> connectMrDeskHomeRemote(int homeId, Map<dynamic, dynamic> args) =>
       }
     });
 
-List<Map<String, dynamic>> _peerSnapshot(List<Peer> peers) =>
-    peers.take(1000).map((p) => <String, dynamic>{
+List<Map<String, dynamic>> _peerSnapshot(List<Peer> peers, {bool all = false}) =>
+    (all ? peers : peers.take(1000)).map((p) => <String, dynamic>{
       'id': p.id, 'hostname': p.hostname, 'alias': p.alias,
       'platform': p.platform, 'username': p.username,
       'online': p.online, 'forceAlwaysRelay': p.forceAlwaysRelay.toString(),
@@ -183,7 +183,7 @@ Future<dynamic> handleMrDeskHomeMethod(MethodCall call, int fromWindowId) async 
       final visible = gFFI.peerTabModel.isVisibleEnabled;
       final sessions = await readMrDeskRemoteSessions(homeId: fromWindowId);
       return jsonEncode({
-        'recent': visible[0] ? _peerSnapshot(gFFI.recentPeersModel.peers) : [],
+        'recent': visible[0] ? _peerSnapshot(gFFI.recentPeersModel.peers, all: true) : [],
         'favorites': visible[1] ? _peerSnapshot(gFFI.favoritePeersModel.peers) : [],
         'lan': visible[2] ? _peerSnapshot(gFFI.lanPeersModel.peers) : [],
         'sessions': sessions.map((s) =>

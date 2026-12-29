@@ -46,6 +46,48 @@ class MrDeskUpdateResult {
 
 // Share the native result with the dashboard, without adding a poller.
 final mrDeskLastUpdate = ValueNotifier<MrDeskUpdateResult?>(null);
+
+// Informational download state shared by the existing monitor and status card.
+// It is not an authorization to install; the native Worker/Session Gate rules
+// still apply and the existing confirmation dialog remains mandatory.
+class MrDeskDownloadStatus {
+  const MrDeskDownloadStatus(this.version, this.phase);
+  final String version, phase;
+
+  bool get verified => phase == 'verified';
+  bool get pending => const ['preparing', 'downloading', 'paused',
+    'paused_network', 'verifying', 'authenticode'].contains(phase);
+
+  String get label => switch (phase) {
+    'preparing' => 'Preparando download',
+    'downloading' => 'Baixando em segundo plano',
+    'paused' => 'Aguardando atendimentos',
+    'paused_network' => 'Aguardando rede sem restrições',
+    'verifying' || 'authenticode' => 'Validando atualização',
+    'verified' => 'Download validado',
+    'cancelled' => 'Download cancelado',
+    'busy' => 'Download em andamento',
+    'error' => 'Falha no download',
+    _ => '',
+  };
+}
+
+final mrDeskDownloadStatus = ValueNotifier<MrDeskDownloadStatus?>(null);
+
+MrDeskDownloadStatus? mrDeskDownloadFor(
+    MrDeskUpdateResult? result, MrDeskDownloadStatus? download) =>
+    result?.status == 'available' && result?.latest == download?.version
+        ? download : null;
+
+void _publishDownloadStatus(String? version, String phase) {
+  final old = mrDeskDownloadStatus.value;
+  if (version == null || phase.isEmpty) {
+    if (old != null) mrDeskDownloadStatus.value = null;
+  } else if (old?.version != version || old?.phase != phase) {
+    mrDeskDownloadStatus.value = MrDeskDownloadStatus(version, phase);
+  }
+}
+
 Future<MrDeskUpdateResult>? _pendingCheck;
 
 Future<MrDeskUpdateResult> checkMrDeskUpdate() {
@@ -321,7 +363,8 @@ class _MrDeskUpdateCheckButtonState extends State<MrDeskUpdateCheckButton> {
 
 /// Only the primary Technician home window checks at startup and daily.
 class MrDeskUpdateNotice extends StatefulWidget {
-  const MrDeskUpdateNotice({super.key});
+  const MrDeskUpdateNotice({super.key, this.showBanner = true});
+  final bool showBanner;
   @override
   State<MrDeskUpdateNotice> createState() => _MrDeskUpdateNoticeState();
 }
@@ -358,6 +401,7 @@ class _MrDeskUpdateNoticeState extends State<MrDeskUpdateNotice> {
       if (result.status != 'available') {
         _downloadPoll?.cancel();
         setState(() { _available = null; _jobId = null; _downloadPhase = ''; });
+        _publishDownloadStatus(null, '');
         return;
       }
       if (_available?.latest == result.latest && _jobId != null &&
@@ -366,9 +410,11 @@ class _MrDeskUpdateNoticeState extends State<MrDeskUpdateNotice> {
       _downloadPoll?.cancel();
       if (!_canPreDownload()) {
         setState(() { _available = result; _jobId = null; _downloadPhase = ''; });
+        _publishDownloadStatus(null, '');
         return;
       }
       setState(() { _available = result; _jobId = null; _downloadPhase = 'preparing'; });
+      _publishDownloadStatus(result.latest, _downloadPhase);
       final raw = await bind.mainGetCommon(key: 'mrdesk-update-download-auto:' + result.latest);
       if (!mounted) return;
       final job = jsonDecode(raw) as Map<String, dynamic>;
@@ -380,6 +426,7 @@ class _MrDeskUpdateNoticeState extends State<MrDeskUpdateNotice> {
     } catch (_) {
       if (mounted) {
         setState(() => _downloadPhase = 'error');
+        _publishDownloadStatus(_available?.latest, _downloadPhase);
         _scheduleRetry();
       }
     } finally {
@@ -391,6 +438,7 @@ class _MrDeskUpdateNoticeState extends State<MrDeskUpdateNotice> {
     if (!mounted) return;
     final phase = job['status'] as String? ?? 'error';
     setState(() => _downloadPhase = phase);
+    _publishDownloadStatus(_available?.latest, phase);
     if (const ['verified', 'cancelled', 'error', 'busy'].contains(phase)) {
       _downloadPoll?.cancel();
       if (phase == 'error' || phase == 'busy') _scheduleRetry();
@@ -437,7 +485,7 @@ class _MrDeskUpdateNoticeState extends State<MrDeskUpdateNotice> {
   @override
   Widget build(BuildContext context) {
     final update = _available;
-    if (update == null) return const SizedBox.shrink();
+    if (!widget.showBanner || update == null) return const SizedBox.shrink();
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 4),
       child: Row(children: [
