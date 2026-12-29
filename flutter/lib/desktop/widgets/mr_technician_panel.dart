@@ -363,7 +363,10 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
                           Icon(Icons.desktop_windows_outlined, size: 18, color: _muted),
                           const SizedBox(width: 8),
                           const Expanded(child: Text('Sessões recentes')),
-                          TextButton(onPressed: () => _select(0), child: const Text('Mostrar tudo')),
+                          TextButton(
+                            style: TextButton.styleFrom(textStyle: const TextStyle(fontSize: 12)),
+                            onPressed: () => _select(0),
+                            child: const Text('Mostrar tudo')),
                         ]),
                         Divider(height: 1, color: _border),
                         const SizedBox(height: 12),
@@ -375,7 +378,10 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
                           Icon(Icons.radar_rounded, size: 18, color: _muted),
                           const SizedBox(width: 8),
                           const Expanded(child: Text('Encontrados')),
-                          TextButton(onPressed: () => _select(2), child: const Text('Mostrar tudo')),
+                          TextButton(
+                            style: TextButton.styleFrom(textStyle: const TextStyle(fontSize: 12)),
+                            onPressed: () => _select(2),
+                            child: const Text('Mostrar tudo')),
                         ]),
                         Divider(height: 1, color: _border),
                         const SizedBox(height: 12),
