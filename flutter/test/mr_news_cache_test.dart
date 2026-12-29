@@ -18,6 +18,16 @@ TechStory _story(int index) => TechStory('Notícia $index', 'Portal',
 http.Response _picture() => http.Response.bytes(
     _photo, 200, headers: {'content-type': 'image/png'});
 
+String _rss(List<String> items) => '<rss><channel>${items.join()}</channel></rss>';
+
+String _rssItem(String title, String link, String photo, {String? source}) =>
+    '<item><title>$title</title><link>$link</link>'
+    '${source == null ? '' : '<source url="$source">G1</source>'}'
+    '<enclosure url="$photo" type="image/png"/></item>';
+
+http.Response _rssResponse(List<String> items) => http.Response(_rss(items), 200,
+    headers: {'content-type': 'application/rss+xml; charset=utf-8'});
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -28,6 +38,10 @@ void main() {
         http.Response('not a picture', 200, headers: {'content-type': 'image/png'}));
     expect(await downloadNewsPhoto(client, _story(1).cover!), isNull);
     client.close();
+    final generic = MockClient((_) async =>
+        http.Response.bytes(_photo, 200, headers: {'content-type': 'application/octet-stream'}));
+    expect(await downloadNewsPhoto(generic, _story(1).cover!), isNotNull);
+    generic.close();
   });
 
   test('rejects unsafe redirect, oversized and non-image responses', () async {
@@ -121,4 +135,115 @@ void main() {
     expect(parseTechFeed(xml, limit: 20), hasLength(12));
     expect(() => parseTechFeed(xml, limit: 21), throwsArgumentError);
   });
+
+  test('full Google News result does not query any reserve publisher', () async {
+    final calls = <Uri>[];
+    final snapshot = await refreshNewsPhotos(personalTechnologyFeed,
+        createClient: () => MockClient((request) async {
+      calls.add(request.url);
+      if (request.url == personalTechnologyFeed) {
+        return _rssResponse(List.generate(5, (i) => _rssItem('Google $i',
+            'https://news.google.com/rss/articles/$i',
+            'https://cdn.example.com/$i.png', source: 'https://g1.globo.com')));
+      }
+      if (request.url.host == 'cdn.example.com') return _picture();
+      return http.Response('', 404);
+    }));
+    expect(snapshot.stories, hasLength(5));
+    expect(snapshot.stories.map((e) => e.story.title),
+        List.generate(5, (i) => 'Google $i'));
+    expect(calls.every((u) => u.host == 'cdn.example.com' ||
+        u == personalTechnologyFeed), isTrue);
+    expect(snapshot.diagnostics['reserve_valid'], 0);
+  });
+
+  test('incomplete Google photos retain priority and reserve fills only empty slots', () async {
+    final snapshot = await refreshNewsPhotos(personalTechnologyFeed,
+        createClient: () => MockClient((request) async {
+      final url = request.url;
+      if (url == personalTechnologyFeed) {
+        return _rssResponse([
+          _rssItem('Tecnologia principal', 'https://news.google.com/rss/articles/primary',
+              'https://cdn.example.com/valid.png', source: 'https://g1.globo.com'),
+          _rssItem('Google sem foto', 'https://news.google.com/rss/articles/broken',
+              'https://cdn.example.com/broken.png', source: 'https://g1.globo.com'),
+        ]);
+      }
+      if (url.host == 'g1.globo.com' && url.path == '/rss/g1/tecnologia/') {
+        return _rssResponse([
+          _rssItem('Tecnologia principal', 'https://g1.globo.com/tecnologia/noticia/duplicate',
+              'https://cdn.example.com/duplicate.png'),
+          ...List.generate(4, (i) => _rssItem('Reserva $i',
+              'https://g1.globo.com/tecnologia/noticia/$i', 'https://cdn.example.com/$i.png')),
+        ]);
+      }
+      if (url.host == 'cdn.example.com' && url.path != '/broken.png') return _picture();
+      return http.Response('', 404);
+    }));
+    expect(snapshot.stories, hasLength(5));
+    expect(snapshot.stories.first.story.url,
+        Uri.parse('https://news.google.com/rss/articles/primary'));
+    expect(snapshot.stories.skip(1).map((e) => e.story.url.host),
+        everyElement('g1.globo.com'));
+    expect(snapshot.stories.skip(1).map((e) => e.story.title),
+        List.generate(4, (i) => 'Reserva $i'));
+    expect(snapshot.diagnostics['primary_valid'], 1);
+    expect(snapshot.diagnostics['reserve_valid'], 4);
+  });
+
+  test('failed Google feed recovers from independent official sources with safe diagnostics', () async {
+    final calls = <Uri>[];
+    final snapshot = await refreshNewsPhotos(personalTechnologyFeed,
+        createClient: () => MockClient((request) async {
+      final url = request.url;
+      calls.add(url);
+      if (url == personalTechnologyFeed) return http.Response('', 503);
+      if (url.host == 'g1.globo.com') {
+        return http.Response('', 302, headers: {
+          'location': 'https://unapproved.example.com/rss',
+        });
+      }
+      if (url.host == 'rss.uol.com.br') {
+        return _rssResponse([
+          _rssItem('Economia 1', 'http://economia.uol.com.br/noticias/1',
+              'http://cdn.example.com/uol.png'),
+          _rssItem('Outro portal', 'https://unapproved.example.com/article',
+              'https://cdn.example.com/other.png'),
+        ]);
+      }
+      if (url.host == 'admin.cnnbrasil.com.br') {
+        return _rssResponse([
+          _rssItem('Tecnologia 1', 'https://www.cnnbrasil.com.br/tecnologia/1/',
+              'https://cdn.example.com/cnn.png'),
+          _rssItem('Esporte', 'https://www.cnnbrasil.com.br/esportes/1/',
+              'https://cdn.example.com/sports.png'),
+        ]);
+      }
+      if (url.host == 'cdn.example.com') return _picture();
+      return http.Response('', 503);
+    }));
+    expect(snapshot.stories.map((e) => e.story.publisher), ['UOL Economia', 'CNN Brasil']);
+    expect(snapshot.stories.map((e) => e.story.url.toString()), [
+      'https://economia.uol.com.br/noticias/1',
+      'https://www.cnnbrasil.com.br/tecnologia/1/',
+    ]);
+    expect(calls.any((url) => url.host == 'unapproved.example.com'), isFalse);
+    expect(calls.every((url) => url.scheme == 'https'), isTrue);
+    expect(calls.any((url) => url.path == '/sports.png' || url.path == '/other.png'), isFalse);
+    expect(snapshot.diagnostics['primary_request_failed'], isTrue);
+    expect(snapshot.diagnostics['reserve_sources'], {
+      'G1': -1, 'UOL Economia': 1, 'PEGN': -1, 'CNN Brasil': 1,
+    });
+    final dir = await Directory.systemTemp.createTemp('mrdesk-news-status-test');
+    addTearDown(() => dir.delete(recursive: true));
+    final cache = NewsPhotoCache(File('${dir.path}/cache.json'));
+    await cache.writeStatus(snapshot, displayed: snapshot.stories.length);
+    final raw = await File('${dir.path}/personal-status.json').readAsString();
+    final status = jsonDecode(raw) as Map;
+    expect(status['displayed'], 2);
+    expect(status['reserve_valid'], 2);
+    expect(raw, isNot(contains('https://')));
+    expect(raw, isNot(contains('Economia 1')));
+  });
+
 }

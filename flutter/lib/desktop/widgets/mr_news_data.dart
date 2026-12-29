@@ -193,7 +193,18 @@ bool _samePublisher(Uri url, Uri? site) {
   return url.host == host || url.host.endsWith('.$host');
 }
 
-List<TechStory> parseTechFeed(String xml, {int limit = 5}) {
+List<TechStory> parseTechFeed(String xml, {int limit = 5,
+    bool upgradeLegacyHttp = false}) {
+  Uri? secureFeedLink(String? value) {
+    final secure = _https(value);
+    if (secure != null || !upgradeLegacyHttp) return secure;
+    final legacy = Uri.tryParse(value?.trim() ?? '');
+    // Official RSS may still publish legacy HTTP links. Try HTTPS only;
+    // never send an HTTP request or change the host/article path.
+    if (legacy == null || legacy.scheme != 'http' || legacy.port != 80 ||
+        legacy.userInfo.isNotEmpty) return null;
+    return _publicHttps(legacy.replace(scheme: 'https', port: 443));
+  }
   if (limit < 1 || limit > 20) throw ArgumentError.value(limit);
   if (RegExp(r'<!DOCTYPE|<!ENTITY',caseSensitive:false).hasMatch(xml)) {
     throw const FormatException();
@@ -201,7 +212,7 @@ List<TechStory> parseTechFeed(String xml, {int limit = 5}) {
   final stories = <TechStory>[];
   final seen = <Uri>{};
   for (final item in XmlDocument.parse(xml).findAllElements('item')) {
-    final url = _https(item.getElement('link')?.innerText);
+    final url = secureFeedLink(item.getElement('link')?.innerText);
     final title = item.getElement('title')?.innerText.trim() ?? '';
     if (url == null || title.isEmpty || !seen.add(url)) continue;
     final source = item.getElement('source');
@@ -214,14 +225,14 @@ List<TechStory> parseTechFeed(String xml, {int limit = 5}) {
           (child.name.local == 'content' && child.name.prefix == 'media' &&
               (type.startsWith('image/') || child.getAttribute('medium') == 'image')) ||
           (child.name.local == 'enclosure' && type.startsWith('image/'))) {
-        cover = _publicHttps(_https(child.getAttribute('url')));
+        cover = _publicHttps(secureFeedLink(child.getAttribute('url')));
         if (cover != null) break;
       }
     }
     final description = html.parseFragment(item.getElement('description')?.innerText ?? '');
     if (cover == null) {
       for (final image in description.querySelectorAll('img')) {
-        cover = _publicHttps(_https(image.attributes['src']));
+        cover = _publicHttps(secureFeedLink(image.attributes['src']));
         if (cover != null) break;
       }
     }
@@ -277,8 +288,8 @@ Uri? parseArticleImage(String markup, Uri article) {
   return null;
 }
 
-// Public publisher RSS feeds, approved only to enrich Google News stories.
-// Do not discover arbitrary feed endpoints, replace headlines or guess article URLs.
+// Public publisher RSS feeds for exact Google News enrichment and approved
+// reserve sources. Never guess article URLs or substitute another story's photo.
 const _publisherFeeds = <String, String>{
   'revistapegn.globo.com': 'https://revistapegn.globo.com/rss/pegn',
   'g1.globo.com': 'https://g1.globo.com/rss/g1/',
@@ -293,6 +304,123 @@ const _g1SupplementalFeeds = [
   'https://g1.globo.com/rss/g1/tecnologia/',
   'https://g1.globo.com/rss/g1/sp/sorocaba-jundiai/',
 ];
+
+// The reserve is deliberately limited to official, already approved RSS
+// endpoints. Google News remains the primary source; reserve entries carry
+// their own original article link, headline and photo, never a Google match.
+class _OfficialReserveSource {
+  const _OfficialReserveSource(this.name, this.feed, this.site,
+      {this.requireTopicPath = false});
+  final String name, feed, site;
+  final bool requireTopicPath;
+}
+
+const _officialReserveSources = [
+  _OfficialReserveSource('G1', 'https://g1.globo.com/rss/g1/tecnologia/',
+      'https://g1.globo.com'),
+  _OfficialReserveSource('UOL Economia', 'https://rss.uol.com.br/feed/economia.xml',
+      'https://economia.uol.com.br'),
+  _OfficialReserveSource('PEGN', 'https://revistapegn.globo.com/rss/pegn',
+      'https://revistapegn.globo.com'),
+  _OfficialReserveSource('CNN Brasil', 'https://admin.cnnbrasil.com.br/feed/',
+      'https://cnnbrasil.com.br', requireTopicPath: true),
+];
+
+class OfficialNewsReserve {
+  OfficialNewsReserve(List<TechStory> stories, Map<String, int> sourceCounts)
+      : stories = List.unmodifiable(stories),
+        sourceCounts = Map.unmodifiable(sourceCounts);
+  final List<TechStory> stories;
+  // -1 = source request or parse failed; 0 = no eligible headlines.
+  final Map<String, int> sourceCounts;
+}
+
+Future<String> _readOfficialRss(http.Client client,
+    _OfficialReserveSource source) async {
+  var url = Uri.parse(source.feed);
+  final origin = url.host;
+  final site = Uri.parse(source.site);
+  for (var hop = 0; hop <= 2; hop++) {
+    if (!isPublicNewsUrl(url) ||
+        (url.host != origin && !_samePublisher(url, site))) {
+      throw const FormatException('Unapproved RSS redirect');
+    }
+    final response = await client.send(http.Request('GET', url)
+      ..followRedirects = false
+      ..headers['Accept'] = 'application/rss+xml,application/xml,text/xml,*/*;q=0.1');
+    if (const [301, 302, 303, 307, 308].contains(response.statusCode)) {
+      await response.stream.listen((_) {}).cancel();
+      final next = response.headers['location'];
+      if (next == null) throw const FormatException('RSS redirect without location');
+      url = url.resolve(next);
+      continue;
+    }
+    if (response.statusCode != 200 ||
+        (response.contentLength ?? 0) > 2097152) {
+      await response.stream.listen((_) {}).cancel();
+      throw const FormatException('RSS unavailable');
+    }
+    final bytes = BytesBuilder(copy: false);
+    await for (final chunk in response.stream.timeout(const Duration(seconds: 5))) {
+      if (bytes.length + chunk.length > 2097152) throw const FormatException();
+      bytes.add(chunk);
+    }
+    final raw = bytes.takeBytes();
+    // Some Brazilian publisher feeds still declare an ISO-8859-1 encoding.
+    final prefix = latin1.decode(raw.take(256).toList()).toLowerCase();
+    final type = response.headers['content-type']?.toLowerCase() ?? '';
+    if (RegExp(r'(iso-8859-1|latin-?1)').hasMatch('$type $prefix')) {
+      return latin1.decode(raw);
+    }
+    return utf8.decode(raw);
+  }
+  throw const FormatException('Too many RSS redirects');
+}
+
+Future<List<TechStory>?> _readReserveSource(
+    http.Client client, _OfficialReserveSource source) async {
+  try {
+    final xml = await _readOfficialRss(client, source)
+        .timeout(const Duration(seconds: 12));
+    final site = Uri.parse(source.site);
+    return [
+      for (final story in parseTechFeed(xml, limit: 20, upgradeLegacyHttp: true))
+        if (isPublicNewsUrl(story.url) && _samePublisher(story.url, site) &&
+            story.url.path.isNotEmpty && story.url.path != '/' &&
+            (!source.requireTopicPath ||
+              story.url.pathSegments.any((part) => const {
+                'tecnologia', 'economia', 'business', 'ciencia', 'inovacao',
+                'inteligencia-artificial', 'seguranca-da-informacao',
+              }.contains(part.toLowerCase()))))
+          TechStory(story.title, source.name, story.url, story.cover,
+              publisherSite: site, articleUrl: story.url),
+    ];
+  } catch (_) {
+    return null;
+  }
+}
+
+// Independent failures must not block the other approved publishers.
+// Interleave their headlines to avoid consuming the whole reserve on one site.
+Future<OfficialNewsReserve> readOfficialNewsReserve(http.Client client) async {
+  final results = await Future.wait(_officialReserveSources.map(
+      (source) => _readReserveSource(client, source)));
+  final counts = <String, int>{};
+  for (var i = 0; i < results.length; i++) {
+    counts[_officialReserveSources[i].name] = results[i]?.length ?? -1;
+  }
+  final stories = <TechStory>[];
+  final seen = <Uri>{};
+  for (var row = 0; row < 20 && stories.length < 20; row++) {
+    for (final entries in results) {
+      if (entries != null && row < entries.length &&
+          stories.length < 20 && seen.add(entries[row].url)) {
+        stories.add(entries[row]);
+      }
+    }
+  }
+  return OfficialNewsReserve(stories, counts);
+}
 
 Uri? _publisherFeed(TechStory story) {
   final site = story.publisherSite;

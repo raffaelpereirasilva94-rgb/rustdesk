@@ -106,7 +106,14 @@ class _NewsState extends State<MrTechnicianNews> {
       }
       _newsLoading = false;
     });
-    if (accept && next != null) await _newsCache?.write(next);
+    if (next != null) {
+      final cache = _newsCache;
+      final displayed = _news?.stories.length ?? 0;
+      if (accept) await cache?.write(next);
+      if (mounted && generation == _newsGeneration) {
+        await cache?.writeStatus(next, displayed: displayed);
+      }
+    }
     if (!mounted || generation != _newsGeneration) return;
     _newsRetry = Timer(
       Duration(seconds: (next?.stories.length ?? 0) >= newsPhotoCount ? 300 : 45),

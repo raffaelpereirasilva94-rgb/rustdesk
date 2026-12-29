@@ -23,10 +23,13 @@ class IllustratedStory {
 }
 
 class NewsPhotoSnapshot {
-  NewsPhotoSnapshot(this.savedAt, List<IllustratedStory> stories)
-      : stories = List.unmodifiable(stories);
+  NewsPhotoSnapshot(this.savedAt, List<IllustratedStory> stories,
+      {Map<String, Object> diagnostics = const {}})
+      : stories = List.unmodifiable(stories),
+        diagnostics = Map.unmodifiable(diagnostics);
   final DateTime savedAt;
   final List<IllustratedStory> stories;
+  final Map<String, Object> diagnostics;
 
   bool isFresh(DateTime now) =>
       !savedAt.isAfter(now) && now.difference(savedAt) <= newsCacheLifetime;
@@ -74,7 +77,7 @@ Future<Uint8List?> downloadNewsPhoto(http.Client client, Uri candidate) async {
       if (!isPublicNewsUrl(url)) return null;
       final response = await client.send(http.Request('GET', url)
         ..followRedirects = false
-        ..headers['Accept'] = 'image/avif,image/webp,image/png,image/jpeg,image/*')
+        ..headers['Accept'] = 'image/jpeg,image/png,image/webp,image/gif')
           .timeout(const Duration(seconds: 6));
       if (const [301, 302, 303, 307, 308].contains(response.statusCode)) {
         await response.stream.listen((_) {}).cancel();
@@ -85,9 +88,13 @@ Future<Uint8List?> downloadNewsPhoto(http.Client client, Uri candidate) async {
         url = next;
         continue;
       }
-      final type = response.headers['content-type']?.toLowerCase() ?? '';
-      if (response.statusCode != 200 || !type.startsWith('image/') ||
-          type.startsWith('image/svg') ||
+      final type = (response.headers['content-type'] ?? '')
+          .split(';').first.trim().toLowerCase();
+      // Some CDNs omit image MIME types. Generic binary is allowed only
+      // because the bounded decoder below still validates the actual pixels.
+      final imageType = (type.startsWith('image/') && !type.startsWith('image/svg')) ||
+          const ['', 'application/octet-stream', 'binary/octet-stream'].contains(type);
+      if (response.statusCode != 200 || !imageType ||
           (response.contentLength ?? 0) > _maxDownload) {
         await response.stream.listen((_) {}).cancel();
         return null;
@@ -111,7 +118,7 @@ bool _validStory(TechStory story) =>
     story.publisher.isNotEmpty && story.publisher.length <= 256;
 
 Future<IllustratedStory?> _verifyStory(
-    TechStory story, http.Client Function() createClient) async {
+    TechStory story, http.Client Function() createClient, Duration deadline) async {
   if (!_validStory(story)) return null;
   final client = createClient();
   Future<IllustratedStory?> resolve() async {
@@ -133,7 +140,7 @@ Future<IllustratedStory?> _verifyStory(
   }
 
   try {
-    return await resolve().timeout(const Duration(seconds: 32));
+    return await resolve().timeout(deadline);
   } catch (_) {
     return null;
   } finally {
@@ -145,35 +152,89 @@ Future<IllustratedStory?> _verifyStory(
 // At most four concurrent resolutions, twenty candidates and five results.
 Future<List<IllustratedStory>> selectIllustratedStories(
     List<TechStory> candidates, {http.Client Function()? createClient,
-    bool Function()? isCancelled}) async {
+    bool Function()? isCancelled, int maxResults = newsPhotoCount,
+    Duration budget = const Duration(seconds: 40)}) async {
   final makeClient = createClient ?? (() => http.Client());
   final result = <IllustratedStory>[];
   final seen = <Uri>{};
   final bounded = candidates.where((s) => seen.add(s.url)).take(20).toList();
   final elapsed = Stopwatch()..start();
-  for (var i = 0; i < bounded.length && result.length < newsPhotoCount &&
-      elapsed.elapsed < const Duration(seconds: 40) &&
+  for (var i = 0; i < bounded.length && result.length < maxResults &&
+      elapsed.elapsed < budget &&
       isCancelled?.call() != true; i += 4) {
+    final remaining = budget - elapsed.elapsed;
+    if (remaining <= Duration.zero) break;
+    final deadline = remaining < const Duration(seconds: 32)
+        ? remaining : const Duration(seconds: 32);
     final group = await Future.wait(bounded.skip(i).take(4)
-        .map((story) => _verifyStory(story, makeClient)));
-    result.addAll(group.whereType<IllustratedStory>().take(newsPhotoCount - result.length));
+        .map((story) => _verifyStory(story, makeClient, deadline)));
+    result.addAll(group.whereType<IllustratedStory>().take(maxResults - result.length));
   }
   return result;
+}
+
+String _reserveHeadlineKey(TechStory story) {
+  final site = story.publisherSite;
+  final host = site?.host.replaceFirst(RegExp(r'^www\.'), '') ??
+      story.publisher.trim().toLowerCase();
+  return '$host|${story.title.trim().replaceAll(RegExp(r'\s+'), ' ').toLowerCase()}';
 }
 
 Future<NewsPhotoSnapshot> refreshNewsPhotos(Uri feed, {
     http.Client Function()? createClient, bool Function()? isCancelled}) async {
   final makeClient = createClient ?? (() => http.Client());
+  final personal = feed == personalTechnologyFeed;
   final client = makeClient();
-  late final List<TechStory> candidates;
+  var candidates = <TechStory>[];
+  var primaryFailed = false;
   try {
     candidates = await readTechFeed(client, feed, limit: 20);
+  } catch (_) {
+    if (!personal) rethrow;
+    primaryFailed = true;
   } finally {
     client.close();
   }
-  final items = await selectIllustratedStories(candidates,
-      createClient: makeClient, isCancelled: isCancelled);
-  return NewsPhotoSnapshot(DateTime.now().toUtc(), items);
+  final primary = await selectIllustratedStories(candidates,
+      createClient: makeClient, isCancelled: isCancelled,
+      budget: personal ? const Duration(seconds: 30) : const Duration(seconds: 40));
+  final result = [...primary];
+  var reserveCandidates = 0;
+  var reserveCounts = <String, int>{};
+  if (personal && result.length < newsPhotoCount && isCancelled?.call() != true) {
+    final reserveClient = makeClient();
+    late final OfficialNewsReserve reserve;
+    try {
+      reserve = await readOfficialNewsReserve(reserveClient);
+    } finally {
+      reserveClient.close();
+    }
+    reserveCounts = reserve.sourceCounts;
+    // A second feed must not repeat any already verified Google article.
+    // A rejected Google article can still be recovered from its real publisher.
+    final seenUrls = <Uri>{
+      for (final entry in result) entry.story.url,
+      for (final entry in result)
+        if (entry.story.articleUrl != null) entry.story.articleUrl!,
+    };
+    final seenTitles = result.map((entry) => _reserveHeadlineKey(entry.story)).toSet();
+    final available = reserve.stories.where((story) =>
+        seenUrls.add(story.url) && seenTitles.add(_reserveHeadlineKey(story))).toList();
+    reserveCandidates = available.length;
+    result.addAll(await selectIllustratedStories(available,
+        createClient: makeClient, isCancelled: isCancelled,
+        maxResults: newsPhotoCount - result.length, budget: const Duration(seconds: 25)));
+  }
+  return NewsPhotoSnapshot(DateTime.now().toUtc(), result,
+      diagnostics: {
+        'primary_request_failed': primaryFailed,
+        'primary_candidates': candidates.length,
+        'primary_valid': primary.length,
+        'reserve_candidates': reserveCandidates,
+        'reserve_valid': result.length - primary.length,
+        'reserve_sources': reserveCounts,
+        'total_valid': result.length,
+      });
 }
 
 // Cache the headline, immutable click URL and its exact thumbnail together.
@@ -222,6 +283,23 @@ class NewsPhotoCache {
       return stories.isEmpty ? null : NewsPhotoSnapshot(saved, stories);
     } catch (_) {
       return null;
+    }
+  }
+
+  // Small local diagnostic only: numeric counts, no URLs, article titles,
+  // credentials or response bodies. Even an empty refresh leaves evidence.
+  Future<void> writeStatus(NewsPhotoSnapshot snapshot, {required int displayed}) async {
+    if (snapshot.diagnostics.isEmpty) return;
+    try {
+      await file.parent.create(recursive: true);
+      final status = File(path.join(file.parent.path, 'personal-status.json'));
+      await status.writeAsString(jsonEncode({
+        'refreshed_at': snapshot.savedAt.toUtc().toIso8601String(),
+        ...snapshot.diagnostics,
+        'displayed': displayed,
+      }), flush: true);
+    } catch (_) {
+      // Diagnostics are not required for the news card to work.
     }
   }
 
