@@ -57,9 +57,9 @@ void main() {
   test('IE failure does not hide BrasilAPI data or assert exemption', () async {
     final client = MockClient((request) async {
       if (request.url.host == 'publica.cnpj.ws') return http.Response('',429);
-      return http.Response(jsonEncode({
+      return http.Response.bytes(utf8.encode(jsonEncode({
         'cnpj':'00000000000191', 'razao_social':'Organização',
-      }),200);
+      })),200, headers: {'content-type': 'application/json; charset=utf-8'});
     });
     addTearDown(client.close);
     final data = await consultCompany(client,'00000000000191');
