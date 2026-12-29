@@ -6,6 +6,21 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  test('UOL publisher logo is restricted to authentic HTTPS UOL origins', () {
+    for (final url in ['https://uol.com.br', 'https://economia.uol.com.br',
+      'https://www.uol.com.br']) {
+      expect(mrPublisherFallbackLogo(Uri.parse(url)), mrUolPublisherLogo);
+    }
+    for (final url in ['https://cnn.com.br', 'https://uol.com.br.example.org',
+      'https://notuol.com.br', 'http://uol.com.br', 'https://uol.com.br:8443',
+      'https://user@uol.com.br']) {
+      expect(mrPublisherFallbackLogo(Uri.parse(url)), isNull);
+    }
+    expect(mrPublisherFallbackLogo(null), isNull);
+    expect(mrUolPublisherLogo, contains('viewBox="0 0 116.53 41.66"'));
+    expect(mrUolPublisherLogo, contains('#ff8000'));
+  });
+
   test('CNPJ format, leading zeros and check digits', () {
     expect(formatCompanyId('00000000000191'), '00.000.000/0001-91');
     expect(validCompanyId('00.000.000/0001-91'), isTrue);

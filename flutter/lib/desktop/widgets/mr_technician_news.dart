@@ -331,11 +331,19 @@ class _CarouselState extends State<_Carousel> {
     final story = widget.items[_index];
     final fallback = ColoredBox(color: p.selected, child: Center(
       child: Icon(Icons.newspaper_outlined, color: p.muted, size: 38)));
+    final publisherLogo = mrPublisherFallbackLogo(
+      story.publisherSite ?? story.articleUrl ?? story.url);
+    final publisherFallback = publisherLogo == null ? fallback : ColoredBox(
+      color: const Color(0xff151d28), child: Center(child: SvgPicture.string(
+        publisherLogo, width: 96, height: 36, fit: BoxFit.contain,
+        semanticsLabel: 'UOL')));
     Widget articleImage() => FutureBuilder<List<Uri>>(future: _image(story), builder: (context, snap) {
       final images = (snap.data ?? const <Uri>[])
           .where((image) => image != story.cover).toList();
       Widget candidate(int index) {
-        if (index >= images.length) return fallback;
+        if (index >= images.length) {
+          return snap.connectionState == ConnectionState.done ? publisherFallback : fallback;
+        }
         return Image.network(images[index].toString(), fit: BoxFit.cover, cacheWidth: 480,
           errorBuilder: (_, __, ___) => candidate(index + 1));
       }
