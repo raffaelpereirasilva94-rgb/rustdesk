@@ -382,8 +382,8 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
                         _section(null, null, _lan.peers, PeerTabIndex.lan),
                       ],
                     ],
-                    if (selected == 1) _section(Icons.star_border_rounded, 'Favoritos', _favorites.peers, PeerTabIndex.fav),
-                    if (selected == 2) _section(null, 'Encontrados', _lan.peers, PeerTabIndex.lan),
+                    if (selected == 1) _section(null, null, _favorites.peers, PeerTabIndex.fav),
+                    if (selected == 2) _section(null, null, _lan.peers, PeerTabIndex.lan),
                   ]),
                 )),
               ]);
