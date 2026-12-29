@@ -272,15 +272,134 @@ Uri? parseArticleImage(String markup, Uri article) {
   return null;
 }
 
+// Public publisher RSS feeds, approved only to enrich Google News stories.
+// Do not discover arbitrary feed endpoints, replace headlines or guess article URLs.
+const _publisherFeeds = <String, String>{
+  'revistapegn.globo.com': 'https://revistapegn.globo.com/rss/pegn',
+  'g1.globo.com': 'https://g1.globo.com/rss/g1/',
+  'cnnbrasil.com.br': 'https://www.cnnbrasil.com.br/feed/',
+  'economia.uol.com.br': 'https://rss.uol.com.br/feed/economia.xml',
+};
+
+Uri? _publisherFeed(TechStory story) {
+  final site = story.publisherSite;
+  if (site == null) return null;
+  final host = site.host.startsWith('www.') ? site.host.substring(4) : site.host;
+  final feed = _publisherFeeds[host];
+  return feed == null ? null : Uri.parse(feed);
+}
+
+String _headlineKey(String text) => text.trim().replaceAll(RegExp(r'\s+'), ' ').toLowerCase();
+
+// Inspect only the matching news item; look through the publisher's entire
+// bounded feed, not just its first five headlines.
+TechStory? matchPublisherStory(String xml, TechStory story) {
+  if (story.publisherSite == null ||
+      RegExp(r'<!DOCTYPE|<!ENTITY', caseSensitive: false).hasMatch(xml)) {
+    return null;
+  }
+  TechStory? match;
+  final headline = _headlineKey(story.title);
+  if (headline.isEmpty) return null;
+  for (final item in XmlDocument.parse(xml).findAllElements('item')) {
+    if (_headlineKey(item.getElement('title')?.innerText ?? '') != headline) continue;
+    final link = _publicHttps(_https(item.getElement('link')?.innerText));
+    if (link == null || !_samePublisher(link, story.publisherSite) ||
+        link.path.isEmpty || link.path == '/') continue;
+    // Ambiguous headlines must not silently use someone else's image.
+    if (match != null && match.articleUrl != link) return null;
+
+    Uri? image;
+    for (final child in item.descendants.whereType<XmlElement>()) {
+      final type = child.getAttribute('type') ?? '';
+      final mediaImage = child.name.local == 'content' &&
+          child.name.prefix == 'media' &&
+          (type.startsWith('image/') || child.getAttribute('medium') == 'image');
+      if (mediaImage || child.name.local == 'thumbnail' ||
+          (child.name.local == 'enclosure' && type.startsWith('image/'))) {
+        final candidate = _publicImage(link, child.getAttribute('url'));
+        if (candidate != null && candidate != story.cover) {
+          image = candidate;
+          break;
+        }
+      }
+    }
+    if (image == null) {
+      final fragments = [
+        item.getElement('description')?.innerText ?? '',
+        for (final child in item.childElements)
+          if (child.name.local == 'encoded') child.innerText,
+      ];
+      for (final fragment in fragments) {
+        final markup = html.parseFragment(fragment);
+        for (final element in markup.querySelectorAll('img')) {
+          final candidate = _publicImage(link, element.attributes['data-src']) ??
+              _publicImage(link, element.attributes['src']);
+          if (candidate != null && candidate != story.cover) {
+            image = candidate;
+            break;
+          }
+        }
+        if (image != null) break;
+      }
+    }
+    match = TechStory(story.title, story.publisher, story.url,
+        image ?? match?.cover, publisherSite: story.publisherSite, articleUrl: link);
+  }
+  return match;
+}
+
+Future<TechStory?> _readPublisherStory(http.Client client, TechStory story) async {
+  final endpoint = _publisherFeed(story);
+  if (endpoint == null) return null;
+  try {
+    final markup = await _read(client, endpoint).timeout(const Duration(seconds: 7));
+    return matchPublisherStory(markup, story);
+  } catch (_) {
+    return null;
+  }
+}
+
 Future<Uri?> readStoryImage(http.Client client, TechStory story,
     {bool preferCover = true}) async {
   if (preferCover && story.cover != null) return story.cover;
   try {
-    return await _articleImage(client, story).timeout(const Duration(seconds: 8));
+    return await _resolveStoryImage(client, story).timeout(const Duration(seconds: 12));
   } catch (_) {
     // A failed image must never interrupt the feed or carousel.
     return null;
   }
+}
+
+Future<Uri?> _resolveStoryImage(http.Client client, TechStory story) async {
+  Future<Uri?> article(TechStory entry) async {
+    try {
+      final image = await _articleImage(client, entry).timeout(const Duration(seconds: 4));
+      return image == story.cover ? null : image;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // If already provided a direct article URL, try its public metadata first.
+  final direct = story.articleUrl != null || !_isGoogleNews(story.url);
+  if (direct) {
+    final image = await article(story);
+    if (image != null) return image;
+  }
+
+  // Google RSS often contains only an opaque Google URL. Match its headline
+  // to the actual publisher's public RSS before trying a normal redirect.
+  final matched = await _readPublisherStory(client, story);
+  if (matched != null) {
+    if (matched.cover != null && matched.cover != story.cover) return matched.cover;
+    if (matched.articleUrl != story.articleUrl) {
+      final image = await article(matched);
+      if (image != null) return image;
+    }
+  }
+  if (direct) return null;
+  return article(story);
 }
 
 Future<Uri?> _articleImage(http.Client client, TechStory story) async {

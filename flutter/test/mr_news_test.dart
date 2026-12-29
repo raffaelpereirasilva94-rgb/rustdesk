@@ -181,6 +181,95 @@ void main() {
     expect(calls, 2);
   });
 
+  test('publisher RSS matches the exact Google headline beyond the first five items', () async {
+    final story = TechStory('Notícia de tecnologia', 'PEGN',
+        Uri.parse('https://news.google.com/rss/articles/example'), null,
+        publisherSite: Uri.parse('https://revistapegn.globo.com'));
+    final unrelated = List.generate(7, (i) =>
+        '<item><title>Outra $i</title><link>https://revistapegn.globo.com/other$i</link>'
+        '<media:content medium="image" url="https://cdn.example.org/wrong$i.jpg"/></item>').join();
+    final feed = '<rss xmlns:media="http://search.yahoo.com/mrss/"><channel>$unrelated'
+        '<item><title>Notícia de tecnologia</title>'
+        '<link>https://revistapegn.globo.com/article</link>'
+        '<media:content medium="image" url="https://cdn.example.org/correct.jpg"/>'
+        '</item></channel></rss>';
+    var calls = 0;
+    final client = MockClient((request) async {
+      calls++;
+      expect(request.url.toString(), 'https://revistapegn.globo.com/rss/pegn');
+      expect(request.followRedirects, isFalse);
+      return http.Response.bytes(utf8.encode(feed), 200,
+          headers: {'content-type': 'application/rss+xml; charset=utf-8'});
+    });
+    addTearDown(client.close);
+    expect((await readStoryImage(client, story)).toString(), 'https://cdn.example.org/correct.jpg');
+    expect(calls, 1);
+  });
+
+  test('publisher RSS rejects other headlines, unrelated hosts and ambiguous matches', () {
+    final story = TechStory('Technology', 'Journal',
+        Uri.parse('https://news.google.com/rss/articles/example'), null,
+        publisherSite: Uri.parse('https://g1.globo.com'));
+    String feed(String items) => '<rss><channel>$items</channel></rss>';
+    String item(String title, String link) => '<item><title>$title</title>'
+        '<link>$link</link></item>';
+    expect(matchPublisherStory(feed(item('Different', 'https://g1.globo.com/a')), story), isNull);
+    expect(matchPublisherStory(feed(item('Technology', 'https://other.example.org/a')), story), isNull);
+    expect(matchPublisherStory(feed(
+        item('Technology', 'https://g1.globo.com/a') +
+        item('Technology', 'https://g1.globo.com/b')), story), isNull);
+    expect(matchPublisherStory('<!DOCTYPE rss><rss/>', story), isNull);
+  });
+
+  test('publisher RSS uses its description image and preserves original Google link', () {
+    final story = TechStory('Notícia', 'G1',
+        Uri.parse('https://news.google.com/rss/articles/a'), null,
+        publisherSite: Uri.parse('https://g1.globo.com'));
+    final match = matchPublisherStory('''<rss><channel><item>
+      <title>Notícia</title><link>https://g1.globo.com/story</link>
+      <description><![CDATA[<img src="https://cdn.example.org/main.jpg">]]></description>
+      </item></channel></rss>''', story);
+    expect(match?.url, story.url);
+    expect(match?.articleUrl.toString(), 'https://g1.globo.com/story');
+    expect(match?.cover.toString(), 'https://cdn.example.org/main.jpg');
+  });
+
+  test('publisher RSS without image resolves metadata on matched article only', () async {
+    final story = TechStory('Notícia', 'CNN',
+        Uri.parse('https://news.google.com/rss/articles/a'), null,
+        publisherSite: Uri.parse('https://www.cnnbrasil.com.br'));
+    final calls = <String>[];
+    final client = MockClient((request) async {
+      calls.add(request.url.toString());
+      if (request.url.path == '/feed/') {
+        return http.Response.bytes(utf8.encode(
+            '<rss><channel><item><title>Notícia</title>'
+            '<link>https://www.cnnbrasil.com.br/story</link>'
+            '</item></channel></rss>'), 200);
+      }
+      return http.Response('<meta property="og:image" content="https://cdn.example.org/main.jpg">',
+          200, headers: {'content-type': 'text/html'});
+    });
+    addTearDown(client.close);
+    expect((await readStoryImage(client, story)).toString(), 'https://cdn.example.org/main.jpg');
+    expect(calls, ['https://www.cnnbrasil.com.br/feed/', 'https://www.cnnbrasil.com.br/story']);
+  });
+
+  test('unavailable publisher feed falls back to normal Google handling', () async {
+    final story = TechStory('Notícia', 'UOL',
+        Uri.parse('https://news.google.com/rss/articles/a'), null,
+        publisherSite: Uri.parse('https://economia.uol.com.br'));
+    final calls = <String>[];
+    final client = MockClient((request) async {
+      calls.add(request.url.host);
+      if (request.url.host == 'rss.uol.com.br') return http.Response('', 503);
+      return http.Response('<html></html>', 200, headers: {'content-type': 'text/html'});
+    });
+    addTearDown(client.close);
+    expect(await readStoryImage(client, story), isNull);
+    expect(calls, ['rss.uol.com.br', 'news.google.com']);
+  });
+
   test('personal forecast uses Magé and reads current and daily values', () async {
     final client = MockClient((request) async {
       expect(request.url.host, 'api.open-meteo.com');
