@@ -193,7 +193,8 @@ bool _samePublisher(Uri url, Uri? site) {
   return url.host == host || url.host.endsWith('.$host');
 }
 
-List<TechStory> parseTechFeed(String xml) {
+List<TechStory> parseTechFeed(String xml, {int limit = 5}) {
+  if (limit < 1 || limit > 20) throw ArgumentError.value(limit);
   if (RegExp(r'<!DOCTYPE|<!ENTITY',caseSensitive:false).hasMatch(xml)) {
     throw const FormatException();
   }
@@ -244,13 +245,16 @@ List<TechStory> parseTechFeed(String xml) {
         : title;
     stories.add(TechStory(headline, publisher.isEmpty ? url.host : publisher, url, cover,
         publisherSite: publisherSite, articleUrl: articleUrl));
-    if (stories.length == 5) break;
+    if (stories.length == limit) break;
   }
   return stories;
 }
 
-Future<List<TechStory>> readTechFeed(http.Client client, Uri endpoint) async =>
-    parseTechFeed(await _read(client, endpoint).timeout(const Duration(seconds:12)));
+Future<List<TechStory>> readTechFeed(http.Client client, Uri endpoint, {int limit = 5}) async =>
+    parseTechFeed(await _read(client, endpoint).timeout(const Duration(seconds:12)), limit: limit);
+
+// Shared URL policy for the verified-photo reader and its local cache.
+bool isPublicNewsUrl(Uri? url) => _publicHttps(url) != null;
 
 // Read public article metadata, not scripts, cookies, or Google redirect tokens.
 Uri? parseArticleImage(String markup, Uri article) {

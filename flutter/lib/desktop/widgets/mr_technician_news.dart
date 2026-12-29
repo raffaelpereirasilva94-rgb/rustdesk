@@ -6,6 +6,7 @@ import 'package:flutter_svg/flutter_svg.dart';
 import 'package:http/http.dart' as http;
 import 'package:url_launcher/url_launcher.dart';
 import 'mr_news_data.dart';
+import 'mr_news_cache.dart';
 import 'mr_news_icons.dart';
 import 'mr_technician_chrome.dart';
 import 'mrdesk_update_notice.dart';
@@ -28,8 +29,89 @@ class _NewsState extends State<MrTechnicianNews> {
   http.Client? _lookup;
   String? _error;
   bool _checking = false;
-  late final Future<List<TechStory>>? _feed = widget.feed == null
-      ? null : _load((client) => readTechFeed(client, widget.feed!));
+  NewsPhotoSnapshot? _news;
+  NewsPhotoCache? _newsCache;
+  Timer? _newsRetry;
+  bool _newsLoading = true;
+  int _newsGeneration = 0;
+  final _newsClients = <http.Client>{};
+
+  void _cancelNewsRequests() {
+    for (final client in _newsClients) { client.close(); }
+    _newsClients.clear();
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_startNews());
+  }
+
+  @override
+  void didUpdateWidget(covariant MrTechnicianNews oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.feed != widget.feed) {
+      _newsRetry?.cancel();
+      _cancelNewsRequests();
+      _news = null;
+      _newsCache = null;
+      _newsLoading = true;
+      unawaited(_startNews());
+    }
+  }
+
+  Future<void> _startNews() async {
+    final generation = ++_newsGeneration;
+    final feed = widget.feed;
+    if (feed == null) return;
+    final cache = await NewsPhotoCache.forFeed(feed);
+    final saved = await cache?.read(DateTime.now().toUtc());
+    if (!mounted || generation != _newsGeneration) return;
+    _newsCache = cache;
+    if (saved != null) setState(() => _news = saved);
+    await _refreshNews(feed, generation);
+  }
+
+  Future<void> _refreshNews(Uri feed, int generation) async {
+    NewsPhotoSnapshot? fresh;
+    final clients = <http.Client>{};
+    bool cancelled() => !mounted || generation != _newsGeneration;
+    http.Client createClient() {
+      if (cancelled()) throw StateError('News refresh cancelled');
+      final client = http.Client();
+      clients.add(client);
+      _newsClients.add(client);
+      return client;
+    }
+    try {
+      fresh = await refreshNewsPhotos(feed,
+          createClient: createClient, isCancelled: cancelled);
+    } catch (_) {
+      // Keep the last verified snapshot on temporary feed failures.
+    } finally {
+      _newsClients.removeAll(clients);
+    }
+    if (!mounted || generation != _newsGeneration) return;
+    final now = DateTime.now().toUtc();
+    final next = fresh;
+    // A temporary partial refresh must not replace a fuller valid snapshot.
+    final previousFresh = _news?.isFresh(now) == true;
+    final accept = next != null && next.stories.isNotEmpty &&
+        (!previousFresh || next.stories.length >= _news!.stories.length);
+    setState(() {
+      if (accept) {
+        _news = next;
+      } else if (!previousFresh) {
+        _news = null;
+      }
+      _newsLoading = false;
+    });
+    if (accept && next != null) await _newsCache?.write(next);
+    if (!mounted || generation != _newsGeneration) return;
+    _newsRetry = Timer(
+      Duration(seconds: (next?.stories.length ?? 0) >= newsPhotoCount ? 300 : 45),
+      () => unawaited(_refreshNews(feed, generation)));
+  }
   late final Future<NewsWeather>? _weather = widget.weatherEndpoint == null ||
       widget.city == null ? null :
       _load((client) => readWeather(client, widget.weatherEndpoint!, widget.city!));
@@ -45,6 +127,9 @@ class _NewsState extends State<MrTechnicianNews> {
 
   @override
   void dispose() {
+    _newsGeneration++;
+    _newsRetry?.cancel();
+    _cancelNewsRequests();
     _lookup?.close();
     _input.dispose();
     super.dispose();
@@ -84,16 +169,11 @@ class _NewsState extends State<MrTechnicianNews> {
     ]));
 
   Widget _stories() {
-    if (_feed == null) return _empty('Notícias indisponíveis', Icons.newspaper_outlined);
-    return FutureBuilder<List<TechStory>>(future: _feed, builder: (context, snap) {
-      if (snap.connectionState == ConnectionState.waiting) {
-        return const Center(child: CircularProgressIndicator());
-      }
-      if (snap.data?.isNotEmpty != true) {
-        return _empty('Notícias indisponíveis', Icons.newspaper_outlined);
-      }
-      return _Carousel(items: snap.data!);
-    });
+    if (widget.feed == null) return _empty('Notícias indisponíveis', Icons.newspaper_outlined);
+    final items = _news?.stories;
+    if (items != null && items.isNotEmpty) return _Carousel(items: items);
+    if (_newsLoading) return const Center(child: CircularProgressIndicator());
+    return _empty('Notícias indisponíveis', Icons.newspaper_outlined);
   }
 
   Future<void> _updateDetails(MrDeskUpdateResult result) {
@@ -297,7 +377,7 @@ Future<void> _open(BuildContext context, Uri url) async {
 
 class _Carousel extends StatefulWidget {
   const _Carousel({required this.items});
-  final List<TechStory> items;
+  final List<IllustratedStory> items;
   @override
   State<_Carousel> createState() => _CarouselState();
 }
@@ -306,33 +386,20 @@ class _CarouselState extends State<_Carousel> {
   int _index = 0;
   Timer? _timer;
   bool _focused = false;
-  final _imageFutures = <Uri, Future<List<Uri>>>{};
-  final _imageClients = <http.Client>{};
-
-  Future<List<Uri>> _image(TechStory story) =>
-      _imageFutures.putIfAbsent(story.url, () async {
-        final client = http.Client();
-        _imageClients.add(client);
-        try {
-          return await readStoryImages(client, story, preferCover: false);
-        } finally {
-          _imageClients.remove(client);
-          client.close();
-        }
-      });
-
   @override
   void initState() {
     super.initState();
-    // Resolve the at-most-five missing covers before their carousel turn.
-    for (final story in widget.items) {
-      if (story.cover == null) _image(story);
-    }
-    if (widget.items.length > 1) {
-      _timer = Timer.periodic(const Duration(seconds: 8), (_) {
-        if (!_focused && TickerMode.of(context)) _advance(1);
-      });
-    }
+    _timer = Timer.periodic(const Duration(seconds: 8), (_) {
+      if (widget.items.length > 1 && !_focused && TickerMode.of(context)) _advance(1);
+    });
+  }
+
+  @override
+  void didUpdateWidget(covariant _Carousel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final previous = oldWidget.items[_index].story.url;
+    final current = widget.items.indexWhere((item) => item.story.url == previous);
+    _index = current < 0 ? 0 : current;
   }
 
   void _advance(int step) => setState(() => _index = (_index + step) % widget.items.length);
@@ -340,34 +407,14 @@ class _CarouselState extends State<_Carousel> {
   @override
   void dispose() {
     _timer?.cancel();
-    for (final client in _imageClients) { client.close(); }
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final p = MrDeskTechnicianPalette(Theme.of(context).brightness == Brightness.dark);
-    final story = widget.items[_index];
-    final fallback = ColoredBox(color: p.selected, child: Center(
-      child: Icon(Icons.newspaper_outlined, color: p.muted, size: 38)));
-    final publisherLogo = mrPublisherFallbackLogo(
-      story.publisherSite ?? story.articleUrl ?? story.url);
-    final publisherFallback = publisherLogo == null ? fallback : ColoredBox(
-      color: const Color(0xff151d28), child: Center(child: SvgPicture.string(
-        publisherLogo, width: 96, height: 36, fit: BoxFit.contain,
-        semanticsLabel: 'UOL')));
-    Widget articleImage() => FutureBuilder<List<Uri>>(future: _image(story), builder: (context, snap) {
-      final images = (snap.data ?? const <Uri>[])
-          .where((image) => image != story.cover).toList();
-      Widget candidate(int index) {
-        if (index >= images.length) {
-          return snap.connectionState == ConnectionState.done ? publisherFallback : fallback;
-        }
-        return Image.network(images[index].toString(), fit: BoxFit.cover, cacheWidth: 480,
-          errorBuilder: (_, __, ___) => candidate(index + 1));
-      }
-      return candidate(0);
-    });
+    final entry = widget.items[_index];
+    final story = entry.story;
     Widget arrow(String name, String label, int step) => Semantics(
       label: label,
       child: IconButton(
@@ -384,9 +431,8 @@ class _CarouselState extends State<_Carousel> {
           MediaQuery.of(context).disableAnimations ? 0 : 420),
           child: Column(key: ValueKey(story.url), crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Expanded(child: story.cover == null ? articleImage() : Image.network(
-                story.cover.toString(), fit: BoxFit.cover, cacheWidth: 480,
-                errorBuilder: (_, __, ___) => articleImage())),
+              Expanded(child: Image.memory(entry.photo, fit: BoxFit.cover,
+                gaplessPlayback: true)),
               Padding(padding: const EdgeInsets.fromLTRB(12,5,12,3), child: Row(children: [
                 Flexible(child: Text(story.publisher, maxLines: 1, overflow: TextOverflow.ellipsis,
                   style: TextStyle(color: p.muted,fontSize: 11))),
