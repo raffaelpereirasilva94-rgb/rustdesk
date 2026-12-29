@@ -11,6 +11,7 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/widgets/mr_client_panel.dart';
 import 'package:flutter_hbb/desktop/widgets/mr_technician_chrome.dart';
 import 'package:flutter_hbb/desktop/widgets/mrdesk_update_notice.dart';
+import 'package:flutter_hbb/desktop/widgets/mr_technician_news.dart';
 import 'package:flutter_hbb/desktop/widgets/mr_technician_windows.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
@@ -62,6 +63,9 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
   late final _lan = gFFI.lanPeersModel;
   late final _tabs = gFFI.peerTabModel;
   late final Listenable _models = Listenable.merge([_recent, _favorites, _lan, _tabs]);
+  // News is a local view, never a native PeerTabIndex.
+  static const _news = -2;
+  bool get _allowNews => !_secondary && !isOptionFixed(kOptionPeerTabIndex);
   int _selected = 0;
   MrDeskDeviceView _deviceView = MrDeskDeviceView.largeIcons;
   Future<void> _viewSave = Future<void>.value();
@@ -87,6 +91,7 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
       _selected = _tabs.currentTab;
     }
     _tabs.setCurrentTab(_selected);
+    if (_allowNews) _selected = _news;
     _favorites.addListener(_refreshFavorites);
     Get.put<IDTextEditingController>(_id);
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -284,6 +289,10 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
   }
 
   void _select(int i) {
+    if (i == _news) {
+      if (_allowNews) setState(() => _selected = _news);
+      return;
+    }
     if (!_visible(i) || isOptionFixed(kOptionPeerTabIndex)) return;
     setState(() => _selected = i);
     _tabs.setCurrentTab(i);
@@ -307,7 +316,7 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
           Expanded(child: AnimatedBuilder(
             animation: _models,
             builder: (context, _) {
-              final available = [0, 1, 2].where(_visible).toList();
+              final available = [if (_allowNews) _news, ...[0, 1, 2].where(_visible)];
               final selected = available.contains(_selected) ? _selected :
                   (available.isEmpty ? -1 : available.first);
               return Column(children: [
@@ -320,6 +329,7 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
                   padding: const EdgeInsets.symmetric(horizontal: 24),
                   child: MrDeskDeviceNavigation(
                     tabs: Row(mainAxisSize: MainAxisSize.min, children: [
+                      if (_allowNews) _tab(_news, selected, Icons.newspaper_outlined, 'Notícias'),
                       if (_visible(0)) _tab(0, selected, Icons.desktop_windows_outlined, 'Sessões recentes'),
                       if (_visible(1)) _tab(1, selected, Icons.star_border_rounded, 'Favoritos'),
                       if (_visible(2)) _tab(2, selected, Icons.radar_rounded, 'Encontrados'),
@@ -332,6 +342,21 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
                 Expanded(child: SingleChildScrollView(
                   padding: const EdgeInsets.fromLTRB(24, 18, 24, 20),
                   child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                    if (selected == _news) ...[
+                      const MrTechnicianNews(),
+                      if (_visible(0)) ...[
+                        const SizedBox(height: 22),
+                        Row(children: [
+                          Icon(Icons.desktop_windows_outlined, size: 18, color: _muted),
+                          const SizedBox(width: 8),
+                          const Expanded(child: Text('Sessões recentes')),
+                          TextButton(onPressed: () => _select(0), child: const Text('Mostrar tudo')),
+                        ]),
+                        Divider(height: 1, color: _border),
+                        const SizedBox(height: 12),
+                        _section(null, null, _recent.peers.take(5).toList(), PeerTabIndex.recent),
+                      ],
+                    ],
                     if (selected == 0) ...[
                       _section(null, null, _recent.peers, PeerTabIndex.recent),
                       if (_visible(2)) ...[

@@ -44,6 +44,8 @@ class MrDeskUpdateResult {
   }
 }
 
+// Share the native result with the dashboard, without adding a poller.
+final mrDeskLastUpdate = ValueNotifier<MrDeskUpdateResult?>(null);
 Future<MrDeskUpdateResult>? _pendingCheck;
 
 Future<MrDeskUpdateResult> checkMrDeskUpdate() {
@@ -58,7 +60,10 @@ Future<MrDeskUpdateResult> checkMrDeskUpdate() {
     }
   }();
   _pendingCheck = future;
-  future.whenComplete(() => _pendingCheck = null);
+  future.then((result) {
+    _pendingCheck = null;
+    mrDeskLastUpdate.value = result;
+  });
   return future;
 }
 
