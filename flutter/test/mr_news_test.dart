@@ -18,10 +18,27 @@ void main() {
     var calls = 0;
     final client = MockClient((request) async {
       calls++;
+      if (request.url.host == 'publica.cnpj.ws') {
+        expect(request.url.toString(), 'https://publica.cnpj.ws/cnpj/00000000000191');
+        return http.Response(jsonEncode({
+          'estabelecimento': {
+            'cnpj':'00000000000191',
+            'inscricoes_estaduais': [
+              {'inscricao_estadual':'00123456', 'ativo':true, 'estado':{'sigla':'RJ'}},
+              {'inscricao_estadual':'987654', 'ativo':false, 'estado':{'sigla':'SP'}},
+            ],
+          },
+        }),200);
+      }
       expect(request.url.toString(), 'https://brasilapi.com.br/api/cnpj/v1/00000000000191');
       return http.Response.bytes(utf8.encode(jsonEncode({
         'cnpj': calls == 1 ? '00000000000191' : '00000000000190',
         'razao_social': 'Organização', 'cep':'70040912',
+        'cnae_fiscal': 6422100, 'cnae_fiscal_descricao': 'Bancos múltiplos',
+        'cnaes_secundarios': [
+          {'codigo': 6201501, 'descricao': 'Desenvolvimento de programas'},
+          {'codigo': 0, 'descricao': ''},
+        ],
       })),200);
     });
     addTearDown(client.close);
@@ -30,14 +47,49 @@ void main() {
     final data = await consultCompany(client,'00.000.000/0001-91');
     expect(data['Razão social'],'Organização');
     expect(data['CEP'],'70040-912');
+    expect(data['Inscrição estadual (IE)'], 'RJ · 00123456 · Ativa\nSP · 987654 · Inativa');
+    expect(data['CNAE principal'], '6422-1/00 · Bancos múltiplos');
+    expect(data['CNAEs secundários'], '6201-5/01 · Desenvolvimento de programas');
     await expectLater(consultCompany(client,'00000000000191'),throwsA(isA<CardFailure>()));
+    expect(calls,3);
+  });
+
+  test('IE failure does not hide BrasilAPI data or assert exemption', () async {
+    final client = MockClient((request) async {
+      if (request.url.host == 'publica.cnpj.ws') return http.Response('',429);
+      return http.Response(jsonEncode({
+        'cnpj':'00000000000191', 'razao_social':'Organização',
+      }),200);
+    });
+    addTearDown(client.close);
+    final data = await consultCompany(client,'00000000000191');
+    expect(data['Razão social'],'Organização');
+    expect(data['Inscrição estadual (IE)'],contains('Limite de consulta'));
+  });
+
+  test('IE requires matching establishment and distinguishes no data', () async {
+    var calls = 0;
+    final client = MockClient((request) async {
+      calls++;
+      return http.Response(jsonEncode({
+        'estabelecimento': {
+          'cnpj': calls == 1 ? '00000000000190' : '00000000000191',
+          'inscricoes_estaduais': [],
+        },
+      }),200);
+    });
+    addTearDown(client.close);
+    expect(await readCompanyStateRegistrations(client,'00000000000191'),
+        'IE indisponível para consulta.');
+    expect(await readCompanyStateRegistrations(client,'00000000000191'),
+        'Nenhuma IE retornada pela base.');
   });
 
   test('RSS ignores unsafe URLs and duplicates and keeps covers optional', () {
     const feed = '''<rss xmlns:media="http://search.yahoo.com/mrss/"><channel>
     <item><title>Ignore</title><link>file:///tmp/test</link></item>
     <item><title>Teste</title><link>https://example.org/a</link>
-    <media:thumbnail url="https://example.org/a.png"/></item>
+    <media:group><media:thumbnail url="https://example.org/a.png"/></media:group></item>
     <item><title>Duplicado</title><link>https://example.org/a</link></item>
     <item><title>Outra</title><link>https://example.org/b</link></item>
     </channel></rss>''';
@@ -63,6 +115,70 @@ void main() {
     expect(entry.publisher, 'Jornal');
     expect(entry.url.host, 'news.google.com');
     expect(entry.cover, isNull);
+  });
+
+  test('RSS description supplies an actual article link and optional image', () {
+    const feed = '''<rss><channel><item>
+      <title>Notícia</title><link>https://news.google.com/rss/articles/abc</link>
+      <source url="https://www.example.org">Jornal</source>
+      <description><![CDATA[<a href="https://example.org/story">Notícia</a>
+        <img src="https://cdn.example.org/cover.jpg">]]></description>
+      </item></channel></rss>''';
+    final story = parseTechFeed(feed).single;
+    expect(story.articleUrl.toString(), 'https://example.org/story');
+    expect(story.cover.toString(), 'https://cdn.example.org/cover.jpg');
+    expect(story.url.host, 'news.google.com');
+  });
+
+  test('article image prefers public OG metadata and accepts relative sources', () {
+    final base = Uri.parse('https://example.org/news/story');
+    expect(parseArticleImage(
+        '<meta name="twitter:image" content="/twitter.jpg">'
+        '<meta property="og:image" content="../main.jpg">', base).toString(),
+        'https://example.org/main.jpg');
+    expect(parseArticleImage(
+        '<meta property="og:image" content="https://127.0.0.1/image">'
+        '<article><figure><img src="/photo.jpg"></figure></article>', base)
+        .toString(), 'https://example.org/photo.jpg');
+    expect(parseArticleImage('<meta property="og:image" content="file:///a.png">', base), isNull);
+  });
+
+  test('article resolves ordinary publisher redirect without blocking carousel', () async {
+    final story = TechStory('Notícia', 'Jornal',
+        Uri.parse('https://news.google.com/rss/articles/abc'), null,
+        publisherSite: Uri.parse('https://www.example.org'));
+    final calls = <Uri>[];
+    final client = MockClient((request) async {
+      calls.add(request.url);
+      expect(request.followRedirects, isFalse);
+      if (request.url.host == 'news.google.com') {
+        return http.Response('', 302, headers: {'location': 'https://example.org/story'});
+      }
+      return http.Response('<meta property="og:image" content="https://cdn.example.org/cover.jpg">',
+          200, headers: {'content-type': 'text/html; charset=utf-8'});
+    });
+    addTearDown(client.close);
+    expect((await readStoryImage(client, story)).toString(), 'https://cdn.example.org/cover.jpg');
+    expect(calls.map((url) => url.host), ['news.google.com', 'example.org']);
+  });
+
+  test('article does not follow unrelated redirects or use Google logo', () async {
+    final story = TechStory('Notícia', 'Jornal',
+        Uri.parse('https://news.google.com/rss/articles/abc'), null,
+        publisherSite: Uri.parse('https://example.org'));
+    var calls = 0;
+    final client = MockClient((request) async {
+      calls++;
+      expect(request.url.host, 'news.google.com');
+      return calls == 1
+        ? http.Response('', 302, headers: {'location': 'https://other.org/article'})
+        : http.Response('<meta property="og:image" content="https://news.google.com/logo.jpg">',
+            200, headers: {'content-type': 'text/html'});
+    });
+    addTearDown(client.close);
+    expect(await readStoryImage(client, story), isNull);
+    expect(await readStoryImage(client, story), isNull);
+    expect(calls, 2);
   });
 
   test('personal forecast uses Magé and reads current and daily values', () async {

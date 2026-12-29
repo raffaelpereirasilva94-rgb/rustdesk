@@ -362,6 +362,18 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
                         const SizedBox(height: 12),
                         _section(null, null, _recent.peers.take(5).toList(), PeerTabIndex.recent),
                       ],
+                      if (_visible(2)) ...[
+                        const SizedBox(height: 22),
+                        Row(children: [
+                          Icon(Icons.radar_rounded, size: 18, color: _muted),
+                          const SizedBox(width: 8),
+                          const Expanded(child: Text('Encontrados')),
+                          TextButton(onPressed: () => _select(2), child: const Text('Mostrar tudo')),
+                        ]),
+                        Divider(height: 1, color: _border),
+                        const SizedBox(height: 12),
+                        _section(null, null, _lan.peers, PeerTabIndex.lan),
+                      ],
                     ],
                     if (selected == 0) ...[
                       _section(null, null, _recent.peers, PeerTabIndex.recent),

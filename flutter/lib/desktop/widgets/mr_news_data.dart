@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
+import 'package:html/parser.dart' as html;
 import 'package:http/http.dart' as http;
 import 'package:xml/xml.dart';
 
@@ -76,17 +77,68 @@ Future<Map<String,String>> consultCompany(http.Client client, String value) asyn
     throw const CardFailure('Resposta inválida da BrasilAPI.');
   }
   final cep = field('cep');
+  final ie = await readCompanyStateRegistrations(client, id);
   return {
     'Razão social': field('razao_social'),
     'Nome fantasia': field('nome_fantasia'),
     'CNPJ': formatCompanyId(id),
+    'Inscrição estadual (IE)': ie,
     'Situação cadastral': field('descricao_situacao_cadastral'),
     'Endereço': join([join([field('descricao_tipo_de_logradouro'),field('logradouro')], ' '),
       field('numero'),field('complemento'),field('bairro')], ', '),
     'Município / UF': join([field('municipio'),field('uf')], ' / '),
     'CEP': cep.length == 8 ? '${cep.substring(0,5)}-${cep.substring(5)}' : cep,
-    'Atividade principal': join([field('cnae_fiscal'),field('cnae_fiscal_descricao')], ' · '),
+    'CNAE principal': formatCnae(field('cnae_fiscal'), field('cnae_fiscal_descricao')),
+    if (data['cnaes_secundarios'] is List)
+      'CNAEs secundários': (data['cnaes_secundarios'] as List)
+          .whereType<Map<String, dynamic>>()
+          .where((entry) => entry['codigo'] != null && entry['codigo'].toString() != '0')
+          .map((entry) => formatCnae(entry['codigo'].toString(),
+              entry['descricao']?.toString() ?? ''))
+          .where((entry) => entry.isNotEmpty).join('\n'),
   };
+}
+
+// Complement only the IE field. Never replace the BrasilAPI company record.
+Future<String> readCompanyStateRegistrations(http.Client client, String id) async {
+  const unavailable = 'IE indisponível para consulta.';
+  if (!validCompanyId(id)) return unavailable;
+  id = cnpjDigits(id);
+  try {
+    final endpoint = Uri.https('publica.cnpj.ws', '/cnpj/$id');
+    final raw = await _read(client, endpoint).timeout(const Duration(seconds: 8));
+    final data = jsonDecode(raw) as Map<String, dynamic>;
+    final establishment = data['estabelecimento'];
+    if (establishment is! Map<String, dynamic> ||
+        cnpjDigits(establishment['cnpj']?.toString() ?? '') != id) return unavailable;
+    final registrations = establishment['inscricoes_estaduais'];
+    if (registrations is! List) return unavailable;
+    if (registrations.isEmpty) return 'Nenhuma IE retornada pela base.';
+    final entries = <String>{};
+    for (final registration in registrations.whereType<Map<String, dynamic>>()) {
+      final number = registration['inscricao_estadual']?.toString().trim() ?? '';
+      if (number.isEmpty) continue;
+      final state = registration['estado'];
+      final uf = state is Map ? state['sigla']?.toString().trim() ?? '' : '';
+      final active = registration['ativo'];
+      final status = active == true ? 'Ativa' : active == false ? 'Inativa'
+          : 'Situação não informada';
+      entries.add([uf, number, status].where((part) => part.isNotEmpty).join(' · '));
+    }
+    return entries.isEmpty ? unavailable : entries.join('\n');
+  } on CardFailure catch (failure) {
+    return failure.message == 'Limite atingido. Tente mais tarde.'
+        ? 'Limite de consulta da IE atingido. Tente mais tarde.' : unavailable;
+  } catch (_) {
+    return unavailable;
+  }
+}
+
+String formatCnae(String code, String description) {
+  final formatted = RegExp(r'^\d{7}$').hasMatch(code)
+      ? '${code.substring(0, 4)}-${code.substring(4, 5)}/${code.substring(5)}'
+      : code;
+  return [formatted, description].where((part) => part.isNotEmpty).join(' · ');
 }
 
 // Personal reader only. Keep these endpoints out of the team build.
@@ -100,10 +152,11 @@ final personalWeatherEndpoint = Uri.https('api.open-meteo.com', '/v1/forecast', 
 });
 
 class TechStory {
-  const TechStory(this.title, this.publisher, this.url, this.cover);
+  const TechStory(this.title, this.publisher, this.url, this.cover,
+      {this.publisherSite, this.articleUrl});
   final String title, publisher;
   final Uri url;
-  final Uri? cover;
+  final Uri? cover, publisherSite, articleUrl;
 }
 
 Uri? _https(String? value) {
@@ -111,6 +164,32 @@ Uri? _https(String? value) {
   if (url == null || url.scheme != 'https' || url.host.isEmpty ||
       url.userInfo.isNotEmpty || url.port != 443) return null;
   return url;
+}
+
+Uri? _publicHttps(Uri? url) {
+  if (url == null || _https(url.toString()) == null ||
+      !RegExp(r'^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,63}$')
+          .hasMatch(url.host) ||
+      const ['local', 'localhost', 'internal', 'lan', 'home', 'test', 'invalid', 'arpa', 'onion']
+          .contains(url.host.split('.').last)) return null;
+  return url;
+}
+
+Uri? _publicImage(Uri base, String? value) {
+  if (value == null || value.trim().isEmpty) return null;
+  try {
+    return _publicHttps(base.resolve(value.trim()));
+  } on FormatException {
+    return null;
+  }
+}
+
+bool _isGoogleNews(Uri url) => url.host == 'news.google.com';
+
+bool _samePublisher(Uri url, Uri? site) {
+  if (site == null) return false;
+  final host = site.host.startsWith('www.') ? site.host.substring(4) : site.host;
+  return url.host == host || url.host.endsWith('.$host');
 }
 
 List<TechStory> parseTechFeed(String xml) {
@@ -123,15 +202,37 @@ List<TechStory> parseTechFeed(String xml) {
     final url = _https(item.getElement('link')?.innerText);
     final title = item.getElement('title')?.innerText.trim() ?? '';
     if (url == null || title.isEmpty || !seen.add(url)) continue;
-    final publisher = item.getElement('source')?.innerText.trim() ?? '';
+    final source = item.getElement('source');
+    final publisher = source?.innerText.trim() ?? '';
+    final publisherSite = _publicHttps(_https(source?.getAttribute('url')));
     Uri? cover;
-    for (final child in item.childElements) {
+    for (final child in item.descendants.whereType<XmlElement>()) {
       final type = child.getAttribute('type') ?? '';
       if (child.name.local == 'thumbnail' ||
-          (child.name.local == 'content' && child.name.prefix == 'media') ||
+          (child.name.local == 'content' && child.name.prefix == 'media' &&
+              (type.startsWith('image/') || child.getAttribute('medium') == 'image')) ||
           (child.name.local == 'enclosure' && type.startsWith('image/'))) {
-        cover = _https(child.getAttribute('url'));
+        cover = _publicHttps(_https(child.getAttribute('url')));
         if (cover != null) break;
+      }
+    }
+    final description = html.parseFragment(item.getElement('description')?.innerText ?? '');
+    if (cover == null) {
+      for (final image in description.querySelectorAll('img')) {
+        cover = _publicHttps(_https(image.attributes['src']));
+        if (cover != null) break;
+      }
+    }
+    // Some feeds expose the publisher's real article link in the description.
+    Uri? articleUrl;
+    for (final anchor in description.querySelectorAll('a')) {
+      final link = _publicHttps(_https(anchor.attributes['href']));
+      final label = anchor.text.trim();
+      if (link != null && _samePublisher(link, publisherSite) &&
+          (label == title || '$label - $publisher' == title) &&
+          link.path.isNotEmpty && link.path != '/') {
+        articleUrl = link;
+        break;
       }
     }
     // Google News often appends the publisher already shown above the headline.
@@ -140,7 +241,8 @@ List<TechStory> parseTechFeed(String xml) {
             title.length > suffix.length
         ? title.substring(0, title.length - suffix.length)
         : title;
-    stories.add(TechStory(headline, publisher.isEmpty ? url.host : publisher, url, cover));
+    stories.add(TechStory(headline, publisher.isEmpty ? url.host : publisher, url, cover,
+        publisherSite: publisherSite, articleUrl: articleUrl));
     if (stories.length == 5) break;
   }
   return stories;
@@ -148,6 +250,68 @@ List<TechStory> parseTechFeed(String xml) {
 
 Future<List<TechStory>> readTechFeed(http.Client client, Uri endpoint) async =>
     parseTechFeed(await _read(client, endpoint).timeout(const Duration(seconds:12)));
+
+// Read public article metadata, not scripts, cookies, or Google redirect tokens.
+Uri? parseArticleImage(String markup, Uri article) {
+  final document = html.parse(markup);
+  final metas = document.head?.querySelectorAll('meta') ?? [];
+  for (final name in ['og:image:secure_url', 'og:image', 'twitter:image', 'twitter:image:src']) {
+    for (final meta in metas) {
+      if (meta.attributes['property']?.toLowerCase() == name ||
+          meta.attributes['name']?.toLowerCase() == name) {
+        final image = _publicImage(article, meta.attributes['content']);
+        if (image != null) return image;
+      }
+    }
+  }
+  for (final element in document.querySelectorAll('article figure img, article img')) {
+    final image = _publicImage(article, element.attributes['data-src']) ??
+        _publicImage(article, element.attributes['src']);
+    if (image != null) return image;
+  }
+  return null;
+}
+
+Future<Uri?> readStoryImage(http.Client client, TechStory story,
+    {bool preferCover = true}) async {
+  if (preferCover && story.cover != null) return story.cover;
+  try {
+    return await _articleImage(client, story).timeout(const Duration(seconds: 8));
+  } catch (_) {
+    // A failed image must never interrupt the feed or carousel.
+    return null;
+  }
+}
+
+Future<Uri?> _articleImage(http.Client client, TechStory story) async {
+  var url = _publicHttps(story.articleUrl ?? story.url);
+  final site = story.publisherSite ?? (_isGoogleNews(story.url) ? null : story.url);
+  for (var redirects = 0; redirects <= 4 && url != null; redirects++) {
+    if (!_isGoogleNews(url) && !_samePublisher(url, site)) return null;
+    final response = await client.send(http.Request('GET', url)..followRedirects = false);
+    if (const [301, 302, 303, 307, 308].contains(response.statusCode)) {
+      final location = response.headers['location'];
+      await response.stream.listen((_) {}).cancel();
+      url = _publicImage(url, location);
+      continue;
+    }
+    // An unresolved Google page is not the original article and must not
+    // supply a Google logo as the article image.
+    final contentType = response.headers['content-type']?.toLowerCase() ?? '';
+    if (response.statusCode != 200 || _isGoogleNews(url) ||
+        !(contentType.contains('text/html') || contentType.contains('application/xhtml+xml'))) {
+      await response.stream.listen((_) {}).cancel();
+      return null;
+    }
+    final bytes = BytesBuilder(copy: false);
+    await for (final chunk in response.stream) {
+      if (bytes.length + chunk.length > 2097152) return null;
+      bytes.add(chunk);
+    }
+    return parseArticleImage(utf8.decode(bytes.takeBytes(), allowMalformed: true), url);
+  }
+  return null;
+}
 
 class NewsWeather {
   const NewsWeather(this.city, this.temperature, this.low, this.high, this.rain, this.code);

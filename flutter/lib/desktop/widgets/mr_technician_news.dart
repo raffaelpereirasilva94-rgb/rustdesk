@@ -213,7 +213,7 @@ class _NewsState extends State<MrTechnicianNews> {
               Text(entry.value.isEmpty ? 'Não informado' : entry.value),
               const SizedBox(height: 12),
             ],
-            const Text('Fonte · BrasilAPI'),
+            const Text('Fontes · BrasilAPI e CNPJ.ws (IE)'),
           ]))),
         actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Fechar'))],
       ));
@@ -287,6 +287,20 @@ class _CarouselState extends State<_Carousel> {
   int _index = 0;
   Timer? _timer;
   bool _focused = false;
+  final _imageFutures = <Uri, Future<Uri?>>{};
+  final _imageClients = <http.Client>{};
+
+  Future<Uri?> _image(TechStory story) =>
+      _imageFutures.putIfAbsent(story.url, () async {
+        final client = http.Client();
+        _imageClients.add(client);
+        try {
+          return await readStoryImage(client, story, preferCover: false);
+        } finally {
+          _imageClients.remove(client);
+          client.close();
+        }
+      });
 
   @override
   void initState() {
@@ -303,6 +317,7 @@ class _CarouselState extends State<_Carousel> {
   @override
   void dispose() {
     _timer?.cancel();
+    for (final client in _imageClients) { client.close(); }
     super.dispose();
   }
 
@@ -312,9 +327,21 @@ class _CarouselState extends State<_Carousel> {
     final story = widget.items[_index];
     final fallback = ColoredBox(color: p.selected, child: Center(
       child: Icon(Icons.newspaper_outlined, color: p.muted, size: 38)));
-    Widget arrow(String name, String label, int step) => IconButton(
-      tooltip: label, constraints: const BoxConstraints.tightFor(width: 32,height: 30),
-      padding: EdgeInsets.zero, icon: _icon(name,p.muted,12), onPressed: () => _advance(step));
+    Widget articleImage() => FutureBuilder<Uri?>(future: _image(story), builder: (context, snap) {
+      final image = snap.data;
+      if (image == null || image == story.cover) return fallback;
+      return Image.network(image.toString(), fit: BoxFit.cover, cacheWidth: 480,
+        errorBuilder: (_, __, ___) => fallback);
+    });
+    Widget arrow(String name, String label, int step) => Semantics(
+      label: label,
+      child: IconButton(
+        constraints: const BoxConstraints.tightFor(width: 32,height: 30),
+        hoverColor: Colors.transparent,
+        style: IconButton.styleFrom(hoverColor: Colors.transparent),
+        padding: EdgeInsets.zero, icon: _icon(name,p.muted,12),
+        onPressed: () => _advance(step)),
+    );
     return Column(children: [
       Expanded(child: InkWell(onTap: () => _open(context, story.url),
         onFocusChange: (value) => _focused = value,
@@ -322,9 +349,9 @@ class _CarouselState extends State<_Carousel> {
           MediaQuery.of(context).disableAnimations ? 0 : 420),
           child: Column(key: ValueKey(story.url), crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Expanded(child: story.cover == null ? fallback : Image.network(
+              Expanded(child: story.cover == null ? articleImage() : Image.network(
                 story.cover.toString(), fit: BoxFit.cover, cacheWidth: 480,
-                errorBuilder: (_, __, ___) => fallback)),
+                errorBuilder: (_, __, ___) => articleImage())),
               Padding(padding: const EdgeInsets.fromLTRB(12,5,12,3), child: Row(children: [
                 Flexible(child: Text(story.publisher, maxLines: 1, overflow: TextOverflow.ellipsis,
                   style: TextStyle(color: p.muted,fontSize: 11))),
