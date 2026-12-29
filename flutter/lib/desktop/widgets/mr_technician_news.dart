@@ -8,6 +8,7 @@ import 'package:url_launcher/url_launcher.dart';
 import 'mr_news_data.dart';
 import 'mr_news_cache.dart';
 import 'mr_news_icons.dart';
+import 'mr_desk_discovery.dart';
 import 'mr_technician_chrome.dart';
 import 'mrdesk_update_notice.dart';
 
@@ -154,8 +155,12 @@ class _NewsState extends State<MrTechnicianNews> {
     final p = palette;
     return DefaultTextStyle.merge(style: TextStyle(color: p.foreground, fontSize: 14),
       child: Wrap(spacing: 12, runSpacing: 12, children: [
-        for (final child in [_stories(), _status(), _forecast(), _company()])
-          Container(width: width, height: height, clipBehavior: Clip.antiAlias,
+        for (final child in [_stories(), _status(), _forecast(), _company(),
+            const MrDeskDiscoveryCard()])
+          Container(
+            width: child is MrDeskDiscoveryCard
+                ? mrDeskDiscoveryWidth(bounds.maxWidth, width) : width,
+            height: height, clipBehavior: Clip.antiAlias,
             decoration: BoxDecoration(color: p.surface,
               border: Border.all(color: p.border.withOpacity(.55)),
               borderRadius: BorderRadius.circular(10)),
