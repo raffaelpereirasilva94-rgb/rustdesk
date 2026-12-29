@@ -153,10 +153,11 @@ final personalWeatherEndpoint = Uri.https('api.open-meteo.com', '/v1/forecast', 
 
 class TechStory {
   const TechStory(this.title, this.publisher, this.url, this.cover,
-      {this.publisherSite, this.articleUrl});
+      {this.publisherSite, this.articleUrl, this.coverFromBody = false});
   final String title, publisher;
   final Uri url;
   final Uri? cover, publisherSite, articleUrl;
+  final bool coverFromBody;
 }
 
 Uri? _https(String? value) {
@@ -310,6 +311,7 @@ TechStory? matchPublisherStory(String xml, TechStory story) {
     if (match != null && match.articleUrl != link) return null;
 
     Uri? image;
+    var coverFromBody = false;
     for (final child in item.descendants.whereType<XmlElement>()) {
       final type = child.getAttribute('type') ?? '';
       final mediaImage = child.name.local == 'content' &&
@@ -337,10 +339,51 @@ TechStory? matchPublisherStory(String xml, TechStory story) {
               _publicImage(link, element.attributes['src']);
           if (candidate != null && candidate != story.cover) {
             image = candidate;
+            coverFromBody = true;
             break;
           }
         }
         if (image != null) break;
+      }
+    }
+    match = TechStory(story.title, story.publisher, story.url,
+        image ?? match?.cover, publisherSite: story.publisherSite, articleUrl: link,
+        coverFromBody: image != null ? coverFromBody : (match?.coverFromBody ?? false));
+  }
+  return match;
+}
+
+// This publisher advertises the matching article directly on its public
+// Agência de Comunicação listing rather than exposing a confirmed RSS feed.
+final _blueStudioListing = Uri.https('bluestudio.estadao.com.br', '/agencia-de-comunicacao/');
+
+bool _isBlueStudio(TechStory story) =>
+    story.publisherSite?.host == _blueStudioListing.host;
+
+TechStory? matchBlueStudioStory(String markup, TechStory story) {
+  if (!_isBlueStudio(story)) return null;
+  final title = _headlineKey(story.title).replaceFirst(
+      RegExp(r'^agência de comunicação\s*[-–—]\s*'), '');
+  if (title.isEmpty) return null;
+  final page = html.parse(markup);
+  TechStory? match;
+  for (final anchor in page.querySelectorAll('a[href]')) {
+    if (!anchor.querySelectorAll('h1,h2,h3,h4').any(
+        (heading) => _headlineKey(heading.text) == title)) continue;
+    final link = _publicImage(_blueStudioListing, anchor.attributes['href']);
+    if (link == null || link.host != _blueStudioListing.host ||
+        !link.path.startsWith(_blueStudioListing.path) ||
+        link.path == _blueStudioListing.path) continue;
+    if (match != null && match.articleUrl != link) return null;
+    // Only use the image attached to the exact heading, not another card.
+    Uri? image;
+    for (final element in anchor.querySelectorAll('img')) {
+      if (_headlineKey(element.attributes['alt'] ?? '') != title) continue;
+      final candidate = _publicImage(link, element.attributes['data-src']) ??
+          _publicImage(link, element.attributes['src']);
+      if (candidate != null && candidate != story.cover) {
+        image = candidate;
+        break;
       }
     }
     match = TechStory(story.title, story.publisher, story.url,
@@ -350,31 +393,38 @@ TechStory? matchPublisherStory(String xml, TechStory story) {
 }
 
 Future<TechStory?> _readPublisherStory(http.Client client, TechStory story) async {
-  final endpoint = _publisherFeed(story);
+  final blueStudio = _isBlueStudio(story);
+  final endpoint = blueStudio ? _blueStudioListing : _publisherFeed(story);
   if (endpoint == null) return null;
   try {
-    final markup = await _read(client, endpoint).timeout(const Duration(seconds: 7));
-    return matchPublisherStory(markup, story);
+    final markup = await _read(client, endpoint).timeout(const Duration(seconds: 12));
+    return blueStudio ? matchBlueStudioStory(markup, story) : matchPublisherStory(markup, story);
   } catch (_) {
     return null;
+  }
+}
+
+Future<List<Uri>> readStoryImages(http.Client client, TechStory story,
+    {bool preferCover = true}) async {
+  if (preferCover && story.cover != null) return [story.cover!];
+  try {
+    return await _resolveStoryImages(client, story).timeout(const Duration(seconds: 20));
+  } catch (_) {
+    // A failed image must never interrupt the feed or carousel.
+    return const [];
   }
 }
 
 Future<Uri?> readStoryImage(http.Client client, TechStory story,
     {bool preferCover = true}) async {
-  if (preferCover && story.cover != null) return story.cover;
-  try {
-    return await _resolveStoryImage(client, story).timeout(const Duration(seconds: 12));
-  } catch (_) {
-    // A failed image must never interrupt the feed or carousel.
-    return null;
-  }
+  final images = await readStoryImages(client, story, preferCover: preferCover);
+  return images.isEmpty ? null : images.first;
 }
 
-Future<Uri?> _resolveStoryImage(http.Client client, TechStory story) async {
+Future<List<Uri>> _resolveStoryImages(http.Client client, TechStory story) async {
   Future<Uri?> article(TechStory entry) async {
     try {
-      final image = await _articleImage(client, entry).timeout(const Duration(seconds: 4));
+      final image = await _articleImage(client, entry).timeout(const Duration(seconds: 6));
       return image == story.cover ? null : image;
     } catch (_) {
       return null;
@@ -385,21 +435,28 @@ Future<Uri?> _resolveStoryImage(http.Client client, TechStory story) async {
   final direct = story.articleUrl != null || !_isGoogleNews(story.url);
   if (direct) {
     final image = await article(story);
-    if (image != null) return image;
+    if (image != null) return [image];
   }
 
-  // Google RSS often contains only an opaque Google URL. Match its headline
-  // to the actual publisher's public RSS before trying a normal redirect.
+  // Match the actual publisher's public RSS or verified Blue Studio listing.
   final matched = await _readPublisherStory(client, story);
   if (matched != null) {
-    if (matched.cover != null && matched.cover != story.cover) return matched.cover;
-    if (matched.articleUrl != story.articleUrl) {
-      final image = await article(matched);
-      if (image != null) return image;
+    final cover = matched.cover;
+    // Explicit RSS media and the exact listing image are already main images.
+    if (cover != null && cover != story.cover && !matched.coverFromBody) return [cover];
+    // Embedded body thumbnails are not necessarily the main photo. Prefer
+    // the publisher's OG image and retain the matched body image as fallback.
+    final image = matched.articleUrl != story.articleUrl ? await article(matched) : null;
+    if (image != null || cover != null) {
+      return [
+        if (image != null) image,
+        if (cover != null && cover != image && cover != story.cover) cover,
+      ];
     }
   }
-  if (direct) return null;
-  return article(story);
+  if (direct) return const [];
+  final image = await article(story);
+  return image == null ? const [] : [image];
 }
 
 Future<Uri?> _articleImage(http.Client client, TechStory story) async {

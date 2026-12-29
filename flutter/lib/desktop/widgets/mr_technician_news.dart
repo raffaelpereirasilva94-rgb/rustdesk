@@ -287,15 +287,15 @@ class _CarouselState extends State<_Carousel> {
   int _index = 0;
   Timer? _timer;
   bool _focused = false;
-  final _imageFutures = <Uri, Future<Uri?>>{};
+  final _imageFutures = <Uri, Future<List<Uri>>>{};
   final _imageClients = <http.Client>{};
 
-  Future<Uri?> _image(TechStory story) =>
+  Future<List<Uri>> _image(TechStory story) =>
       _imageFutures.putIfAbsent(story.url, () async {
         final client = http.Client();
         _imageClients.add(client);
         try {
-          return await readStoryImage(client, story, preferCover: false);
+          return await readStoryImages(client, story, preferCover: false);
         } finally {
           _imageClients.remove(client);
           client.close();
@@ -305,6 +305,10 @@ class _CarouselState extends State<_Carousel> {
   @override
   void initState() {
     super.initState();
+    // Resolve the at-most-five missing covers before their carousel turn.
+    for (final story in widget.items) {
+      if (story.cover == null) _image(story);
+    }
     if (widget.items.length > 1) {
       _timer = Timer.periodic(const Duration(seconds: 8), (_) {
         if (!_focused && TickerMode.of(context)) _advance(1);
@@ -327,11 +331,15 @@ class _CarouselState extends State<_Carousel> {
     final story = widget.items[_index];
     final fallback = ColoredBox(color: p.selected, child: Center(
       child: Icon(Icons.newspaper_outlined, color: p.muted, size: 38)));
-    Widget articleImage() => FutureBuilder<Uri?>(future: _image(story), builder: (context, snap) {
-      final image = snap.data;
-      if (image == null || image == story.cover) return fallback;
-      return Image.network(image.toString(), fit: BoxFit.cover, cacheWidth: 480,
-        errorBuilder: (_, __, ___) => fallback);
+    Widget articleImage() => FutureBuilder<List<Uri>>(future: _image(story), builder: (context, snap) {
+      final images = (snap.data ?? const <Uri>[])
+          .where((image) => image != story.cover).toList();
+      Widget candidate(int index) {
+        if (index >= images.length) return fallback;
+        return Image.network(images[index].toString(), fit: BoxFit.cover, cacheWidth: 480,
+          errorBuilder: (_, __, ___) => candidate(index + 1));
+      }
+      return candidate(0);
     });
     Widget arrow(String name, String label, int step) => Semantics(
       label: label,

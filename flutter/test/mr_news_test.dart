@@ -270,6 +270,81 @@ void main() {
     expect(calls, ['rss.uol.com.br', 'news.google.com']);
   });
 
+  test('CNN body thumbnails use article OG image first, retaining same-story fallback', () async {
+    final story = TechStory('Notícia de café', 'CNN Brasil',
+        Uri.parse('https://news.google.com/rss/articles/cnn'), null,
+        publisherSite: Uri.parse('https://www.cnnbrasil.com.br'));
+    final calls = <String>[];
+    var metadataAvailable = true;
+    final client = MockClient((request) async {
+      calls.add(request.url.toString());
+      if (request.url.path == '/feed/') {
+        return http.Response.bytes(utf8.encode('''<rss xmlns:content="http://purl.org/rss/1.0/modules/content/">
+          <channel><item><title>Notícia de café</title>
+          <link>https://www.cnnbrasil.com.br/agro/story/</link>
+          <content:encoded><![CDATA[<img src="https://admin.cnnbrasil.com.br/thumb.jpg?w=200">]]></content:encoded>
+          </item></channel></rss>'''), 200);
+      }
+      if (!metadataAvailable) return http.Response('', 403);
+      return http.Response(
+          '<meta property="og:image" content="https://admin.cnnbrasil.com.br/main.jpg">',
+          200, headers: {'content-type': 'text/html'});
+    });
+    addTearDown(client.close);
+    final images = await readStoryImages(client, story);
+    expect(images.map((image) => image.toString()), [
+      'https://admin.cnnbrasil.com.br/main.jpg',
+      'https://admin.cnnbrasil.com.br/thumb.jpg?w=200',
+    ]);
+    expect(calls, ['https://www.cnnbrasil.com.br/feed/',
+      'https://www.cnnbrasil.com.br/agro/story/']);
+    metadataAvailable = false;
+    expect((await readStoryImage(client, story)).toString(),
+        'https://admin.cnnbrasil.com.br/thumb.jpg?w=200');
+  });
+
+  test('Blue Studio listing matches exact heading and photo despite Google prefix', () async {
+    final story = TechStory('Agência de Comunicação - Tecnologia no transporte', 'Estadão Blue Studio',
+        Uri.parse('https://news.google.com/rss/articles/estadao'), null,
+        publisherSite: Uri.parse('https://bluestudio.estadao.com.br'));
+    const markup = '''<ul>
+      <li><a href="/agencia-de-comunicacao/outra/"><h2>Outra notícia</h2>
+      <img alt="Outra notícia" src="/wrong1.jpg"></a></li>
+      <li><a href="https://unrelated.example.org/story"><h2>Tecnologia no transporte</h2>
+      <img alt="Tecnologia no transporte" src="https://unrelated.example.org/wrong2.jpg"></a></li>
+      <li><a href="/agencia-de-comunicacao/knewin-dino/transporte/">
+      <img alt="Logomarca" src="/logo.jpg"><h2>Tecnologia no transporte</h2>
+      <img alt="Tecnologia no transporte" src="/main.jpg"></a></li>
+      </ul>''';
+    final matched = matchBlueStudioStory(markup, story);
+    expect(matched?.url, story.url);
+    expect(matched?.articleUrl.toString(),
+        'https://bluestudio.estadao.com.br/agencia-de-comunicacao/knewin-dino/transporte/');
+    expect(matched?.cover.toString(), 'https://bluestudio.estadao.com.br/main.jpg');
+    var calls = 0;
+    final client = MockClient((request) async {
+      calls++;
+      expect(request.url.toString(), 'https://bluestudio.estadao.com.br/agencia-de-comunicacao/');
+      return http.Response.bytes(utf8.encode(markup), 200, headers: {'content-type': 'text/html'});
+    });
+    addTearDown(client.close);
+    expect((await readStoryImage(client, story)).toString(),
+        'https://bluestudio.estadao.com.br/main.jpg');
+    expect(calls, 1);
+  });
+
+  test('Blue Studio listing does not accept ambiguous headlines or unrelated image alt', () {
+    final story = TechStory('Agência de Comunicação - Notícia', 'Estadão Blue Studio',
+        Uri.parse('https://news.google.com/rss/articles/estadao'), null,
+        publisherSite: Uri.parse('https://bluestudio.estadao.com.br'));
+    const first = '<a href="/agencia-de-comunicacao/a"><h2>Notícia</h2>'
+        '<img alt="Logomarca" src="/logo.jpg"></a>';
+    const second = '<a href="/agencia-de-comunicacao/b"><h2>Notícia</h2>'
+        '<img alt="Notícia" src="/other.jpg"></a>';
+    expect(matchBlueStudioStory(first, story)?.cover, isNull);
+    expect(matchBlueStudioStory(first + second, story), isNull);
+  });
+
   test('personal forecast uses Magé and reads current and daily values', () async {
     final client = MockClient((request) async {
       expect(request.url.host, 'api.open-meteo.com');
