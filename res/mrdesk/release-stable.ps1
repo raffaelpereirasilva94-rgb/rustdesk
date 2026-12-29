@@ -35,6 +35,8 @@ $Security = 'D:\MRDesk-Security\Update-Signing-Production'
 $RootPath = "Cert:\CurrentUser\Root\$Thumb"
 $Names = @('MRDesk-Tecnico.msi','mrdesk-technician-update.json','mrdesk-technician-update.json.sig')
 $Steps = @('Core','Flutter','Preview','PreviewApproval','Worker','SignedWorker','Package','SignedMSI','Audit','Release')
+# V047 adds exactly one audited Discovery WebP to the 111-file Stable payload.
+$ExpectedMsiFiles = if ($Version -ceq '0.4.7') { 112 } else { 111 }
 function CheckExit($Task) { if ($LASTEXITCODE -ne 0) { throw "$Task (exit $LASTEXITCODE)" } }
 function Hash($Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash }
 function AssertHash($Path,$Expected) { if ((Hash $Path) -cne $Expected) { throw "Hash divergente: $Path" } }
@@ -129,12 +131,20 @@ function Step($Name,[scriptblock]$Action) {
     Write-Host "STEP=$Name OK"
     return $dir
 }
+function AssertV047DiscoveryPayload($Dir) {
+    if ($Version -cne '0.4.7') { return }
+    if ((Inventory $Dir).Count -ne 96) { throw 'Inventario do runner V047 divergente.' }
+    $hash = 'BDA7F6259764BFAC1D92DE0E9907D58583F540B27AC7B4D9A1319C2B052587A2'
+    AssertHash (Join-Path $Repo 'flutter\assets\mrdesk_discovery_paint.webp') $hash
+    AssertHash (Join-Path $Dir 'data\flutter_assets\assets\mrdesk_discovery_paint.webp') $hash
+}
 function AssertPreviewApproval {
     $preview=ReadStep 'Preview'
     $runner=ReadStep 'Flutter'
     $approvalDir=ReadStep 'PreviewApproval'
     if (-not $preview -or -not $runner -or -not $approvalDir) { throw 'Previa ou aprovacao ausente.' }
     CompareInventory (Inventory $runner) $preview
+    AssertV047DiscoveryPayload $preview
     $approved=Get-Content -LiteralPath (Join-Path $approvalDir 'approval.json') -Raw | ConvertFrom-Json
     if ($approved.version -cne $Version -or $approved.commit -cne $Commit -or $approved.preview_receipt_sha256 -cne (Hash (Join-Path $Job 'Preview.json')) -or $approved.flutter_receipt_sha256 -cne (Hash (Join-Path $Job 'Flutter.json')) -or $approved.preview_exe_sha256 -cne (Hash (Join-Path $preview 'MRDesk.exe'))) { throw 'Aprovacao de previa divergente.' }
 }
@@ -415,6 +425,7 @@ try {
             $preview = ReadStep 'Preview'
             $runner = ReadStep 'Flutter'
             CompareInventory (Inventory $runner) $preview
+            AssertV047DiscoveryPayload $preview
             if (-not (ReadStep 'PreviewApproval')) {
                 $previewHash = Hash (Join-Path $preview 'MRDesk.exe')
                 Write-Host "PREVIEW_VERSION=$Version COMMIT=$Commit PREVIEW_EXE_SHA256=$previewHash"
@@ -467,7 +478,12 @@ try {
                 [IO.File]::WriteAllText($visual,$orig.Replace($old,"'[17.0,18.0)',"),(New-Object Text.UTF8Encoding($false)))
                 Remove-Item (Join-Path $Sdk $sdkFiles[1]),(Join-Path $Sdk $sdkFiles[2]) -Force
                 Set-Location (Join-Path $Repo 'flutter')
-                & $Flutter test --no-pub test/mr_technician_chrome_test.dart --plain-name 'device identity always uses the formatted remote ID'; CheckExit 'Teste Flutter'
+                if ($Version -ceq '0.4.7') {
+                    & $Flutter test --no-pub test/mr_technician_chrome_test.dart test/mr_news_test.dart test/mr_news_cache_test.dart test/mr_discovery_test.dart test/mrdesk_update_cache_test.dart
+                    CheckExit 'Testes Flutter V047'
+                } else {
+                    & $Flutter test --no-pub test/mr_technician_chrome_test.dart --plain-name 'device identity always uses the formatted remote ID'; CheckExit 'Teste Flutter'
+                }
                 & $Flutter build windows --release --no-pub --dart-define=MR_TECHNICIAN_PREVIEW=true --build-name=$Version --build-number=0; CheckExit 'Flutter build'
             } finally {
                 foreach ($n in $sdkFiles) { $src=Join-Path $backup (Split-Path $n -Leaf); AssertHash $src $sdkHash[$n]; Copy-Item $src (Join-Path $Sdk $n) -Force; AssertHash (Join-Path $Sdk $n) $sdkHash[$n] }
@@ -476,6 +492,7 @@ try {
             if ((Get-Item (Join-Path $built 'MRDesk.exe')).VersionInfo.ProductVersion -cne "$Version+0") { throw 'Runner version divergente.' }
             foreach ($n in @('librustdesk.dll','dylib_virtual_display.dll')) { AssertHash (Join-Path $built $n) (Hash (Join-Path $core $n)) }
             if (Test-Path (Join-Path $built 'Updater')) { throw 'Updater inesperado.' }
+            AssertV047DiscoveryPayload $built
             CopyTree $built $dir
         }
         if ($Mode -eq 'Preview') {
@@ -484,6 +501,7 @@ try {
                 CopyTree $runner $dir
             }
             CompareInventory (Inventory $runner) $preview
+            AssertV047DiscoveryPayload $preview
             Write-Host "PREVIEW_OUTPUT=$preview"
             Write-Host "PREVIEW_EXE_SHA256=$(Hash (Join-Path $preview 'MRDesk.exe'))"
             Write-Host 'Copie a pasta completa para VM de testes isolada, desconectada da rede, sem MRDesk instalado ou em execucao. Abra a copia de MRDesk.exe sem instalar. Nao execute o checkpoint original.'
@@ -514,7 +532,7 @@ try {
             $extras = @('drivers\RustDeskPrinterDriver\rustdeskprinterdriver.cat','drivers\RustDeskPrinterDriver\RustDeskPrinterDriver.gpd','drivers\RustDeskPrinterDriver\RustDeskPrinterDriver.inf','drivers\RustDeskPrinterDriver\RustDeskPrinterDriver-manifest.ini','drivers\RustDeskPrinterDriver\RustDeskPrinterDriverRenderFilter.dll','drivers\RustDeskPrinterDriver\RustDeskPrinterDriverRenderFilter-PipelineConfig.xml','printer_driver_adapter.dll','usbmmidd_v2\idd_instructions.txt','usbmmidd_v2\License.txt','usbmmidd_v2\usbmmidd.cat','usbmmidd_v2\usbmmIdd.inf','usbmmidd_v2\x64\usbmmIdd.dll','WindowInjection.dll')
             foreach ($n in $extras) { $dst=Join-Path $app $n; New-Item -ItemType Directory -Path (Split-Path $dst -Parent) -Force | Out-Null; [IO.File]::Copy((Join-Path $SeedAudit $n),$dst,$false) }
             $stageInventory=Inventory $app
-            if ($stageInventory.Count -ne 108) { throw 'Stage mudou: revisar inventario.' }
+            if ($stageInventory.Count -ne ($ExpectedMsiFiles - 3)) { throw 'Stage mudou: revisar inventario.' }
             $out=Join-Path $dir 'MSI'; $stdout=Join-Path $dir 'wix-stdout.log'; $stderr=Join-Path $dir 'wix-stderr.log'
             WithTrust {
                 $sw=Join-Path $signed 'MRDesk-UpdateWorker.exe'; AssertSignature $sw; ValidateWorker $sw
@@ -528,13 +546,13 @@ try {
             $known=@('fil2_2NF5rmNp0aPLiaxxX.hZTmkuw','filLA1vVrSmms4.tGdgqKCKMlXs6wc','filQfdH66C1nQuI5MklEmiYUYYEhuM','filVwxSnigzVBefvgM__hST_5dhuII','fila_InVdAcaQ3HnMit84egFYaI4XA','filgw5xutoUY5octjQaC8Mv7bE0b9E','filhJmjtF7_UiVQ3n2QypTb3TZAUkA','filjSWZwlYEz98.YXgaKwCoC.ceV2k','filua4853CVOKd6sEuHUNEphUs9RyU')
             if ($warnings.Count -ne 9 -or $ids.Count -ne 9 -or @(Compare-Object $known $ids -CaseSensitive).Count -ne 0) { throw 'Avisos WiX divergentes; revisar logs.' }
             $raw=Get-Content $stdout -Raw
-            if ($raw -notmatch 'MRDESK_BOOTSTRAP_MSI_TABLE_OK' -or $raw -notmatch 'MRDESK_COOPERATIVE_UPGRADE_POLICY_OK' -or $raw -notmatch 'MRDESK_COOPERATIVE_UPGRADE_TABLE_OK' -or $raw -notmatch "MRDESK_COOPERATIVE_MSI_CONTENT_OK files=111 version=$([regex]::Escape($Version))" -or $raw -notmatch '(?im)^\s*9\s+(?:Aviso\(s\)|Warning\(s\))\s*$') { throw 'Marcadores MSI divergentes.' }
+            if ($raw -notmatch 'MRDESK_BOOTSTRAP_MSI_TABLE_OK' -or $raw -notmatch 'MRDESK_COOPERATIVE_UPGRADE_POLICY_OK' -or $raw -notmatch 'MRDESK_COOPERATIVE_UPGRADE_TABLE_OK' -or $raw -notmatch "MRDESK_COOPERATIVE_MSI_CONTENT_OK files=$ExpectedMsiFiles version=$([regex]::Escape($Version))" -or $raw -notmatch '(?im)^\s*9\s+(?:Aviso\(s\)|Warning\(s\))\s*$') { throw 'Marcadores MSI divergentes.' }
             $msi=Join-Path $out 'MRDesk-Tecnico.msi'; $hash=Hash $msi
             if ((Get-Content "$msi.sha256" -Raw).Trim() -ine "$hash *MRDesk-Tecnico.msi") { throw 'Sidecar divergente.' }
             $prov=Get-Content (Join-Path $out 'distribution-provenance.txt')
             foreach ($line in @("source_commit=$Commit","packaging_commit=$Commit","msi_version=$Version","artifact_sha256=$($hash.ToLowerInvariant())","worker_signed_sha256=$(Hash (Join-Path $signed 'MRDesk-UpdateWorker.exe'))","worker_signer_sha256=$Pin")) { if ($prov -cnotcontains $line) { throw "Proveniencia divergente: $line" } }
             $inputInventory=Inventory $app
-            if ($inputInventory.Count -ne 110) { throw 'PackageInput divergente.' }
+            if ($inputInventory.Count -ne ($ExpectedMsiFiles - 1)) { throw 'PackageInput divergente.' }
             foreach ($n in $stageInventory.Keys) { if ($inputInventory[$n] -cne $stageInventory[$n]) { throw "Payload alterado: $n" } }
             foreach ($n in @('LICENCE','MRDesk-SOURCE.txt')) { if (-not $inputInventory.Contains($n)) { throw "Aviso ausente: $n" } }
         }
@@ -545,7 +563,7 @@ try {
             CopyTree (Join-Path $package 'Input') $dir
             New-Item -ItemType Directory -Path (Join-Path $dir 'Updater') | Out-Null
             Copy-Item (Join-Path $signed 'MRDesk-UpdateWorker.exe') (Join-Path $dir 'Updater')
-            if ((Inventory $dir).Count -ne 111) { throw 'Payload divergente.' }
+            if ((Inventory $dir).Count -ne $ExpectedMsiFiles) { throw 'Payload divergente.' }
             & python $Verifier (Join-Path $msiStep 'MRDesk-Tecnico.msi') $dir $Version --bootstrap-cert $CertFile; CheckExit 'Auditoria MSI'
         }
         foreach ($n in @('Core','Flutter','Preview','PreviewApproval','Worker','SignedWorker','Package','SignedMSI','Audit')) { if (-not (ReadStep $n)) { throw 'Checkpoint ausente.' } }

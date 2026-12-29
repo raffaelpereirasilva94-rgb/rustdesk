@@ -28,7 +28,7 @@ void main() {
       mrDeskLastUpdate.value = const MrDeskUpdateResult('available', '0.4.6', '0.4.7');
       mrDeskDownloadStatus.value = const MrDeskDownloadStatus('0.4.7', 'downloading');
       await tester.pumpWidget(MaterialApp(theme: ThemeData(brightness: brightness),
-        home: const Scaffold(body: MrTechnicianNews())));
+        home: Scaffold(body: MrTechnicianNews(onOpenDiscovery: () {}))));
       expect(find.text('Atualização disponível'), findsOneWidget);
       expect(find.text('0.4.6 → 0.4.7'), findsOneWidget);
       expect(find.text('Baixando em segundo plano'), findsOneWidget);
