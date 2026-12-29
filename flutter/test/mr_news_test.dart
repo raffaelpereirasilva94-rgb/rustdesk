@@ -236,6 +236,104 @@ void main() {
     expect(matchPublisherStory('<!DOCTYPE rss><rss/>', story), isNull);
   });
 
+  group('G1 bounded supplementary feeds', () {
+    const national = 'https://g1.globo.com/rss/g1/';
+    const technology = 'https://g1.globo.com/rss/g1/tecnologia/';
+    const regional = 'https://g1.globo.com/rss/g1/sp/sorocaba-jundiai/';
+    const title = 'Tecnologia em Sorocaba';
+    const rightLink = 'https://g1.globo.com/sp/sorocaba-jundiai/noticia/article.ghtml';
+    const correctImage = 'https://cdn.example.org/correct.jpeg';
+    final story = TechStory(title, 'G1',
+        Uri.parse('https://news.google.com/rss/articles/g1'), null,
+        publisherSite: Uri.parse('https://g1.globo.com'));
+    String item(String headline, String link, String image) =>
+        '<item><title>$headline</title><link>$link</link>'
+        '<media:content medium="image" url="$image"/></item>';
+    http.Response feed(String items) => http.Response.bytes(utf8.encode(
+        '<rss xmlns:media="http://search.yahoo.com/mrss/"><channel>$items</channel></rss>'),
+        200, headers: {'content-type': 'application/xml; charset=utf-8'});
+
+    test('national miss recovers exact regional media image', () async {
+      final calls = <String>[];
+      final client = MockClient((request) async {
+        final url = request.url.toString();
+        calls.add(url);
+        expect(request.followRedirects, isFalse);
+        if (url == national || url == technology) {
+          return feed(item('Outra notícia', 'https://g1.globo.com/other',
+              'https://cdn.example.org/wrong.jpeg'));
+        }
+        expect(url, regional);
+        return feed(item(title, rightLink, correctImage));
+      });
+      addTearDown(client.close);
+      expect((await readStoryImage(client, story)).toString(), correctImage);
+      expect(calls.first, national);
+      expect(calls.skip(1), unorderedEquals([technology, regional]));
+    });
+
+    test('national match preserves existing behavior without extra requests', () async {
+      final calls = <String>[];
+      final client = MockClient((request) async {
+        calls.add(request.url.toString());
+        return feed(item(title, rightLink, correctImage));
+      });
+      addTearDown(client.close);
+      expect((await readStoryImage(client, story)).toString(), correctImage);
+      expect(calls, [national]);
+    });
+
+    test('technology feed recovers image when national and regional fail', () async {
+      final calls = <String>[];
+      final client = MockClient((request) async {
+        final url = request.url.toString();
+        calls.add(url);
+        if (url == technology) return feed(item(title, rightLink, correctImage));
+        return http.Response('', 503);
+      });
+      addTearDown(client.close);
+      expect((await readStoryImage(client, story)).toString(), correctImage);
+      expect(calls.first, national);
+      expect(calls.skip(1), unorderedEquals([technology, regional]));
+    });
+
+    test('different matching article links across supplements are rejected', () async {
+      final calls = <String>[];
+      final client = MockClient((request) async {
+        final url = request.url.toString();
+        calls.add(url);
+        if (url == national) return feed('');
+        if (url == technology) return feed(item(title,
+            'https://g1.globo.com/tech', 'https://cdn.example.org/tech.jpeg'));
+        if (url == regional) return feed(item(title, rightLink, correctImage));
+        expect(request.url, story.url);
+        return http.Response('<html></html>', 200,
+            headers: {'content-type': 'text/html'});
+      });
+      addTearDown(client.close);
+      expect(await readStoryImage(client, story), isNull);
+      expect(calls.first, national);
+      expect(calls.skip(1).take(2), unorderedEquals([technology, regional]));
+      expect(calls.last, story.url.toString());
+    });
+
+    test('ambiguous national result cannot be overridden by secondary feeds', () async {
+      final calls = <String>[];
+      final client = MockClient((request) async {
+        final url = request.url.toString();
+        calls.add(url);
+        if (url == national) return feed(item(title, rightLink, correctImage) +
+            item(title, 'https://g1.globo.com/other', 'https://cdn.example.org/wrong.jpeg'));
+        expect(request.url, story.url);
+        return http.Response('<html></html>', 200,
+            headers: {'content-type': 'text/html'});
+      });
+      addTearDown(client.close);
+      expect(await readStoryImage(client, story), isNull);
+      expect(calls, [national, story.url.toString()]);
+    });
+  });
+
   test('publisher RSS uses its description image and preserves original Google link', () {
     final story = TechStory('Notícia', 'G1',
         Uri.parse('https://news.google.com/rss/articles/a'), null,

@@ -283,6 +283,13 @@ const _publisherFeeds = <String, String>{
   'economia.uol.com.br': 'https://rss.uol.com.br/feed/economia.xml',
 };
 
+// Only the G1 national feed can use these verified, bounded alternatives.
+// The Google News headline and original click URL remain unchanged.
+const _g1SupplementalFeeds = [
+  'https://g1.globo.com/rss/g1/tecnologia/',
+  'https://g1.globo.com/rss/g1/sp/sorocaba-jundiai/',
+];
+
 Uri? _publisherFeed(TechStory story) {
   final site = story.publisherSite;
   if (site == null) return null;
@@ -295,21 +302,33 @@ String _headlineKey(String text) => text.trim().replaceAll(RegExp(r'\s+'), ' ').
 
 // Inspect only the matching news item; look through the publisher's entire
 // bounded feed, not just its first five headlines.
-TechStory? matchPublisherStory(String xml, TechStory story) {
+TechStory? matchPublisherStory(String xml, TechStory story) =>
+    _matchPublisherStory(xml, story).story;
+
+class _PublisherStoryMatch {
+  const _PublisherStoryMatch(this.story, {this.ambiguous = false});
+  final TechStory? story;
+  final bool ambiguous;
+}
+
+_PublisherStoryMatch _matchPublisherStory(String xml, TechStory story) {
   if (story.publisherSite == null ||
       RegExp(r'<!DOCTYPE|<!ENTITY', caseSensitive: false).hasMatch(xml)) {
-    return null;
+    return const _PublisherStoryMatch(null);
   }
   TechStory? match;
   final headline = _headlineKey(story.title);
-  if (headline.isEmpty) return null;
+  if (headline.isEmpty) return const _PublisherStoryMatch(null);
   for (final item in XmlDocument.parse(xml).findAllElements('item')) {
     if (_headlineKey(item.getElement('title')?.innerText ?? '') != headline) continue;
     final link = _publicHttps(_https(item.getElement('link')?.innerText));
     if (link == null || !_samePublisher(link, story.publisherSite) ||
         link.path.isEmpty || link.path == '/') continue;
-    // Ambiguous headlines must not silently use someone else's image.
-    if (match != null && match.articleUrl != link) return null;
+    // Distinguish an absent headline from an ambiguous one so a secondary
+    // feed cannot silently override an ambiguous primary result.
+    if (match != null && match.articleUrl != link) {
+      return const _PublisherStoryMatch(null, ambiguous: true);
+    }
 
     Uri? image;
     var coverFromBody = false;
@@ -351,7 +370,7 @@ TechStory? matchPublisherStory(String xml, TechStory story) {
         image ?? match?.cover, publisherSite: story.publisherSite, articleUrl: link,
         coverFromBody: image != null ? coverFromBody : (match?.coverFromBody ?? false));
   }
-  return match;
+  return _PublisherStoryMatch(match);
 }
 
 // This publisher advertises the matching article directly on its public
@@ -393,10 +412,49 @@ TechStory? matchBlueStudioStory(String markup, TechStory story) {
   return match;
 }
 
+Future<TechStory?> _readG1PublisherStory(
+    http.Client client, TechStory story, Uri primary) async {
+  Future<_PublisherStoryMatch> readFeed(Uri endpoint) async {
+    try {
+      final xml = await _read(client, endpoint).timeout(const Duration(seconds: 6));
+      return _matchPublisherStory(xml, story);
+    } catch (_) {
+      return const _PublisherStoryMatch(null);
+    }
+  }
+
+  final national = await readFeed(primary);
+  if (national.ambiguous) return null;
+  if (national.story != null) return national.story;
+
+  // At most two parallel requests after a national miss. Together with
+  // its six-second deadline, this keeps the existing resolution bounded.
+  final alternatives = await Future.wait(_g1SupplementalFeeds.map(
+      (feed) => readFeed(Uri.parse(feed))));
+  TechStory? match;
+  for (final result in alternatives) {
+    if (result.ambiguous) return null;
+    final candidate = result.story;
+    if (candidate == null) continue;
+    if (match != null && match.articleUrl != candidate.articleUrl) return null;
+    // Prefer an explicit media image over an embedded body thumbnail for
+    // the exact same article, without substituting a different headline.
+    if (match == null ||
+        (candidate.cover != null &&
+            (match.cover == null || (match.coverFromBody && !candidate.coverFromBody)))) {
+      match = candidate;
+    }
+  }
+  return match;
+}
+
 Future<TechStory?> _readPublisherStory(http.Client client, TechStory story) async {
   final blueStudio = _isBlueStudio(story);
   final endpoint = blueStudio ? _blueStudioListing : _publisherFeed(story);
   if (endpoint == null) return null;
+  if (endpoint.host == 'g1.globo.com' && endpoint.path == '/rss/g1/') {
+    return _readG1PublisherStory(client, story, endpoint);
+  }
   try {
     final markup = await _read(client, endpoint).timeout(const Duration(seconds: 12));
     return blueStudio ? matchBlueStudioStory(markup, story) : matchPublisherStory(markup, story);
