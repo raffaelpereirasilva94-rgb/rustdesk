@@ -385,7 +385,7 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
                         ]),
                         Divider(height: 1, color: _border),
                         const SizedBox(height: 12),
-                        _section(null, null, _lan.peers, PeerTabIndex.lan),
+                        _section(null, null, _lan.peers, PeerTabIndex.lan, slateArtwork: true),
                       ],
                     ],
                     if (selected == 1) _section(null, null, _favorites.peers, PeerTabIndex.fav),
@@ -602,7 +602,8 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
       });
   }
 
-  Widget _section(IconData? icon, String? title, List<Peer> peers, PeerTabIndex tab) {
+  Widget _section(IconData? icon, String? title, List<Peer> peers, PeerTabIndex tab,
+      {bool slateArtwork = false}) {
     final devices = peers.where((p) => p.id.isNotEmpty).take(1000).toList();
     // LAN entries do not include the saved alias. Reuse the already-loaded
     // visible peer history for the same ID without additional native reads.
@@ -616,11 +617,11 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
         Padding(padding: const EdgeInsets.symmetric(vertical: 20),
           child: Text('Nenhum computador nesta lista.', style: TextStyle(color: _muted)))
       else MrDeskDeviceCollection(mode: _deviceView, children: [
-        for (final peer in devices) _device(peer, tab, alias: knownAliases[peer.id]),
+        for (final peer in devices) _device(peer, tab, alias: knownAliases[peer.id], slateArtwork: slateArtwork),
       ]),
     ]);
   }
-  Widget _device(Peer peer, PeerTabIndex tab, {String? alias}) {
+  Widget _device(Peer peer, PeerTabIndex tab, {String? alias, bool slateArtwork = false}) {
     final identity = mrDeskDeviceIdentity(peer.id,
         alias: alias ?? peer.alias, hostname: peer.hostname);
     final title = identity.title;
@@ -634,7 +635,7 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
       return MrDeskDiscoveredCard(
         mode: _deviceView, id: peer.id, username: peer.username,
         hostname: peer.hostname, platform: peer.platform, online: peer.online,
-        favorite: favorite, tooltip: identity.tooltip,
+        favorite: favorite, tooltip: identity.tooltip, slateArtwork: slateArtwork,
         onTap: () { _id.id = peer.id; },
         onDoubleTap: canConnect ? () => connectInPeerTab(context, peer, tab) : null,
         onFavorite: _visible(1) ? () => _toggleFavorite(peer) : null,
@@ -662,7 +663,7 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
             child: Column(children: [
               AspectRatio(aspectRatio: mrDeskDeviceArtworkRatio(_deviceView), child: Stack(fit: StackFit.expand, children: [
                 // Decorative artwork, never a captured remote screen.
-                CustomPaint(painter: _DeviceArtwork(peer.id)),
+                CustomPaint(painter: MrDeskDeviceArtwork(mrDeskDeviceTone(peer.id))),
                 Positioned(top: 9, left: 10, child: Tooltip(
                   message: peer.online ? 'Online' : 'Offline ou ainda não consultado',
                   child: Container(width: 12, height: 12, decoration: BoxDecoration(shape: BoxShape.circle,
@@ -709,7 +710,7 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
               borderRadius: BorderRadius.circular(5)),
             child: Row(children: [
               SizedBox(width: 66, height: double.infinity,
-                child: CustomPaint(painter: _DeviceArtwork(peer.id),
+                child: CustomPaint(painter: MrDeskDeviceArtwork(mrDeskDeviceTone(peer.id)),
                   child: const Center(child: Icon(Icons.desktop_windows_outlined,
                       color: Colors.white, size: 20)))),
               const SizedBox(width: 10),
@@ -763,30 +764,4 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
     );
   }
 
-}
-
-class _DeviceArtwork extends CustomPainter {
-  const _DeviceArtwork(this.id);
-  final String id;
-  @override
-  void paint(Canvas canvas, Size size) {
-    final colors = <List<Color>>[
-      [const Color(0xFF031A32), const Color(0xFF087CC5)],
-      [const Color(0xFF05225E), const Color(0xFF126CF6)],
-      [const Color(0xFF221044), const Color(0xFF7936B7)],
-    ];
-    final pair = colors[id.codeUnits.fold<int>(0, (a, b) => a + b) % colors.length];
-    final rect = Offset.zero & size;
-    canvas.drawRect(rect, Paint()..shader = LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight, colors: pair).createShader(rect));
-    final w = size.width, h = size.height;
-    for (int i = 0; i < 3; i++) {
-      final y = h * (.80 + i * .13);
-      final path = Path()..moveTo(0, y)
-        ..cubicTo(w * .40, h * (.08 + i * .17), w * .54, h * (.95 + i * .08), w, h * (.20 + i * .22))
-        ..lineTo(w, h)..lineTo(0, h)..close();
-      canvas.drawPath(path, Paint()..color = pair.last.withOpacity(.24 + i * .11));
-    }
-  }
-  @override
-  bool shouldRepaint(covariant _DeviceArtwork oldDelegate) => oldDelegate.id != id;
 }

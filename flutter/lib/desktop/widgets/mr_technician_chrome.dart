@@ -348,6 +348,66 @@ double mrDeskViewCardWidth(double available, MrDeskDeviceView mode) {
 double mrDeskDeviceArtworkRatio(MrDeskDeviceView mode) =>
     mode == MrDeskDeviceView.largeIcons ? 1.75 : 4.5;
 
+// Keep the palette order and hash stable: a device retains its artwork across
+// restarts, aliases, status changes and navigation between device sections.
+enum MrDeskDeviceTone {
+  electricBlue(Color(0xFF03102B), Color(0xFF1045A0)),
+  deepViolet(Color(0xFF170D30), Color(0xFF402480)),
+  petroleumBlue(Color(0xFF042330), Color(0xFF006474)),
+  emerald(Color(0xFF04221D), Color(0xFF05654F)),
+  slateBlue(Color(0xFF101D2D), Color(0xFF2C5074)),
+  amber(Color(0xFF2B160E), Color(0xFF8B440D));
+
+  const MrDeskDeviceTone(this.start, this.end);
+  final Color start, end;
+}
+
+MrDeskDeviceTone mrDeskDeviceTone(String id, {bool slateOnly = false}) {
+  if (slateOnly) return MrDeskDeviceTone.slateBlue;
+  // Bounded arithmetic rather than hashCode (not a persistence contract).
+  final hash = id.codeUnits.fold<int>(0, (value, unit) =>
+      (value * 31 + unit) % 2147483647);
+  return MrDeskDeviceTone.values[hash % MrDeskDeviceTone.values.length];
+}
+
+class MrDeskDeviceArtwork extends CustomPainter {
+  const MrDeskDeviceArtwork(this.tone, {this.behindText = false});
+  final MrDeskDeviceTone tone;
+  final bool behindText;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.isEmpty) return;
+    final rect = Offset.zero & size;
+    final start = tone.start, end = tone.end;
+    final w = size.width, h = size.height;
+    Paint gradient(double a, double b) => Paint()..shader = LinearGradient(
+      begin: Alignment.topLeft, end: Alignment.bottomRight,
+      colors: [Color.lerp(start, end, a)!, Color.lerp(start, end, b)!],
+    ).createShader(rect);
+    canvas.drawRect(rect, gradient(0, .50));
+
+    final upper = Path()..moveTo(0, h * .81)
+      ..cubicTo(w * .36, h * .37, w * .65, h * .79, w, h * .27)
+      ..lineTo(w, h)..lineTo(0, h)..close();
+    canvas.drawPath(upper, gradient(.16, .79));
+
+    final lower = Path()..moveTo(0, h)
+      ..cubicTo(w * .34, h * .63, w * .68, h * .91, w, h * .49)
+      ..lineTo(w, h)..close();
+    canvas.drawPath(lower, gradient(.26, 1));
+
+    // Metadata cards place their text directly over the artwork.
+    if (behindText) {
+      canvas.drawRect(rect, Paint()..color = const Color(0x26000000));
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant MrDeskDeviceArtwork oldDelegate) =>
+      oldDelegate.tone != tone || oldDelegate.behindText != behindText;
+}
+
 class MrDeskDeviceCollection extends StatelessWidget {
   const MrDeskDeviceCollection({super.key, required this.mode,
     required this.children});
@@ -421,11 +481,13 @@ class MrDeskDiscoveredCard extends StatelessWidget {
     required this.id, required this.username, required this.hostname,
     required this.platform, required this.online, required this.favorite,
     required this.tooltip, required this.onTap, required this.onActions,
-    this.avatarImage, this.onDoubleTap, this.onFavorite, this.onConnect, this.onTransfer});
+    this.avatarImage, this.onDoubleTap, this.onFavorite, this.onConnect, this.onTransfer,
+    this.slateArtwork = false});
 
   final MrDeskDeviceView mode;
   final String id, username, hostname, platform, tooltip;
   final bool online, favorite;
+  final bool slateArtwork;
   final ImageProvider<Object>? avatarImage;
   final VoidCallback onTap;
   final VoidCallback? onDoubleTap, onFavorite, onConnect, onTransfer;
@@ -523,46 +585,45 @@ class MrDeskDiscoveredCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final p = MrDeskTechnicianPalette(Theme.of(context).brightness == Brightness.dark);
+    final themePalette = MrDeskTechnicianPalette(Theme.of(context).brightness == Brightness.dark);
+    const p = MrDeskTechnicianPalette(true);
     final list = mode == MrDeskDeviceView.list;
     final compact = mode != MrDeskDeviceView.largeIcons;
     return Tooltip(message: tooltip, child: Material(
-      color: p.surface, borderRadius: BorderRadius.circular(8), clipBehavior: Clip.antiAlias,
+      color: themePalette.surface, borderRadius: BorderRadius.circular(8), clipBehavior: Clip.antiAlias,
       child: InkWell(onTap: onTap, onDoubleTap: onDoubleTap, child: LayoutBuilder(
         builder: (context, bounds) {
           final wideList = list && bounds.maxWidth >= 480;
           final avatarSize = compact || bounds.maxWidth < 200 ? 36.0 : 44.0;
-          final background = p.dark
-              ? const [Color(0xFF213655), Color(0xFF192334)]
-              : const [Color(0xFFF0F5FF), Colors.white];
-          return Container(
-            // A compact metadata card, using MRDesk's own blue/surface palette.
-            // Minimum heights (not fixed heights) also allow larger text.
-            constraints: BoxConstraints(minHeight: wideList ? 68 : compact ? 112 : 164),
-            padding: const EdgeInsets.all(10),
-            decoration: BoxDecoration(
-              gradient: LinearGradient(begin: Alignment.topLeft,
-                end: Alignment.bottomRight, colors: background),
-              border: Border.all(color: p.border), borderRadius: BorderRadius.circular(8)),
-            child: wideList ? Row(children: [
-              _avatar(p, avatarSize), const SizedBox(width: 9),
-              Expanded(child: _identity(p)), const SizedBox(width: 12),
-              SizedBox(width: 140, child: _platform(p)),
-              if (onFavorite != null) _favorite(p), ..._quickActions(p), _actions(p),
-            ]) : Column(mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                Row(children: [
-                  _avatar(p, avatarSize), const SizedBox(width: 8),
-                  Expanded(child: _identity(p)),
-                  if (onFavorite != null) _favorite(p),
+          return CustomPaint(
+            painter: MrDeskDeviceArtwork(
+              mrDeskDeviceTone(id, slateOnly: slateArtwork), behindText: true),
+            child: Container(
+              // Minimum heights (not fixed heights) also allow larger text.
+              constraints: BoxConstraints(minHeight: wideList ? 68 : compact ? 112 : 164),
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                border: Border.all(color: themePalette.border), borderRadius: BorderRadius.circular(8)),
+              child: wideList ? Row(children: [
+                _avatar(themePalette, avatarSize), const SizedBox(width: 9),
+                Expanded(child: _identity(p)), const SizedBox(width: 12),
+                SizedBox(width: 140, child: _platform(p)),
+                if (onFavorite != null) _favorite(p), ..._quickActions(p), _actions(p),
+              ]) : Column(mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                  Row(children: [
+                    _avatar(themePalette, avatarSize), const SizedBox(width: 8),
+                    Expanded(child: _identity(p)),
+                    if (onFavorite != null) _favorite(p),
+                  ]),
+                  const SizedBox(height: 12),
+                  Row(children: [
+                    Expanded(child: _platform(p)),
+                    if (list) ..._quickActions(p),
+                    _actions(p),
+                  ]),
                 ]),
-                const SizedBox(height: 12),
-                Row(children: [
-                  Expanded(child: _platform(p)),
-                  if (list) ..._quickActions(p),
-                  _actions(p),
-                ]),
-              ]),
+            ),
           );
         },
       )),

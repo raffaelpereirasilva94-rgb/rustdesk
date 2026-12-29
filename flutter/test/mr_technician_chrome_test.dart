@@ -69,6 +69,53 @@ void main() {
     }
   });
 
+  test('six stable device colors and the news-only slate override', () {
+    expect(MrDeskDeviceTone.values.length, 6);
+    expect(mrDeskDeviceTone('128118149'), MrDeskDeviceTone.slateBlue);
+    expect(mrDeskDeviceTone('162446795'), MrDeskDeviceTone.deepViolet);
+    expect(mrDeskDeviceTone('5100585'), MrDeskDeviceTone.petroleumBlue);
+    final tones = <MrDeskDeviceTone>{};
+    for (var i = 0; i < 100; i++) {
+      final id = '1234567$i';
+      tones.add(mrDeskDeviceTone(id));
+      expect(mrDeskDeviceTone(id, slateOnly: true), MrDeskDeviceTone.slateBlue);
+    }
+    expect(tones, MrDeskDeviceTone.values.toSet());
+    expect(mrDeskDeviceTone('server.example'), MrDeskDeviceTone.slateBlue);
+  });
+
+  testWidgets('news discovered cards use slate without changing their layout',
+      (tester) async {
+    for (final mode in MrDeskDeviceView.values) {
+      for (final id in ['162446795', '5100585']) {
+        Size? originalSize;
+        for (final slate in [false, true]) {
+          await tester.pumpWidget(MaterialApp(home: Scaffold(body: Align(
+            alignment: Alignment.topLeft, child: SizedBox(
+              width: mode == MrDeskDeviceView.list ? 340 : 236,
+              child: MrDeskDiscoveredCard(mode: mode, id: id, username: 'Rafael',
+                hostname: 'PC', platform: 'Windows', online: true,
+                favorite: false, tooltip: id, slateArtwork: slate,
+                onTap: () {}, onActions: (_) {}, onFavorite: () {}),
+            ),
+          ))));
+          await tester.pumpAndSettle();
+          final card = find.byType(MrDeskDiscoveredCard);
+          final artwork = find.descendant(of: card, matching: find.byWidgetPredicate(
+            (widget) => widget is CustomPaint && widget.painter is MrDeskDeviceArtwork));
+          final painter = tester.widget<CustomPaint>(artwork).painter as MrDeskDeviceArtwork;
+          expect(painter.tone, slate ? MrDeskDeviceTone.slateBlue : mrDeskDeviceTone(id));
+          originalSize ??= tester.getSize(card);
+          expect(tester.getSize(card), originalSize);
+          expect(find.byTooltip('Online'), findsOneWidget);
+          expect(find.byTooltip('Adicionar aos favoritos'), findsOneWidget);
+          expect(find.byTooltip('Mais opções'), findsOneWidget);
+          expect(tester.takeException(), isNull);
+        }
+      }
+    }
+  });
+
   test('discovered platform icons never mislabel an unknown OS as Windows', () {
     expect(MrDeskDiscoveredCard.platformAsset('Windows'), 'assets/win.svg');
     expect(MrDeskDiscoveredCard.platformAsset('Linux'), 'assets/linux.svg');
