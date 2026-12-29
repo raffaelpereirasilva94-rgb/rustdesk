@@ -18,9 +18,11 @@ Widget _icon(String name, Color color, [double size = 16]) =>
 
 class MrTechnicianNews extends StatefulWidget {
   // Only supply approved providers. No client-side secrets or inferred location.
-  const MrTechnicianNews({super.key, this.feed, this.weatherEndpoint, this.city});
+  const MrTechnicianNews({super.key, this.feed, this.weatherEndpoint, this.city,
+    required this.onOpenDiscovery});
   final Uri? feed, weatherEndpoint;
   final String? city;
+  final VoidCallback onOpenDiscovery;
   @override
   State<MrTechnicianNews> createState() => _NewsState();
 }
@@ -155,16 +157,19 @@ class _NewsState extends State<MrTechnicianNews> {
     final p = palette;
     return DefaultTextStyle.merge(style: TextStyle(color: p.foreground, fontSize: 14),
       child: Wrap(spacing: 12, runSpacing: 12, children: [
-        for (final child in [_stories(), _status(), _forecast(), _company(),
-            const MrDeskDiscoveryCard()])
+        for (final entry in [
+          (_stories(), false), (_status(), true), (_forecast(), true), (_company(), true),
+          (MrDeskDiscoveryCard(onOpen: widget.onOpenDiscovery), false),
+        ])
           Container(
-            width: child is MrDeskDiscoveryCard
+            width: entry.$1 is MrDeskDiscoveryCard
                 ? mrDeskDiscoveryWidth(bounds.maxWidth, width) : width,
             height: height, clipBehavior: Clip.antiAlias,
             decoration: BoxDecoration(color: p.surface,
+              gradient: entry.$2 ? _utilityGradient : null,
               border: Border.all(color: p.border.withOpacity(.55)),
               borderRadius: BorderRadius.circular(10)),
-            child: child),
+            child: entry.$1),
       ]));
   });
 
@@ -206,13 +211,14 @@ class _NewsState extends State<MrTechnicianNews> {
     }
   }
 
+  LinearGradient get _utilityGradient => LinearGradient(
+    begin: Alignment.bottomLeft, end: Alignment.topRight,
+    colors: palette.dark ? const [Color(0xff14243c), Color(0xff192a44), Color(0xff21457b)]
+        : const [Colors.white, Color(0xfff2f7ff), Color(0xffdae9ff)]);
+
   Widget _status() {
     final dark = palette.dark;
-    return DecoratedBox(decoration: BoxDecoration(gradient: LinearGradient(
-      begin: Alignment.bottomLeft, end: Alignment.topRight,
-      colors: dark ? const [Color(0xff14243c), Color(0xff192a44), Color(0xff21457b)]
-          : const [Colors.white, Color(0xfff2f7ff), Color(0xffdae9ff)])),
-      child: Stack(fit: StackFit.expand, children: [
+    return Stack(fit: StackFit.expand, children: [
         Positioned(top: -10, right: -13,
           child: Transform.rotate(angle: -.37, child: _icon('rotate', accent.withOpacity(.17), 86))),
         Padding(padding: const EdgeInsets.all(15), child: AnimatedBuilder(
@@ -264,7 +270,7 @@ class _NewsState extends State<MrTechnicianNews> {
                 ]))),
             ]);
           })),
-      ]));
+      ]);
   }
 
   Widget _forecast() => Padding(padding: const EdgeInsets.all(15), child: Column(children: [

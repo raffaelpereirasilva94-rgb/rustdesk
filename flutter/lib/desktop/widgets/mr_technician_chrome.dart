@@ -146,8 +146,10 @@ class MrDeskNewSessionButton extends StatelessWidget {
 // their own scrolling area so they cannot overlap window controls.
 class MrDeskSessionTabs extends StatelessWidget {
   const MrDeskSessionTabs({super.key, required this.sessions,
-      required this.onActivate, required this.labelFor});
+      required this.onActivate, required this.labelFor,
+      this.leading = const []});
   final List<MrDeskSession> sessions;
+  final List<Widget> leading;
   final ValueChanged<MrDeskSession> onActivate;
   final String Function(MrDeskSession) labelFor;
 
@@ -158,6 +160,7 @@ class MrDeskSessionTabs extends StatelessWidget {
     return SingleChildScrollView(
       scrollDirection: Axis.horizontal,
       child: Row(mainAxisSize: MainAxisSize.min, children: [
+        ...leading,
         for (final session in sessions)
           Padding(
             key: ValueKey((session.windowId, session.peerId)),
@@ -204,10 +207,12 @@ class MrDeskSessionTabs extends StatelessWidget {
 class MrDeskSessionHeader extends StatelessWidget {
   const MrDeskSessionHeader({super.key, required this.sessions,
     required this.placeholder, required this.labelFor, required this.onActivate,
-    required this.newWindowEnabled, required this.onOpen, required this.dragArea});
+    required this.newWindowEnabled, required this.onOpen, required this.dragArea,
+    this.localTab});
 
   final List<MrDeskSession> sessions;
   final Widget placeholder, dragArea;
+  final Widget? localTab;
   final String Function(MrDeskSession) labelFor;
   final ValueChanged<MrDeskSession> onActivate;
   final bool newWindowEnabled;
@@ -219,11 +224,16 @@ class MrDeskSessionHeader extends StatelessWidget {
     final available = (constraints.maxWidth - (showNewWindow ? 44 : 0) - 16)
         .clamp(0.0, constraints.maxWidth).toDouble();
     return Row(children: [
-      if (sessions.isEmpty)
+      if (localTab != null)
+        ConstrainedBox(constraints: BoxConstraints(maxWidth: available),
+          child: MrDeskSessionTabs(sessions: sessions,
+            leading: [placeholder, localTab!],
+            labelFor: labelFor, onActivate: onActivate))
+      else if (sessions.isEmpty)
         SizedBox(width: math.min(132.0, available),
           child: SingleChildScrollView(
             scrollDirection: Axis.horizontal, child: placeholder)),
-      if (sessions.isNotEmpty)
+      if (localTab == null && sessions.isNotEmpty)
         ConstrainedBox(
           constraints: BoxConstraints(maxWidth: available),
           child: MrDeskSessionTabs(sessions: sessions,

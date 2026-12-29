@@ -14,6 +14,7 @@ import 'package:flutter_hbb/desktop/widgets/mrdesk_update_notice.dart';
 import 'package:flutter_hbb/desktop/widgets/mr_news_data.dart'
     show personalTechnologyFeed, personalWeatherCity, personalWeatherEndpoint;
 import 'package:flutter_hbb/desktop/widgets/mr_technician_news.dart';
+import 'package:flutter_hbb/desktop/widgets/mr_desk_discovery.dart';
 import 'package:flutter_hbb/desktop/widgets/mr_technician_windows.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
@@ -71,6 +72,8 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
   static const _news = -2;
   bool get _allowNews => !_secondary && !isOptionFixed(kOptionPeerTabIndex);
   int _selected = 0;
+  bool _discoveryOpen = false, _discoverySelected = false;
+  bool get _discoveryActive => _allowNews && _discoveryOpen && _discoverySelected;
   MrDeskDeviceView _deviceView = MrDeskDeviceView.largeIcons;
   Future<void> _viewSave = Future<void>.value();
   Set<String> _favoriteIds = {};
@@ -305,6 +308,27 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
     _reload();
   }
 
+  void _openDiscovery() {
+    if (!_allowNews) return;
+    FocusManager.instance.primaryFocus?.unfocus();
+    setState(() {
+      _discoveryOpen = true;
+      _discoverySelected = true;
+    });
+  }
+
+  void _showHome() {
+    if (_discoveryActive) setState(() => _discoverySelected = false);
+    _idFocus.requestFocus();
+  }
+
+  void _closeDiscovery() {
+    setState(() {
+      _discoveryOpen = false;
+      _discoverySelected = false;
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -321,7 +345,12 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
           // Keep the startup/daily monitor alive, but display status only
           // inside the Status MRDesk card, never above the device ID.
           if (!_secondary) const MrDeskUpdateNotice(showBanner: false),
-          Expanded(child: AnimatedBuilder(
+          Expanded(child: IndexedStack(
+            index: _discoveryActive ? 1 : 0,
+            sizing: StackFit.expand,
+            children: [
+              ExcludeFocus(excluding: _discoveryActive,
+                child: TickerMode(enabled: !_discoveryActive, child: AnimatedBuilder(
             animation: _models,
             builder: (context, _) {
               final available = [if (_allowNews) _news, ...[0, 1, 2].where(_visible)];
@@ -356,6 +385,7 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
                         feed: personalTechnologyFeed,
                         weatherEndpoint: personalWeatherEndpoint,
                         city: personalWeatherCity,
+                        onOpenDiscovery: _openDiscovery,
                       ),
                       if (_visible(0)) ...[
                         const SizedBox(height: 22),
@@ -394,6 +424,11 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
                 )),
               ]);
             },
+          ))),
+              if (_discoveryOpen && _allowNews)
+                ExcludeFocus(excluding: !_discoveryActive,
+                  child: TickerMode(enabled: _discoveryActive, child: const MrDeskDiscoveryPage())),
+            ],
           )),
           Padding(
             padding: const EdgeInsets.fromLTRB(24, 8, 24, 16),
@@ -416,7 +451,11 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
         Expanded(child: MrDeskSessionHeader(
           sessions: _sessions,
           placeholder: _sessionTab('Nova sessão',
-              selected: true, onTap: () => _idFocus.requestFocus()),
+              selected: !_discoveryActive, onTap: _showHome),
+          localTab: _discoveryOpen && _allowNews
+              ? MrDeskDiscoveryTab(selected: _discoveryActive,
+                  onSelect: _openDiscovery, onClose: _closeDiscovery)
+              : null,
           labelFor: (session) => formatID(session.peerId),
           onActivate: _activateSession,
           newWindowEnabled: !bind.isIncomingOnly() && !_openingWindow,
@@ -455,7 +494,14 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
         child: Row(children: [
           SizedBox(width: 24, height: 24, child: Center(child: widget.status)),
           const SizedBox(width: 10),
-          Expanded(child: TextField(
+          Expanded(child: _discoveryActive
+            ? Row(children: [
+                Icon(Icons.explore_outlined, color: _muted, size: 20),
+                const SizedBox(width: 8),
+                Expanded(child: Text('Discovery MRDesk 1', maxLines: 1,
+                  overflow: TextOverflow.ellipsis, style: TextStyle(color: _white, fontSize: 14))),
+              ])
+            : TextField(
             controller: _id,
             focusNode: _idFocus,
             autofocus: _secondary,
