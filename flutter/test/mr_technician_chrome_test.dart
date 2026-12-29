@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:ui' show PointerDeviceKind;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -66,6 +67,95 @@ void main() {
       expect(built, lessThan(100));
       expect(tester.takeException(), isNull);
     }
+  });
+
+  test('discovered platform icons never mislabel an unknown OS as Windows', () {
+    expect(MrDeskDiscoveredCard.platformAsset('Windows'), 'assets/win.svg');
+    expect(MrDeskDiscoveredCard.platformAsset('Linux'), 'assets/linux.svg');
+    expect(MrDeskDiscoveredCard.platformAsset('Mac OS'), 'assets/mac.svg');
+    expect(MrDeskDiscoveredCard.platformAsset('Android'), 'assets/android.svg');
+    expect(MrDeskDiscoveredCard.platformAsset('WebDesktop'), isNull);
+    expect(MrDeskDiscoveredCard.platformAsset(''), isNull);
+  });
+
+  testWidgets('discovered cards display user, host, OS, ID and actions in both themes',
+      (tester) async {
+    var favorites = 0, actions = 0, taps = 0;
+    for (final brightness in Brightness.values) {
+      for (final mode in MrDeskDeviceView.values) {
+        for (final width in mode == MrDeskDeviceView.list ? [340.0, 560.0] : [200.0, 236.0]) {
+          await tester.pumpWidget(MaterialApp(
+            theme: ThemeData(brightness: brightness),
+            home: Scaffold(body: Align(alignment: Alignment.topLeft, child: SizedBox(
+              width: width, child: MrDeskDiscoveredCard(
+                mode: mode, id: '128118149', username: 'Rafael',
+                hostname: 'DESKTOP-TEST', platform: 'Windows', online: true,
+                favorite: false, tooltip: '128 118 149',
+                onTap: () { taps++; }, onActions: (_) { actions++; },
+                onFavorite: () { favorites++; }, onConnect: () {}, onTransfer: () {},
+              ),
+            ))),
+          ));
+          await tester.pumpAndSettle();
+          expect(find.text('Rafael'), findsOneWidget);
+          expect(find.text('DESKTOP-TEST'), findsOneWidget);
+          expect(find.text('Windows'), findsOneWidget);
+          expect(find.text('128 118 149'), findsOneWidget);
+          expect(find.byIcon(Icons.person_rounded), findsOneWidget);
+          expect(find.byTooltip('Online'), findsOneWidget);
+          expect(find.byTooltip('Adicionar aos favoritos'), findsOneWidget);
+          expect(find.byTooltip('Mais opções'), findsOneWidget);
+          if (mode == MrDeskDeviceView.list) {
+            expect(find.byTooltip('Conectar'), findsOneWidget);
+            expect(find.byTooltip('Transferir arquivos'), findsOneWidget);
+          }
+          expect(tester.takeException(), isNull);
+        }
+      }
+    }
+    await tester.tap(find.byTooltip('Adicionar aos favoritos'));
+    await tester.tap(find.byTooltip('Mais opções'));
+    await tester.tap(find.text('Rafael'));
+    expect(favorites, 1);
+    expect(actions, 1);
+    expect(taps, 1);
+  });
+
+  testWidgets('discovered card marks unknown status and missing profile metadata',
+      (tester) async {
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: Align(
+      alignment: Alignment.topLeft, child: SizedBox(width: 236,
+        child: MrDeskDiscoveredCard(mode: MrDeskDeviceView.largeIcons,
+          id: '123', username: '', hostname: '', platform: '',
+          online: false, favorite: true, tooltip: '123',
+          onTap: () {}, onActions: (_) {}, onFavorite: () {}),
+      ),
+    ))));
+    expect(find.byTooltip('Offline ou ainda não consultado'), findsOneWidget);
+    expect(find.text('Usuário desconhecido'), findsOneWidget);
+    expect(find.text('Máquina desconhecida'), findsOneWidget);
+    expect(find.text('Sistema desconhecido'), findsOneWidget);
+    expect(find.byTooltip('Remover dos favoritos'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('optional profile image keeps the connection badge on its avatar',
+      (tester) async {
+    final image = MemoryImage(base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGOQjl8GAAG5ASEphuGVAAAAAElFTkSuQmCC'));
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: Align(
+      alignment: Alignment.topLeft, child: SizedBox(width: 236,
+        child: MrDeskDiscoveredCard(mode: MrDeskDeviceView.largeIcons,
+          id: '123', username: 'Rafael', hostname: 'PC', platform: 'Windows',
+          online: true, favorite: false, tooltip: '123', avatarImage: image,
+          onTap: () {}, onActions: (_) {}),
+      ),
+    ))));
+    await tester.pumpAndSettle();
+    expect(find.byType(Image), findsOneWidget);
+    expect(find.byKey(const ValueKey('mrdesk-discovered-online-dot')), findsOneWidget);
+    expect(find.byTooltip('Online'), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 
   test('maps native server state and stopped service', () {

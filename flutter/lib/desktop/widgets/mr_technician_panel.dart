@@ -621,6 +621,29 @@ class _MrTechnicianPanelState extends State<MrTechnicianPanel> with WindowListen
     final BasePeerCard menu = tab == PeerTabIndex.recent ? RecentPeerCard(peer: peer) :
         tab == PeerTabIndex.fav ? FavoritePeerCard(peer: peer) : DiscoveredPeerCard(peer: peer);
     final favorite = _favoriteIds.contains(peer.id);
+    if (tab == PeerTabIndex.lan) {
+      // LAN metadata comes from the existing discovery model. Profile image
+      // is intentionally not supplied until an approved local source exists.
+      final canConnect = !bind.isIncomingOnly();
+      return MrDeskDiscoveredCard(
+        mode: _deviceView, id: peer.id, username: peer.username,
+        hostname: peer.hostname, platform: peer.platform, online: peer.online,
+        favorite: favorite, tooltip: identity.tooltip,
+        onTap: () { _id.id = peer.id; },
+        onDoubleTap: canConnect ? () => connectInPeerTab(context, peer, tab) : null,
+        onFavorite: _visible(1) ? () => _toggleFavorite(peer) : null,
+        onConnect: canConnect ? () => connectInPeerTab(context, peer, tab) : null,
+        onTransfer: canConnect ? () => connectInPeerTab(context, peer, tab,
+            isFileTransfer: true) : null,
+        onActions: (buttonContext) async {
+          final box = buttonContext.findRenderObject() as RenderBox;
+          final pos = box.localToGlobal(box.size.center(Offset.zero));
+          await menu.showMrTechnicianMenu(buttonContext,
+              RelativeRect.fromLTRB(pos.dx, pos.dy, pos.dx, pos.dy));
+          if (mounted) _refreshFavorites();
+        },
+      );
+    }
     if (_deviceView == MrDeskDeviceView.list) {
       return _deviceRow(peer, tab, title, identity.tooltip, menu, favorite);
     }

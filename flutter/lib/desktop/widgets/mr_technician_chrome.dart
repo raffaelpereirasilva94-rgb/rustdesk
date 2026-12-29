@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter_hbb/common/widgets/mr_desk_icon_button.dart';
 import 'package:flutter_hbb/desktop/widgets/mr_desk_brand_icon.dart';
@@ -409,6 +410,164 @@ class MrDeskRecentHistory extends StatelessWidget {
       },
     );
   });
+}
+
+
+/// Only the discovered-device surface uses this identity and profile layout.
+/// Its optional image provider accepts a future approved profile image without
+/// adding network requests, account lookups or changing native connection data.
+class MrDeskDiscoveredCard extends StatelessWidget {
+  const MrDeskDiscoveredCard({super.key, required this.mode,
+    required this.id, required this.username, required this.hostname,
+    required this.platform, required this.online, required this.favorite,
+    required this.tooltip, required this.onTap, required this.onActions,
+    this.avatarImage, this.onDoubleTap, this.onFavorite, this.onConnect, this.onTransfer});
+
+  final MrDeskDeviceView mode;
+  final String id, username, hostname, platform, tooltip;
+  final bool online, favorite;
+  final ImageProvider<Object>? avatarImage;
+  final VoidCallback onTap;
+  final VoidCallback? onDoubleTap, onFavorite, onConnect, onTransfer;
+  final ValueChanged<BuildContext> onActions;
+
+  // Unknown systems must not be presented as Windows.
+  static String? platformAsset(String platform) => switch (platform.trim().toLowerCase()) {
+    'windows' => 'assets/win.svg',
+    'linux' => 'assets/linux.svg',
+    'mac os' || 'macos' => 'assets/mac.svg',
+    'android' => 'assets/android.svg',
+    _ => null,
+  };
+
+  Widget _avatar(MrDeskTechnicianPalette p, double size) {
+    final accent = p.dark ? const Color(0xFF9BBEFF) : const Color(0xFF315DAD);
+    Widget placeholder() => Icon(Icons.person_rounded, size: size * .65, color: accent);
+    return Tooltip(
+      message: online ? 'Online' : 'Offline ou ainda não consultado',
+      child: SizedBox.square(dimension: size, child: Stack(
+        fit: StackFit.expand, clipBehavior: Clip.none, children: [
+          DecoratedBox(decoration: BoxDecoration(
+            color: p.dark ? const Color(0xFF25416A) : const Color(0xFFE0EBFC),
+            shape: BoxShape.circle),
+            child: ClipOval(child: avatarImage == null
+                ? Center(child: placeholder())
+                : Image(image: avatarImage!, fit: BoxFit.cover,
+                    errorBuilder: (_, __, ___) => Center(child: placeholder())))),
+          Positioned(left: 0, top: 0, child: Container(
+            key: const ValueKey('mrdesk-discovered-online-dot'),
+            width: 13, height: 13,
+            decoration: BoxDecoration(shape: BoxShape.circle,
+              color: online ? const Color(0xFF19C76D) : const Color(0xFF8794A6),
+              border: Border.all(color: p.surface, width: 2)))),
+        ],
+      )),
+    );
+  }
+
+  Widget _identity(MrDeskTechnicianPalette p) => Column(
+    mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      Text(username.trim().isEmpty ? 'Usuário desconhecido' : username.trim(),
+        maxLines: 1, overflow: TextOverflow.ellipsis,
+        style: TextStyle(color: p.foreground, fontSize: 13.5, fontWeight: FontWeight.w600)),
+      const SizedBox(height: 3),
+      Text(hostname.trim().isEmpty ? 'Máquina desconhecida' : hostname.trim(),
+        maxLines: 1, overflow: TextOverflow.ellipsis,
+        style: TextStyle(color: p.muted, fontSize: 11.5)),
+    ],
+  );
+
+  Widget _platform(MrDeskTechnicianPalette p) {
+    final asset = platformAsset(platform);
+    return Row(children: [
+      if (asset != null) SvgPicture.asset(asset, width: 17, height: 17,
+        colorFilter: ColorFilter.mode(p.foreground, BlendMode.srcIn))
+      else Icon(Icons.devices_other_outlined, size: 17, color: p.foreground),
+      const SizedBox(width: 8),
+      Expanded(child: Column(mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(platform.trim().isEmpty ? 'Sistema desconhecido' : platform.trim(),
+            maxLines: 1, overflow: TextOverflow.ellipsis,
+            style: TextStyle(color: p.muted, fontSize: 11.5)),
+          const SizedBox(height: 2),
+          Text(formatID(id), maxLines: 1, overflow: TextOverflow.ellipsis,
+            style: TextStyle(color: p.foreground, fontSize: 13, fontWeight: FontWeight.w600)),
+        ])),
+    ]);
+  }
+
+  Widget _button(String label, IconData icon, Color color, VoidCallback onPressed) =>
+      MrDeskIconButton(tooltip: label, padding: EdgeInsets.zero,
+        constraints: const BoxConstraints.tightFor(width: 32, height: 32),
+        style: IconButton.styleFrom(
+          minimumSize: const Size(32, 32), maximumSize: const Size(32, 32),
+          padding: EdgeInsets.zero, tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          visualDensity: VisualDensity.standard),
+        icon: Icon(icon, color: color, size: 19), onPressed: onPressed);
+
+  Widget _favorite(MrDeskTechnicianPalette p) =>
+      _button(favorite ? 'Remover dos favoritos' : 'Adicionar aos favoritos',
+        favorite ? Icons.star_rounded : Icons.star_border_rounded,
+        favorite ? const Color(0xFFFFC857) : p.muted, onFavorite!);
+
+  Widget _actions(MrDeskTechnicianPalette p) => Builder(
+    builder: (buttonContext) => _button('Mais opções', Icons.more_vert,
+      p.foreground, () => onActions(buttonContext)));
+
+  List<Widget> _quickActions(MrDeskTechnicianPalette p) => [
+    if (onConnect != null) _button('Conectar', Icons.arrow_forward, p.foreground, onConnect!),
+    if (onTransfer != null) _button('Transferir arquivos', Icons.file_open_outlined,
+      p.foreground, onTransfer!),
+  ];
+
+  @override
+  Widget build(BuildContext context) {
+    final p = MrDeskTechnicianPalette(Theme.of(context).brightness == Brightness.dark);
+    final list = mode == MrDeskDeviceView.list;
+    final compact = mode != MrDeskDeviceView.largeIcons;
+    return Tooltip(message: tooltip, child: Material(
+      color: p.surface, borderRadius: BorderRadius.circular(8), clipBehavior: Clip.antiAlias,
+      child: InkWell(onTap: onTap, onDoubleTap: onDoubleTap, child: LayoutBuilder(
+        builder: (context, bounds) {
+          final wideList = list && bounds.maxWidth >= 480;
+          final avatarSize = compact || bounds.maxWidth < 200 ? 36.0 : 44.0;
+          final background = p.dark
+              ? const [Color(0xFF213655), Color(0xFF192334)]
+              : const [Color(0xFFF0F5FF), Colors.white];
+          return Container(
+            // A compact metadata card, using MRDesk's own blue/surface palette.
+            // Minimum heights (not fixed heights) also allow larger text.
+            constraints: BoxConstraints(minHeight: wideList ? 68 : compact ? 112 : 164),
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              gradient: LinearGradient(begin: Alignment.topLeft,
+                end: Alignment.bottomRight, colors: background),
+              border: Border.all(color: p.border), borderRadius: BorderRadius.circular(8)),
+            child: wideList ? Row(children: [
+              _avatar(p, avatarSize), const SizedBox(width: 9),
+              Expanded(child: _identity(p)), const SizedBox(width: 12),
+              SizedBox(width: 140, child: _platform(p)),
+              if (onFavorite != null) _favorite(p), ..._quickActions(p), _actions(p),
+            ]) : Column(mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                Row(children: [
+                  _avatar(p, avatarSize), const SizedBox(width: 8),
+                  Expanded(child: _identity(p)),
+                  if (onFavorite != null) _favorite(p),
+                ]),
+                const SizedBox(height: 12),
+                Row(children: [
+                  Expanded(child: _platform(p)),
+                  if (list) ..._quickActions(p),
+                  _actions(p),
+                ]),
+              ]),
+          );
+        },
+      )),
+    ));
+  }
 }
 
 enum MrDeskServerState { ready, connecting, disconnected, unavailable }
